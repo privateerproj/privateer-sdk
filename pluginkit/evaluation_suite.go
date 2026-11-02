@@ -35,6 +35,7 @@ type EvaluationSuite struct {
 	source        *gemara.ControlCatalog             // The registered catalog, untouched; Mobilize rebuilds catalog from it
 	steps         map[string][]gemara.AssessmentStep // steps is a map of control IDs to their assessment steps
 	invalid       map[string]string                  // invalid maps requirement IDs the catalog leaves unjudgeable to the reason
+	retired       map[string]string                  // retired maps retired requirement IDs to their retirement message
 
 	evalSuccesses int // successes is the number of successful evaluations
 	evalFailures  int // failures is the number of failed evaluations
@@ -88,9 +89,12 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 		evaluation.Evaluate(e.payload, e.config.Policy.Applicability)
 		// gemara cannot fail a requirement whose catalog entry is malformed: it
 		// marks one with no applicability NotApplicable and one with no objective
-		// Unknown or NotApplicable. Fail them here, then recompute the control so
-		// the result gemara rolled up does not hide the failure.
-		if e.failInvalid(evaluation) {
+		// Unknown or NotApplicable. Fail them here. A retired requirement is
+		// recorded as retired instead, with its ReplacedBy pointer, whatever
+		// gemara made of it. Then recompute the control so the result gemara
+		// rolled up does not hide either change.
+		failed := e.failInvalid(evaluation)
+		if e.markRetired(evaluation) || failed {
 			recomputeControlResult(evaluation)
 		}
 
@@ -110,6 +114,10 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 				e.config.Logger.Error(message)
 			case gemara.Unknown:
 				e.config.Logger.Error(message)
+			case gemara.NotRun:
+				if assessment.Message != "" {
+					e.config.Logger.Info(message)
+				}
 			}
 
 			if len(requirements) > 0 && requirements[assessment.Requirement.EntryId] != nil {
@@ -172,6 +180,24 @@ func (e *EvaluationSuite) failInvalid(evaluation *gemara.ControlEvaluation) bool
 	return changed
 }
 
+// markRetired records each retired assessment as NotRun with its retirement
+// message and reports whether any changed.
+func (e *EvaluationSuite) markRetired(evaluation *gemara.ControlEvaluation) bool {
+	changed := false
+	for _, assessment := range evaluation.AssessmentLogs {
+		msg, ok := e.retired[assessment.Requirement.EntryId]
+		if !ok {
+			continue
+		}
+		if assessment.Result != gemara.NotRun || assessment.Message != msg {
+			assessment.Result = gemara.NotRun
+			assessment.Message = msg
+			changed = true
+		}
+	}
+	return changed
+}
+
 // recomputeControlResult rebuilds the control's Result and Message from its
 // assessments the same way gemara's ControlEvaluation.Evaluate rolls them up.
 func recomputeControlResult(evaluation *gemara.ControlEvaluation) {
@@ -210,6 +236,10 @@ func (e *EvaluationSuite) restoreSteps() {
 	}
 	for _, evaluation := range e.EvaluationLog.Evaluations {
 		for _, assessment := range evaluation.AssessmentLogs {
+			// Retired requirements never had timed steps; keep their retiredStep.
+			if _, ok := e.retired[assessment.Requirement.EntryId]; ok {
+				continue
+			}
 			assessment.Steps = e.steps[assessment.Requirement.EntryId]
 		}
 	}
@@ -276,6 +306,7 @@ func (e *EvaluationSuite) setupEvalLog(steps map[string][]gemara.AssessmentStep)
 		return evalLog, EVAL_SUITE_CRASHED("sel20")
 	}
 	e.invalid = make(map[string]string)
+	e.retired = make(map[string]string)
 
 	for _, control := range e.catalog.Controls {
 		controlsFound = true
@@ -294,10 +325,18 @@ func (e *EvaluationSuite) setupEvalLog(steps map[string][]gemara.AssessmentStep)
 		}
 
 		for _, requirement := range control.AssessmentRequirements {
-			// benchmark mode times each step; later on restoreSteps will unwrap this before serialization
-			reqSteps := steps[requirement.Id]
-			if e.config != nil && e.config.Benchmark {
-				reqSteps = e.timedSteps(control.Id, requirement.Id, reqSteps)
+			isRetired := requirement.State == gemara.LifecycleRetired || control.State == gemara.LifecycleRetired
+
+			var reqSteps []gemara.AssessmentStep
+			if isRetired {
+				msg := retiredAssessmentMessage(control, requirement)
+				e.retired[requirement.Id] = msg
+				reqSteps = []gemara.AssessmentStep{retiredStep(msg)}
+			} else {
+				reqSteps = steps[requirement.Id]
+				if e.config != nil && e.config.Benchmark {
+					reqSteps = e.timedSteps(control.Id, requirement.Id, reqSteps)
+				}
 			}
 
 			// NewAssessment rather than AddAssessment: AddAssessment also marks the
@@ -314,13 +353,16 @@ func (e *EvaluationSuite) setupEvalLog(steps map[string][]gemara.AssessmentStep)
 			assessment.Requirement.ReferenceId = e.CatalogId
 			evaluation.AssessmentLogs = append(evaluation.AssessmentLogs, assessment)
 
-			if reason := invalidRequirementReason(control, requirement); reason != "" {
+			// A retired requirement is not assessed, so a malformed catalog entry
+			// for it is not a failure.
+			if reason := invalidRequirementReason(control, requirement); reason != "" && !isRetired {
 				e.invalid[requirement.Id] = reason
 			}
 
 			// Run's precheck reports an applicable requirement with no steps as
-			// Unknown; an inapplicable one is NotApplicable.
-			if _, ok := steps[requirement.Id]; !ok {
+			// Unknown; an inapplicable one is NotApplicable. Retired requirements
+			// run retiredStep instead, so they don't log this.
+			if _, ok := steps[requirement.Id]; !ok && !isRetired {
 				if e.config != nil {
 					msg := fmt.Sprintf("requirement: %s, control %s+sel30", requirement.Id, control.Id)
 					err := NO_ASSESSMENT_STEPS_PROVIDED(msg)
@@ -339,4 +381,28 @@ func (e *EvaluationSuite) setupEvalLog(steps map[string][]gemara.AssessmentStep)
 	}
 
 	return evalLog, nil
+}
+
+func retiredAssessmentMessage(control gemara.Control, req gemara.AssessmentRequirement) string {
+	if req.State == gemara.LifecycleRetired {
+		if req.ReplacedBy != nil && req.ReplacedBy.EntryId != "" {
+			return fmt.Sprintf("requirement %s is retired (replaced by %s)", req.Id, req.ReplacedBy.EntryId)
+		}
+		return fmt.Sprintf("requirement %s is retired", req.Id)
+	}
+	// Only the control is retired; the requirement itself is not.
+	msg := fmt.Sprintf("control %s is retired", control.Id)
+	if control.ReplacedBy != nil && control.ReplacedBy.EntryId != "" {
+		msg += fmt.Sprintf(" (replaced by %s)", control.ReplacedBy.EntryId)
+	}
+	if req.ReplacedBy != nil && req.ReplacedBy.EntryId != "" {
+		msg += fmt.Sprintf("; requirement %s is replaced by %s", req.Id, req.ReplacedBy.EntryId)
+	}
+	return msg
+}
+
+func retiredStep(message string) gemara.AssessmentStep {
+	return gemara.NamedStep("retired", func(payload interface{}) (gemara.Result, string, gemara.ConfidenceLevel) {
+		return gemara.NotRun, message, gemara.High
+	})
 }
