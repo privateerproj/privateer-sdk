@@ -393,13 +393,8 @@ func (c *Config) SetupLogging(name string, jsonFormat bool) {
 // write directory isn't writable, it returns stderr alone and the error, so
 // the plugin keeps running and logging instead of panicking.
 func (c *Config) setupLoggingFilesAndDirectories(logFilePath string) (io.Writer, error) {
-	// Create log file and directory if it doesn't exist
-	if _, err := os.Stat(logFilePath); os.IsNotExist(err) {
-		// mkdir all directories from filepath
-		if err := os.MkdirAll(path.Dir(logFilePath), utils.DirPermissions); err != nil {
-			return os.Stderr, fmt.Errorf("creating log directory: %w", err)
-		}
-		_, _ = os.Create(logFilePath)
+	if err := os.MkdirAll(path.Dir(logFilePath), utils.DirPermissions); err != nil {
+		return os.Stderr, fmt.Errorf("creating log directory: %w", err)
 	}
 
 	logFileObj, err := os.OpenFile(logFilePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0640)
@@ -407,6 +402,5 @@ func (c *Config) setupLoggingFilesAndDirectories(logFilePath string) (io.Writer,
 		return os.Stderr, fmt.Errorf("opening log file: %w", err)
 	}
 
-	writer := io.MultiWriter(logFileObj, os.Stderr)
-	return writer, nil
+	return io.MultiWriter(logFileObj, os.Stderr), nil
 }
