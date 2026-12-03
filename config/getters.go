@@ -227,53 +227,65 @@ func (c *Config) GetMap(key string) map[string]interface{} {
 }
 
 // GetStringSlice retrieves the value associated with the given key as a slice of strings.
-// If the value is not of type []string, it returns nil.
+// If the value is not a list of strings, it returns nil.
 //
 // Parameters:
 //   - key: The key name in the config vars.
 //
 // Returns:
 //   - []string: The value associated with the key as a slice of strings
-//   - nil: If the value is not of type []string or the key does not exist.
+//   - nil: If the value is not a list of strings or the key does not exist.
 func (c *Config) GetStringSlice(key string) []string {
-	val, valType := c.GetVar(key)
-	if valType != "[]string" {
-		return nil
-	}
-	return val.([]string)
+	val, _ := c.GetVar(key)
+	return sliceOf[string](val)
 }
 
 // GetIntSlice retrieves the value associated with the given key as a slice of integers.
-// If the value is not of type []int, it returns nil.
+// If the value is not a list of integers, it returns nil.
 //
 // Parameters:
 //   - key: The key name in the config vars.
 //
 // Returns:
 //   - []int: The value associated with the key as a slice of integers
-//   - nil: If the value is not of type []int or the key does not exist.
+//   - nil: If the value is not a list of integers or the key does not exist.
 func (c *Config) GetIntSlice(key string) []int {
-	val, valType := c.GetVar(key)
-	if valType != "[]int" {
-		return nil
-	}
-	return val.([]int)
+	val, _ := c.GetVar(key)
+	return sliceOf[int](val)
 }
 
 // GetBoolSlice retrieves a slice of boolean values from the configuration
 // based on the provided key. If the key does not exist or the value is not
-// of type []bool, it returns nil.
+// a list of booleans, it returns nil.
 //
 // Parameters:
 //   - key: The key name in the config vars.
 //
 // Returns:
-//   - []bool: A slice of boolean values if the key exists and the value is of type []bool.
-//   - nil: If the key does not exist or the value is not of type []bool.
+//   - []bool: A slice of boolean values if the key exists and the value is a list of booleans.
+//   - nil: If the key does not exist or the value is not a list of booleans.
 func (c *Config) GetBoolSlice(key string) []bool {
-	val, valType := c.GetVar(key)
-	if valType != "[]bool" {
-		return nil
+	val, _ := c.GetVar(key)
+	return sliceOf[bool](val)
+}
+
+// sliceOf returns val as a []T. A list read from a YAML config file arrives
+// as []interface{}, so it is converted when every element is a T. Any other
+// value, or a list with an element of another type, gives nil.
+func sliceOf[T any](val interface{}) []T {
+	switch v := val.(type) {
+	case []T:
+		return v
+	case []interface{}:
+		out := make([]T, 0, len(v))
+		for _, item := range v {
+			t, ok := item.(T)
+			if !ok {
+				return nil
+			}
+			out = append(out, t)
+		}
+		return out
 	}
-	return val.([]bool)
+	return nil
 }
