@@ -324,24 +324,51 @@ func overlayEnvVars(vars map[string]interface{}, serviceName, svcKey string, req
 }
 
 func sanitizeVars(vars map[string]interface{}) map[string]interface{} {
-	sensitivePatterns := []string{"token", "auth", "password", "secret", "apikey", "api_key"}
-	sanitizedVars := make(map[string]interface{})
+	sanitizedVars := make(map[string]interface{}, len(vars))
 	for key, value := range vars {
-		redact := false
-		lower := strings.ToLower(key)
-		for _, pattern := range sensitivePatterns {
-			if strings.Contains(lower, pattern) {
-				redact = true
-				break
-			}
-		}
-		if redact {
-			sanitizedVars[key] = "REDACTED"
-		} else {
-			sanitizedVars[key] = value
-		}
+		sanitizedVars[key] = sanitizeValue(key, value)
 	}
 	return sanitizedVars
+}
+
+// sanitizeValue redacts values under sensitive keys and recurses into nested
+// maps and slices, so secrets such as {github: {token: ...}} are redacted at
+// any depth instead of only at the top level of the vars map.
+func sanitizeValue(key string, value interface{}) interface{} {
+	if isSensitiveKey(key) {
+		return "REDACTED"
+	}
+	switch typed := value.(type) {
+	case map[string]interface{}:
+		return sanitizeVars(typed)
+	case map[interface{}]interface{}:
+		// YAML decoders may produce untyped keys; normalize them so nested
+		// secrets are still walked and redacted.
+		normalized := make(map[string]interface{}, len(typed))
+		for k, v := range typed {
+			normalized[fmt.Sprint(k)] = v
+		}
+		return sanitizeVars(normalized)
+	case []interface{}:
+		sanitized := make([]interface{}, len(typed))
+		for i, elem := range typed {
+			sanitized[i] = sanitizeValue(key, elem)
+		}
+		return sanitized
+	default:
+		return value
+	}
+}
+
+func isSensitiveKey(key string) bool {
+	sensitivePatterns := []string{"token", "auth", "password", "secret", "apikey", "api_key"}
+	lower := strings.ToLower(key)
+	for _, pattern := range sensitivePatterns {
+		if strings.Contains(lower, pattern) {
+			return true
+		}
+	}
+	return false
 }
 
 // defaultWritePath returns the default write directory, computed once per
