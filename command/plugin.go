@@ -3,7 +3,6 @@ package command
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"text/tabwriter"
 
 	"github.com/privateerproj/privateer-sdk/pluginkit"
@@ -108,19 +107,22 @@ func publishManifestCommand() *cobra.Command {
 
 func versionCommand(
 	buildVersion, buildGitCommitHash, buildTime string) *cobra.Command {
-	return &cobra.Command{
+	versionCmd := &cobra.Command{
 		Use:   "version",
 		Short: "Display version details.",
 		Run: func(cmd *cobra.Command, args []string) {
-			writer := tabwriter.NewWriter(os.Stdout, 1, 1, 1, ' ', 0)
+			writer := tabwriter.NewWriter(cmd.OutOrStdout(), 1, 1, 1, ' ', 0)
 			if viper.GetBool("verbose") {
 				_, _ = fmt.Fprintf(writer, "Version:\t%s\n", buildVersion)
 				_, _ = fmt.Fprintf(writer, "Commit:\t%s\n", buildGitCommitHash)
 				_, _ = fmt.Fprintf(writer, "Build Time:\t%s\n", buildTime)
 				_ = writer.Flush()
 			} else {
-				fmt.Println(buildVersion)
+				_, _ = fmt.Fprintln(cmd.OutOrStdout(), buildVersion)
 			}
 		},
 	}
+	versionCmd.Flags().BoolP("verbose", "v", false, "Display full version details including commit and build time")
+	_ = viper.BindPFlag("verbose", versionCmd.Flags().Lookup("verbose"))
+	return versionCmd
 }
