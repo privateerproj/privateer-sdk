@@ -736,6 +736,86 @@ func TestSanitizeVars(t *testing.T) {
 	}
 }
 
+func TestSanitizeVarsNested(t *testing.T) {
+	vars := map[string]interface{}{
+		"github": map[string]interface{}{
+			"token":    "gh-secret",
+			"username": "octocat",
+			"nested": map[string]interface{}{
+				"client_secret": "shh",
+			},
+		},
+		"endpoints": []interface{}{
+			map[string]interface{}{
+				"apikey":  "leaked-key",
+				"name":    "svc",
+				"headers": map[string]interface{}{"authorization": "Bearer abc123"},
+			},
+		},
+		"safe": "value",
+	}
+
+	result := sanitizeVars(vars)
+
+	// The sanitizer must copy, never mutate: callers keep using the live
+	// vars map after logging, and clobbering it would break config.Vars.
+	if vars["github"].(map[string]interface{})["token"] != "gh-secret" {
+		t.Error("sanitizeVars mutated its input")
+	}
+
+	github, ok := result["github"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected github to remain a map, got %T", result["github"])
+	}
+	if github["token"] != "REDACTED" {
+		t.Errorf("nested token = %v, want REDACTED", github["token"])
+	}
+	if github["username"] != "octocat" {
+		t.Errorf("nested username = %v, want octocat", github["username"])
+	}
+	nested, ok := github["nested"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected github.nested to remain a map, got %T", github["nested"])
+	}
+	if nested["client_secret"] != "REDACTED" {
+		t.Errorf("deeply nested client_secret = %v, want REDACTED", nested["client_secret"])
+	}
+
+	endpoints, ok := result["endpoints"].([]interface{})
+	if !ok {
+		t.Fatalf("expected endpoints to remain a slice, got %T", result["endpoints"])
+	}
+	ep, ok := endpoints[0].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected endpoints[0] to remain a map, got %T", endpoints[0])
+	}
+	if ep["apikey"] != "REDACTED" {
+		t.Errorf("apikey inside slice = %v, want REDACTED", ep["apikey"])
+	}
+	if ep["name"] != "svc" {
+		t.Errorf("name inside slice = %v, want svc", ep["name"])
+	}
+	headers, ok := ep["headers"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected endpoints[0].headers to remain a map, got %T", ep["headers"])
+	}
+	if headers["authorization"] != "REDACTED" {
+		t.Errorf("authorization header = %v, want REDACTED", headers["authorization"])
+	}
+
+	// A sensitive top-level key must redact its entire subtree
+	sensitiveSubtree := sanitizeVars(map[string]interface{}{
+		"github_token": map[string]interface{}{"user": "u", "value": "v"},
+	})
+	if sensitiveSubtree["github_token"] != "REDACTED" {
+		t.Errorf("value under sensitive key = %v, want REDACTED", sensitiveSubtree["github_token"])
+	}
+
+	if result["safe"] != "value" {
+		t.Errorf("safe = %v, want value", result["safe"])
+	}
+}
+
 func TestSetupLogging(t *testing.T) {
 	c := Config{
 		WriteDirectory: "/tmp/test",
