@@ -8,10 +8,14 @@ on:
     branches:
       - main
 
+permissions: {}
+
 jobs:
   changes:
     name: Detect Changes
     runs-on: ubuntu-latest
+    permissions:
+      contents: read # Clone the repository and diff changed files
     outputs:
       code: ${{ steps.filter.outputs.code }}
     steps:
@@ -23,13 +27,16 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
+          if [ "$EVENT_NAME" = "push" ]; then
             # On push to main, always run
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             # On PR, check if any non-markdown files changed
-            FILES=$(git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -v '\.md$' || true)
+            FILES=$(git diff --name-only "origin/$BASE_REF...HEAD" | grep -v '\.md$' || true)
             if [ -z "$FILES" ]; then
               echo "code=false" >> "$GITHUB_OUTPUT"
             else
@@ -42,11 +49,8 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-
     permissions:
-      contents: read
-      pull-requests: write
-
+      contents: read # Clone the repository
     steps:
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
