@@ -1440,3 +1440,228 @@ func TestEvaluationOrchestrator_WriteResults_SARIFConversionError(t *testing.T) 
 		t.Errorf("SARIF file %s: got stat error %v, want file to not exist", outPath, statErr)
 	}
 }
+
+func TestEvaluationOrchestrator_Mobilize_HaltsOnCorruptedState(t *testing.T) {
+	t.Run("halts and returns InternalError when RevertAll fails after passing assessments", func(t *testing.T) {
+		cfg := setBasicConfig()
+		cfg.Write = false
+		cfg.Invasive = true
+		cfg.Policy.ControlCatalogs = []string{"catalog-1", "catalog-2"}
+
+		cm := &ChangeManager{}
+		cm.AddChange("failing-revert", Change{
+			TargetName:  "test-target",
+			Description: "change that fails to revert",
+			applyFunc:   func(any) (any, error) { return "applied", nil },
+			revertFunc:  func(any) error { return errors.New("revert failed") },
+		})
+
+		secondSuiteRan := false
+		suite1 := &EvaluationSuite{
+			CatalogId: "catalog-1",
+			catalog:   getTestCatalogWithID("catalog-1"),
+			config:    cfg,
+			steps: map[string][]gemara.AssessmentStep{
+				"CCC.Core.C01.TR01": {
+					func(any) (gemara.Result, string, gemara.ConfidenceLevel) {
+						ok, _ := cm.Apply("failing-revert", "test-target", nil)
+						if !ok {
+							return gemara.Failed, "apply failed", gemara.High
+						}
+						return gemara.Passed, "passed with invasive change", gemara.High
+					},
+				},
+			},
+		}
+		suite1.AddChangeManager(cm)
+
+		suite2 := &EvaluationSuite{
+			CatalogId: "catalog-2",
+			catalog:   getTestCatalogWithID("catalog-2"),
+			config:    cfg,
+			steps: map[string][]gemara.AssessmentStep{
+				"CCC.Core.C01.TR01": {
+					func(any) (gemara.Result, string, gemara.ConfidenceLevel) {
+						secondSuiteRan = true
+						return gemara.Passed, "should not run after corruption", gemara.High
+					},
+				},
+			},
+		}
+
+		orchestrator := &EvaluationOrchestrator{
+			ServiceName:    "test-service",
+			PluginName:     "test-plugin",
+			config:         cfg,
+			possibleSuites: []*EvaluationSuite{suite1, suite2},
+		}
+
+		err := orchestrator.Mobilize()
+		if err == nil {
+			t.Fatal("expected corruption error, got nil")
+		}
+		if !errors.Is(err, ErrRuntime) {
+			t.Errorf("expected ErrRuntime, got %v", err)
+		}
+		if secondSuiteRan {
+			t.Error("subsequent suite executed after corruption")
+		}
+		if len(orchestrator.Evaluation_Suites) != 1 {
+			t.Errorf("expected 1 executed suite, got %d", len(orchestrator.Evaluation_Suites))
+		}
+		if !suite1.CorruptedState {
+			t.Error("expected corrupted state")
+		}
+		if suite1.Result != gemara.Passed {
+			t.Errorf("expected suite1.Result to remain %v, got %v", gemara.Passed, suite1.Result)
+		}
+		if got := ExitCodeFor(orchestrator, err); got != shared.InternalError {
+			t.Errorf("expected InternalError (%d), got %d", shared.InternalError, got)
+		}
+	})
+
+	t.Run("halts immediately when Apply fails and marks ChangeManager corrupted", func(t *testing.T) {
+		cfg := setBasicConfig()
+		cfg.Write = false
+		cfg.Invasive = true
+		cfg.Policy.ControlCatalogs = []string{"catalog-1", "catalog-2"}
+
+		cm := &ChangeManager{}
+		cm.AddChange("failing-apply", Change{
+			TargetName:  "test-target",
+			Description: "change that fails to apply",
+			applyFunc:   func(any) (any, error) { return nil, errors.New("apply failed") },
+			revertFunc:  func(any) error { return nil },
+		})
+
+		secondSuiteRan := false
+		suite1 := &EvaluationSuite{
+			CatalogId: "catalog-1",
+			catalog:   getTestCatalogWithID("catalog-1"),
+			config:    cfg,
+			steps: map[string][]gemara.AssessmentStep{
+				"CCC.Core.C01.TR01": {
+					func(any) (gemara.Result, string, gemara.ConfidenceLevel) {
+						cm.Apply("failing-apply", "test-target", nil)
+						return gemara.Failed, "apply failed and corrupted state", gemara.High
+					},
+				},
+			},
+		}
+		suite1.AddChangeManager(cm)
+
+		suite2 := &EvaluationSuite{
+			CatalogId: "catalog-2",
+			catalog:   getTestCatalogWithID("catalog-2"),
+			config:    cfg,
+			steps: map[string][]gemara.AssessmentStep{
+				"CCC.Core.C01.TR01": {
+					func(any) (gemara.Result, string, gemara.ConfidenceLevel) {
+						secondSuiteRan = true
+						return gemara.Passed, "should not run after corruption", gemara.High
+					},
+				},
+			},
+		}
+
+		orchestrator := &EvaluationOrchestrator{
+			ServiceName:    "test-service",
+			PluginName:     "test-plugin",
+			config:         cfg,
+			possibleSuites: []*EvaluationSuite{suite1, suite2},
+		}
+
+		err := orchestrator.Mobilize()
+		if err == nil {
+			t.Fatal("expected corruption error, got nil")
+		}
+		if !errors.Is(err, ErrRuntime) {
+			t.Errorf("expected ErrRuntime, got %v", err)
+		}
+		if secondSuiteRan {
+			t.Error("subsequent suite executed after corruption")
+		}
+		if len(orchestrator.Evaluation_Suites) != 1 {
+			t.Errorf("expected 1 executed suite, got %d", len(orchestrator.Evaluation_Suites))
+		}
+		if !suite1.CorruptedState {
+			t.Error("expected corrupted state")
+		}
+		if suite1.Result != gemara.Failed {
+			t.Errorf("expected suite1.Result to remain %v, got %v", gemara.Failed, suite1.Result)
+		}
+		if got := ExitCodeFor(orchestrator, err); got != shared.InternalError {
+			t.Errorf("expected InternalError (%d), got %d", shared.InternalError, got)
+		}
+	})
+
+	t.Run("writes results with corrupted-state marker and benchmark before returning corruption error", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		cfg := setBasicConfig()
+		cfg.Write = true
+		cfg.Output = "yaml"
+		cfg.WriteDirectory = tmpDir
+		cfg.Invasive = true
+		cfg.Benchmark = true
+		cfg.Policy.ControlCatalogs = []string{"catalog-1", "catalog-2"}
+
+		cm := &ChangeManager{}
+		cm.AddChange("failing-revert", Change{
+			TargetName:  "test-target",
+			Description: "change that fails to revert",
+			applyFunc:   func(any) (any, error) { return "applied", nil },
+			revertFunc:  func(any) error { return errors.New("revert failed") },
+		})
+
+		suite1 := &EvaluationSuite{
+			CatalogId: "catalog-1",
+			catalog:   getTestCatalogWithID("catalog-1"),
+			config:    cfg,
+			steps: map[string][]gemara.AssessmentStep{
+				"CCC.Core.C01.TR01": {
+					func(any) (gemara.Result, string, gemara.ConfidenceLevel) {
+						cm.Apply("failing-revert", "test-target", nil)
+						return gemara.Passed, "passed before revert failed", gemara.High
+					},
+				},
+			},
+		}
+		suite1.AddChangeManager(cm)
+
+		suite2 := &EvaluationSuite{
+			CatalogId: "catalog-2",
+			catalog:   getTestCatalogWithID("catalog-2"),
+			config:    cfg,
+			steps:     createPassingStepsMap(),
+		}
+
+		orchestrator := &EvaluationOrchestrator{
+			ServiceName:    "test-service",
+			PluginName:     "test-plugin",
+			config:         cfg,
+			possibleSuites: []*EvaluationSuite{suite1, suite2},
+		}
+
+		err := orchestrator.Mobilize()
+		if err == nil {
+			t.Fatal("expected corruption error, got nil")
+		}
+		if !errors.Is(err, ErrRuntime) {
+			t.Errorf("expected ErrRuntime, got %v", err)
+		}
+
+		resultsPath := filepath.Join(tmpDir, "test-service", "test-service.yaml")
+		data, readErr := os.ReadFile(resultsPath)
+		if readErr != nil {
+			t.Fatalf("expected results file %s to be written, got error: %v", resultsPath, readErr)
+		}
+		if !strings.Contains(string(data), "corrupted-state: true") {
+			t.Errorf("expected results file to contain 'corrupted-state: true', got:\n%s", string(data))
+		}
+
+		benchPath := filepath.Join(tmpDir, "test-service", BenchmarkFileName)
+		if _, statErr := os.Stat(benchPath); statErr != nil {
+			t.Errorf("expected benchmark report %s to be written, got: %v", benchPath, statErr)
+		}
+	})
+}

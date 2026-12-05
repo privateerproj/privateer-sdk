@@ -449,6 +449,7 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	}
 
 	ran := map[*EvaluationSuite]bool{}
+	var corruptErr error
 	for _, catalog := range v.config.Policy.ControlCatalogs {
 		matches := v.matchSuites(catalog)
 		if len(matches) == 0 {
@@ -481,8 +482,20 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 				suite.Result = gemara.Unknown
 			}
 		}
+		if suite.changeManager != nil && suite.changeManager.CorruptedState {
+			suite.CorruptedState = true
+		}
 		v.stampEvaluationLog(suite)
 		v.Evaluation_Suites = append(v.Evaluation_Suites, suite)
+		if suite.CorruptedState {
+			// Halt further suite execution and return the runtime error after
+			// writing diagnostics so the corrupted-state marker is persisted.
+			corruptErr = err
+			if corruptErr == nil {
+				corruptErr = CORRUPTION_FOUND("mob70")
+			}
+			break
+		}
 	}
 
 	if len(v.Evaluation_Suites) == 0 {
@@ -493,14 +506,11 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 
 	if !v.config.Write {
 		// Do not write results if the user has blocked it
-		return v.finalizeBenchmark(benchmarkStart)
+		return errors.Join(corruptErr, v.finalizeBenchmark(benchmarkStart))
 	}
 	err = v.WriteResults()
 	benchErr := v.finalizeBenchmark(benchmarkStart) // before exiting, append benchmark results if present
-	if err != nil {
-		return err
-	}
-	return benchErr
+	return errors.Join(corruptErr, err, benchErr)
 }
 
 // matchSuites resolves a policy.catalogs entry to registered suites. An exact
