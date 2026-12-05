@@ -29,6 +29,11 @@ func ExitCodeFor(orch *EvaluationOrchestrator, mobilizeErr error) int {
 		return shared.TestPass
 	}
 	for _, suite := range orch.Evaluation_Suites {
+		if suite.CorruptedState {
+			return shared.InternalError
+		}
+	}
+	for _, suite := range orch.Evaluation_Suites {
 		switch suite.Result {
 		case gemara.Failed, gemara.NeedsReview, gemara.Unknown:
 			return shared.TestFail

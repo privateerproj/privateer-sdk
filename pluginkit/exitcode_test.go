@@ -170,6 +170,27 @@ func TestExitCodeFor(t *testing.T) {
 			err:  BAD_LOADER("svc", errors.New("nope"), "mob30"),
 			want: shared.InternalError,
 		},
+		{
+			name: "nil error, corrupted suite with Passed result returns InternalError",
+			orchestrator: &EvaluationOrchestrator{
+				Evaluation_Suites: []*EvaluationSuite{
+					{Result: gemara.Passed, CorruptedState: true},
+				},
+			},
+			err:  nil,
+			want: shared.InternalError,
+		},
+		{
+			name: "nil error, Failed suite and corrupted suite returns InternalError",
+			orchestrator: &EvaluationOrchestrator{
+				Evaluation_Suites: []*EvaluationSuite{
+					{Result: gemara.Failed},
+					{Result: gemara.Passed, CorruptedState: true},
+				},
+			},
+			err:  nil,
+			want: shared.InternalError,
+		},
 	}
 
 	for _, tt := range tests {
