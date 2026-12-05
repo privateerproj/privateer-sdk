@@ -22,6 +22,12 @@ func TestMergeExitCode(t *testing.T) {
 		{"BadUsage beats Aborted", Aborted, BadUsage, BadUsage},
 		{"NoTests beats TestPass", TestPass, NoTests, NoTests},
 		{"TestFail beats NoTests", NoTests, TestFail, TestFail},
+		{"unknown code after TestPass merges as InternalError", TestPass, 7, InternalError},
+		{"code past the canonical set merges as InternalError", TestPass, exitCodeCount, InternalError},
+		{"large unknown code merges as InternalError", TestPass, 42, InternalError},
+		{"negative code merges as InternalError", TestPass, -1, InternalError},
+		{"unknown code beats TestFail", TestFail, 42, InternalError},
+		{"TestPass after unknown code keeps InternalError", 42, TestPass, InternalError},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
