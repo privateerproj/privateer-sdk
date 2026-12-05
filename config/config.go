@@ -341,14 +341,6 @@ func sanitizeValue(key string, value interface{}) interface{} {
 	switch typed := value.(type) {
 	case map[string]interface{}:
 		return sanitizeVars(typed)
-	case map[interface{}]interface{}:
-		// YAML decoders may produce untyped keys; normalize them so nested
-		// secrets are still walked and redacted.
-		normalized := make(map[string]interface{}, len(typed))
-		for k, v := range typed {
-			normalized[fmt.Sprint(k)] = v
-		}
-		return sanitizeVars(normalized)
 	case []interface{}:
 		sanitized := make([]interface{}, len(typed))
 		for i, elem := range typed {

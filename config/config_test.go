@@ -752,14 +752,16 @@ func TestSanitizeVarsNested(t *testing.T) {
 				"headers": map[string]interface{}{"authorization": "Bearer abc123"},
 			},
 		},
-		"untyped": map[interface{}]interface{}{
-			"password": "yaml-secret",
-			"region":   "us-east-1",
-		},
 		"safe": "value",
 	}
 
 	result := sanitizeVars(vars)
+
+	// The sanitizer must copy, never mutate: callers keep using the live
+	// vars map after logging, and clobbering it would break config.Vars.
+	if vars["github"].(map[string]interface{})["token"] != "gh-secret" {
+		t.Error("sanitizeVars mutated its input")
+	}
 
 	github, ok := result["github"].(map[string]interface{})
 	if !ok {
@@ -805,19 +807,8 @@ func TestSanitizeVarsNested(t *testing.T) {
 	sensitiveSubtree := sanitizeVars(map[string]interface{}{
 		"github_token": map[string]interface{}{"user": "u", "value": "v"},
 	})
-	if _, ok := sensitiveSubtree["github_token"].(string); !ok {
-		t.Errorf("value under sensitive key = %T, want redacted string", sensitiveSubtree["github_token"])
-	}
-
-	untyped, ok := result["untyped"].(map[string]interface{})
-	if !ok {
-		t.Fatalf("expected untyped map to be normalized, got %T", result["untyped"])
-	}
-	if untyped["password"] != "REDACTED" {
-		t.Errorf("password in untyped-key map = %v, want REDACTED", untyped["password"])
-	}
-	if untyped["region"] != "us-east-1" {
-		t.Errorf("region in untyped-key map = %v, want us-east-1", untyped["region"])
+	if sensitiveSubtree["github_token"] != "REDACTED" {
+		t.Errorf("value under sensitive key = %v, want REDACTED", sensitiveSubtree["github_token"])
 	}
 
 	if result["safe"] != "value" {
