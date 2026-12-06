@@ -7,10 +7,10 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/gemaraproj/go-gemara"
 	"github.com/gemaraproj/go-gemara/gemaraconv"
@@ -738,20 +738,28 @@ func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result [
 	return nil
 }
 
-// loaderKey returns a unique comparable identifier for a DataLoader based on its
-// function pointer. Returns 0 if loader is nil.
-func loaderKey(loader DataLoader) uintptr {
+// loaderKey returns a comparable identifier for a DataLoader value, or nil if
+// loader is nil. Two loaders get the same key only when they are the same
+// function value: the same top-level function, or the same closure.
+//
+// It cannot use reflect.Value.Pointer, which returns the function's code
+// pointer. Every closure built from one function literal shares that code, so
+// loaders for different targets made in a loop or by a helper would collide,
+// and every suite after the first would silently get the first one's payload.
+// A func value is a pointer to its closure record, which holds the captured
+// variables and is distinct for each closure, so it is read as the key instead.
+func loaderKey(loader DataLoader) unsafe.Pointer {
 	if loader == nil {
-		return 0
+		return nil
 	}
-	return reflect.ValueOf(loader).Pointer()
+	return *(*unsafe.Pointer)(unsafe.Pointer(&loader))
 }
 
 // loadPayload loads the payload data to be referenced in assessments.
 // If multiple suites (or the orchestrator and a suite) use the same DataLoader,
 // the loader is only executed once and the resulting payload is reused.
 func (v *EvaluationOrchestrator) loadPayload() (err error) {
-	cache := make(map[uintptr]any)
+	cache := make(map[unsafe.Pointer]any)
 
 	if v.loader != nil {
 		key := loaderKey(v.loader)

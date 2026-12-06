@@ -1343,6 +1343,98 @@ func TestLoadPayload_DistinctLoadersExecutedIndependently(t *testing.T) {
 	}
 }
 
+// loaderFor builds a loader per source, the way a plugin evaluating several
+// targets would. noinline keeps the compiler from copying the closure into
+// each call site, which would hide a shared code pointer.
+//
+//go:noinline
+func loaderFor(source string, calls *int) DataLoader {
+	return func(cfg *config.Config) (any, error) {
+		*calls++
+		return source, nil
+	}
+}
+
+func namedLoader(cfg *config.Config) (any, error) {
+	return "named-data", nil
+}
+
+// Closures from one function literal share their code, so they must not be
+// treated as the same loader: each suite has to get its own payload.
+func TestLoadPayload_ClosuresFromSameLiteralLoadedSeparately(t *testing.T) {
+	t.Run("built by a helper", func(t *testing.T) {
+		calls := 0
+		orchestrator := &EvaluationOrchestrator{
+			possibleSuites: []*EvaluationSuite{
+				{CatalogId: "suite-A", loader: loaderFor("payload-A", &calls)},
+				{CatalogId: "suite-B", loader: loaderFor("payload-B", &calls)},
+			},
+		}
+		if err := orchestrator.loadPayload(); err != nil {
+			t.Fatalf("unexpected error from loadPayload: %v", err)
+		}
+		if calls != 2 {
+			t.Errorf("expected each loader to run once (2 calls), got %d", calls)
+		}
+		if got := orchestrator.possibleSuites[0].payload; got != "payload-A" {
+			t.Errorf("suite-A payload = %v, want payload-A", got)
+		}
+		if got := orchestrator.possibleSuites[1].payload; got != "payload-B" {
+			t.Errorf("suite-B payload = %v, want payload-B", got)
+		}
+	})
+
+	t.Run("built in a loop", func(t *testing.T) {
+		orchestrator := &EvaluationOrchestrator{}
+		sources := []string{"payload-A", "payload-B", "payload-C"}
+		for _, source := range sources {
+			orchestrator.possibleSuites = append(orchestrator.possibleSuites, &EvaluationSuite{
+				CatalogId: "suite-" + source,
+				loader:    func(cfg *config.Config) (any, error) { return source, nil },
+			})
+		}
+		if err := orchestrator.loadPayload(); err != nil {
+			t.Fatalf("unexpected error from loadPayload: %v", err)
+		}
+		for i, source := range sources {
+			if got := orchestrator.possibleSuites[i].payload; got != source {
+				t.Errorf("suite %d payload = %v, want %s", i, got, source)
+			}
+		}
+	})
+
+	t.Run("same closure still shared", func(t *testing.T) {
+		calls := 0
+		shared := loaderFor("payload-A", &calls)
+		orchestrator := &EvaluationOrchestrator{
+			possibleSuites: []*EvaluationSuite{
+				{CatalogId: "suite-1", loader: shared},
+				{CatalogId: "suite-2", loader: shared},
+			},
+		}
+		if err := orchestrator.loadPayload(); err != nil {
+			t.Fatalf("unexpected error from loadPayload: %v", err)
+		}
+		if calls != 1 {
+			t.Errorf("expected the shared closure to run once, got %d", calls)
+		}
+	})
+}
+
+func TestLoaderKey(t *testing.T) {
+	if loaderKey(nil) != nil {
+		t.Error("loaderKey(nil) should be nil")
+	}
+	first, second := DataLoader(namedLoader), DataLoader(namedLoader)
+	if loaderKey(first) != loaderKey(second) {
+		t.Error("the same top-level function should give the same key")
+	}
+	calls := 0
+	if loaderKey(loaderFor("a", &calls)) == loaderKey(loaderFor("b", &calls)) {
+		t.Error("distinct closures from one literal should give distinct keys")
+	}
+}
+
 func TestLoadPayload_ErrorPropagates(t *testing.T) {
 	expectedErr := errors.New("loader failed")
 	failingLoader := func(cfg *config.Config) (any, error) {
