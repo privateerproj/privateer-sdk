@@ -410,6 +410,9 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	for _, suite := range v.possibleSuites {
 		v.resolveImports(suite)
 	}
+	if err := v.checkApplicability(); err != nil {
+		return err
+	}
 
 	// Init before loadPayload so retrieval is timed; nil when off.
 	var benchmarkStart time.Time

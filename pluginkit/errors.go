@@ -68,6 +68,9 @@ var (
 	NO_MATCHING_CATALOGS = func(requested []string, available []string, mod string) error {
 		return wrap(ErrDevBug, fmt.Sprintf("no requested catalogs matched available suites. requested=%v available=%v", requested, available), mod)
 	}
+	UNKNOWN_APPLICABILITY = func(unknown []string, valid []string, mod string) error {
+		return wrap(ErrDevBug, fmt.Sprintf("applicability %q is not declared by any loaded catalog; valid values are %q", unknown, valid), mod)
+	}
 	CATALOG_NOT_INSTALLED = func(coordinate string, mod string) error {
 		return wrap(ErrRuntime, fmt.Sprintf("catalog %s is not installed; run `pvtr install` for this plugin", coordinate), mod)
 	}
