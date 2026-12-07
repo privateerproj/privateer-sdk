@@ -409,6 +409,9 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	}
 	for _, suite := range v.possibleSuites {
 		v.resolveImports(suite)
+		if err := checkRequirementIds(suite.catalog); err != nil {
+			return BAD_CATALOG(v.PluginName, fmt.Sprintf("%s: %s", suite.CatalogId, err), "mob23")
+		}
 	}
 
 	// Init before loadPayload so retrieval is timed; nil when off.
