@@ -5,10 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"text/template"
 
@@ -122,7 +122,7 @@ func generatePlugin(logger hclog.Logger, cfg PluginConfig) (exitCode int) {
 	}
 
 	if err := updateGeneratedPluginDependencies(cfg.OutputDir, logger); err != nil {
-    logger.Warn(fmt.Sprintf("plugin generated, but updating its dependencies failed: %s; run `go get github.com/privateerproj/privateer-sdk@latest && go mod tidy` in %s", err, cfg.OutputDir))
+		logger.Warn(fmt.Sprintf("plugin generated, but updating its dependencies failed: %s; run `go get github.com/privateerproj/privateer-sdk@latest && go mod tidy` in %s", err, cfg.OutputDir))
 		return InternalError
 	}
 
@@ -340,31 +340,23 @@ func snakeCase(in string) string {
 			strings.ReplaceAll(in, ".", "_"), "-", "_"))
 }
 
-// resolveSourcePath ensures the source path has a URI scheme.
-// Bare file paths get resolved to absolute and prefixed with file://;
-// all other schemes are passed through for the fetcher to validate.
+// sourceSchemePrefix matches a leading "<scheme>://" per RFC 3986 scheme syntax,
+// matching go-gemara's fetcher.URI scheme classification so Windows drive
+// paths (e.g. C:\...) and bare "%" characters are not misparsed as URIs.
+var sourceSchemePrefix = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.\-]*://`)
+
+// resolveSourcePath passes explicit <scheme>:// URIs through unchanged for
+// the fetcher to handle and resolves local filesystem paths to OS-native
+// absolute paths via filepath.Abs.
 //
-// Absolute resolution matters because url.Parse("file://foo/bar") treats
-// "foo" as the host and "/bar" as the path, so a relative input would silently
-// reach the fetcher with the leading directory stripped.
+// Returning bare absolute paths rather than constructing file:// URIs preserves
+// literal "%" characters and Windows drive/UNC paths without triggering URI
+// percent-decoding in the downstream fetcher.URI reader.
 func resolveSourcePath(sourcePath string) (string, error) {
-	parsed, err := url.Parse(sourcePath)
-	if err != nil {
-		return "", err
+	if sourceSchemePrefix.MatchString(sourcePath) {
+		return sourcePath, nil
 	}
-	if parsed.Scheme == "" {
-		abs, err := filepath.Abs(sourcePath)
-		if err != nil {
-			return "", err
-		}
-		// Build a well-formed file:// URL across platforms, converting OS-native separators and ensuring file:///C:/path on Windows.
-		slashed := filepath.ToSlash(abs)
-		if !strings.HasPrefix(slashed, "/") {
-			slashed = "/" + slashed
-		}
-		return "file://" + slashed, nil
-	}
-	return sourcePath, nil
+	return filepath.Abs(sourcePath)
 }
 
 func copyNonTemplateFile(data CatalogData, templatePath, relativeFilepath, outputDir string) error {
