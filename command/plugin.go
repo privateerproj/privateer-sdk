@@ -88,6 +88,7 @@ func publishManifestCommand() *cobra.Command {
 		Long: "Print the machine-readable manifest `pvtr publish` consumes: the plugin's " +
 			"grc.store coordinate and the control catalogs it evaluates. Fails if the plugin " +
 			"author has not set orchestrator.Publisher.",
+		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if ActiveEvaluationOrchestrator == nil {
 				return fmt.Errorf("no active evaluation orchestrator")
