@@ -2,6 +2,7 @@ package command
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -80,6 +81,32 @@ func TestPublishManifestCommand(t *testing.T) {
 	t.Cleanup(func() { ActiveEvaluationOrchestrator = nil })
 	if err := cmd.RunE(cmd, nil); err == nil || !strings.Contains(err.Error(), "Publisher") {
 		t.Fatalf("expected the command to surface the no-Publisher error, got %v", err)
+	}
+}
+
+// --catalogs-only skips the publish checks, so a plugin with no Publisher or
+// License still reports the catalogs `pvtr install --local` must cache.
+func TestPublishManifestCommand_CatalogsOnly(t *testing.T) {
+	o := &pluginkit.EvaluationOrchestrator{}
+	if err := o.AddCatalogs("openssf/osps-baseline@v2026.08.26"); err != nil {
+		t.Fatal(err)
+	}
+	ActiveEvaluationOrchestrator = o
+	t.Cleanup(func() { ActiveEvaluationOrchestrator = nil })
+
+	cmd := publishManifestCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"--" + pluginkit.CatalogsOnlyFlag})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("got %v, want nil", err)
+	}
+	var m pluginkit.PublishManifest
+	if err := json.Unmarshal(out.Bytes(), &m); err != nil {
+		t.Fatalf("decoding %q: %v", out.String(), err)
+	}
+	if len(m.Catalogs) != 1 || m.Catalogs[0] != "openssf/osps-baseline@v2026.08.26" {
+		t.Fatalf("got catalogs %v", m.Catalogs)
 	}
 }
 
