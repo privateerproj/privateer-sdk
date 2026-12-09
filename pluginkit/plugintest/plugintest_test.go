@@ -209,6 +209,13 @@ controls:
 			f.wantFatal(t, tt.want)
 		})
 	}
+
+	t.Run("no steps", func(t *testing.T) {
+		f := record(t, func(tb testing.TB) {
+			plugintest.RunSuite(tb, catalogs, "EXAMPLE.Storage", map[string][]TypedStep{}, Payload{}, plugintest.Options{})
+		})
+		f.wantFatal(t, "no requirement in it has a step")
+	})
 }
 
 func TestRunSuite_ResetsConfigAndWritesNothing(t *testing.T) {
