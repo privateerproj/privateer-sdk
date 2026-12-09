@@ -343,6 +343,41 @@ func linkAt(t *testing.T, target, link string) {
 	}
 }
 
+// ActualDigest is the hash verify computed, for every status where the
+// binary can be read, including the ones with no digest on record.
+func TestVerify_ActualDigestIsComputed(t *testing.T) {
+	binDir := setupVerifyDir(t,
+		verifyPlugin{name: "acme/ok", version: "1.0.0", content: []byte("ok"), signed: true},
+		verifyPlugin{name: "acme/bad", version: "1.0.0", content: []byte("orig"), signed: true},
+		verifyPlugin{name: "acme/old", version: "1.0.0", content: []byte("old"), signed: true, noDigest: true},
+		verifyPlugin{name: "local/mine", version: "local", content: []byte("mine")},
+		verifyPlugin{name: "acme/gone", version: "1.0.0", content: []byte("g"), signed: true, skipBinary: true},
+	)
+	if err := os.WriteFile(filepath.Join(binDir, "acme/bad/1.0.0/bin"), []byte("changed"), 0o755); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	want := map[string]string{
+		"acme/ok@1.0.0":    manifest.DigestBytes([]byte("ok")),
+		"acme/bad@1.0.0":   manifest.DigestBytes([]byte("changed")),
+		"acme/old@1.0.0":   manifest.DigestBytes([]byte("old")),
+		"local/mine@local": manifest.DigestBytes([]byte("mine")),
+		"acme/gone@1.0.0":  "",
+	}
+	for _, requireSigned := range []bool{false, true} {
+		viper.Set("require-signed-plugins", requireSigned)
+		results, _ := runVerifyJSON(t, VerifyOptions{})
+		got := verifyByKey(results)
+		for key, digest := range want {
+			if got[key].ActualDigest != digest {
+				t.Errorf("require-signed=%v %s (%s): actualDigest = %q, want %q", requireSigned, key, got[key].Status, got[key].ActualDigest, digest)
+			}
+		}
+		if requireSigned && got["local/mine@local"].Status != VerifyStatusRefused {
+			t.Errorf("expected local/mine to be refused: %+v", got["local/mine@local"])
+		}
+	}
+}
+
 func TestVerify_NamedPlugins(t *testing.T) {
 	setupVerifyDir(t,
 		verifyPlugin{name: "acme/a", version: "1.0.0", content: []byte("a1"), signed: true},

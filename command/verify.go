@@ -55,8 +55,13 @@ type VerifyResult struct {
 	Signed     bool   `json:"signed"`
 	Status     string `json:"status"`
 	BinaryPath string `json:"binaryPath"`
-	// RecordedDigest is the digest plugins.json recorded at install, and
-	// ActualDigest the digest of the binary on disk when it could be hashed.
+	// RecordedDigest is the digest plugins.json recorded at install, empty
+	// when none was. ActualDigest is the sha256 digest verify computed for the
+	// binary on disk, read inside binaries-path, whatever the status: for a
+	// verified binary it equals RecordedDigest, and for an unrecorded or
+	// refused one it is the only hash on record. It is empty only when the
+	// binary could not be hashed: missing, a directory, outside binaries-path
+	// or unreadable.
 	RecordedDigest string `json:"recordedDigest,omitempty"`
 	ActualDigest   string `json:"actualDigest,omitempty"`
 	// Message explains any status other than verified, with the fix.
@@ -196,7 +201,11 @@ func verifyEntry(entry *manifest.Plugin, binDir string, root *os.Root, requireSi
 	// digest. Its typed errors say which part failed.
 	var mismatch *digestMismatchError
 	var failure *binaryCheckError
-	digest := func(string) (string, error) { return digestInRoot(root, binDir, entry.BinaryPath) }
+	digest := func(string) (string, error) {
+		d, err := digestInRoot(root, binDir, entry.BinaryPath)
+		r.ActualDigest = d
+		return d, err
+	}
 	switch err := checkInstalledBinary(entry, r.BinaryPath, requireSigned, digest); {
 	case errors.As(err, &mismatch):
 		r.ActualDigest = mismatch.got
@@ -209,6 +218,9 @@ func verifyEntry(entry *manifest.Plugin, binDir string, root *os.Root, requireSi
 		switch failure.kind {
 		case checkRefused:
 			r.Status = VerifyStatusRefused
+			// The policy refused it before hashing; hash it anyway so an
+			// auditor gets the digest of what is on disk.
+			r.ActualDigest, _ = digestInRoot(root, binDir, entry.BinaryPath)
 		case checkMissing:
 			r.Status = VerifyStatusMissing
 		default:
@@ -241,10 +253,11 @@ func verifyEntry(entry *manifest.Plugin, binDir string, root *os.Root, requireSi
 
 	if entry.BinaryDigest == "" {
 		r.Status = VerifyStatusUnrecorded
+		r.ActualDigest, _ = digestInRoot(root, binDir, entry.BinaryPath)
 		r.Message = fmt.Sprintf("%s has no recorded binary digest (installed by an older pvtr), so it cannot be checked; %s to record one", ref, reinstallHint(entry))
 		return r
 	}
-	r.ActualDigest = entry.BinaryDigest
+	// ActualDigest was set by the digest the check just compared.
 	r.Status = VerifyStatusVerified
 	return r
 }
