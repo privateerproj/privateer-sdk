@@ -1,10 +1,13 @@
 package pluginkit
 
 import (
+	"bytes"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/gemaraproj/go-gemara"
+	"github.com/hashicorp/go-hclog"
 
 	"github.com/privateerproj/privateer-sdk/shared"
 )
@@ -26,11 +29,11 @@ func reqIdCatalog(catalogId string, controls ...gemara.Control) *gemara.ControlC
 	return &gemara.ControlCatalog{Metadata: gemara.Metadata{Id: catalogId}, Controls: controls}
 }
 
-func TestCheckRequirementIds(t *testing.T) {
+func TestRequirementIdConflicts(t *testing.T) {
 	tests := []struct {
 		name    string
 		catalog *gemara.ControlCatalog
-		wantErr []string // substrings the error must contain; nil means no error
+		want    []requirementIdConflict
 	}{
 		{
 			name:    "unique ids",
@@ -39,12 +42,21 @@ func TestCheckRequirementIds(t *testing.T) {
 		{
 			name:    "same id under two controls",
 			catalog: reqIdCatalog("cat", reqIdControl("REPRO-01", "REQ.01"), reqIdControl("REPRO-02", "REQ.01")),
-			wantErr: []string{`"REQ.01"`, `"REPRO-01"`, `"REPRO-02"`},
+			want:    []requirementIdConflict{{Id: "REQ.01", First: "REPRO-01", Second: "REPRO-02"}},
 		},
 		{
-			name:    "first repeat is reported",
-			catalog: reqIdCatalog("cat", reqIdControl("A", "X", "Y"), reqIdControl("B", "Y"), reqIdControl("C", "X")),
-			wantErr: []string{`"Y"`, `"A"`, `"B"`},
+			name:    "every repeat is reported, in catalog order",
+			catalog: reqIdCatalog("cat", reqIdControl("A", "X", "Y"), reqIdControl("B", "Y"), reqIdControl("C", "X", "Y")),
+			want: []requirementIdConflict{
+				{Id: "Y", First: "A", Second: "B"},
+				{Id: "X", First: "A", Second: "C"},
+				{Id: "Y", First: "A", Second: "C"},
+			},
+		},
+		{
+			name:    "a control repeating the id twice is reported once",
+			catalog: reqIdCatalog("cat", reqIdControl("A", "X"), reqIdControl("B", "X", "X")),
+			want:    []requirementIdConflict{{Id: "X", First: "A", Second: "B"}},
 		},
 		{
 			name:    "same id twice under one control is left to the schema",
@@ -60,42 +72,33 @@ func TestCheckRequirementIds(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := checkRequirementIds(tt.catalog)
-			if tt.wantErr == nil {
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
-				}
-				return
-			}
-			if err == nil {
-				t.Fatal("expected an error, got nil")
-			}
-			for _, want := range tt.wantErr {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("error %q does not contain %s", err, want)
-				}
+			if got := requirementIdConflicts(tt.catalog); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("requirementIdConflicts() = %+v, want %+v", got, tt.want)
 			}
 		})
 	}
 }
 
 // TestMobilize_RequirementIdAcrossControls runs whole catalogs through Mobilize
-// with a step that counts its calls, so it shows both the exit code and
-// whether any step ran before the check.
+// with a step that counts its calls, and captures the log.
 func TestMobilize_RequirementIdAcrossControls(t *testing.T) {
 	type result struct {
 		steps int
 		code  int
 		err   error
+		log   string
 	}
 	mobilize := func(t *testing.T, reference map[string]*gemara.ControlCatalog, catalogs ...*gemara.ControlCatalog) result {
 		t.Helper()
 		var r result
+		var out bytes.Buffer
 		counting := func(_ interface{}) (gemara.Result, string, gemara.ConfidenceLevel) {
 			r.steps++
 			return gemara.Passed, "counted", gemara.High
 		}
 		cfg := setBasicConfig()
+		cfg.Write = false
+		cfg.Logger = hclog.New(&hclog.LoggerOptions{Output: &out, Level: hclog.Warn})
 		cfg.Policy.ControlCatalogs = nil
 		o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, referenceCatalogs: reference}
 		for _, catalog := range catalogs {
@@ -110,52 +113,57 @@ func TestMobilize_RequirementIdAcrossControls(t *testing.T) {
 		}
 		r.err = o.Mobilize()
 		r.code = ExitCodeFor(o, r.err)
+		r.log = out.String()
 		return r
 	}
-	failsBeforeAnyStep := func(t *testing.T, r result, wants ...string) {
+	const warning = "requirement id is used by more than one control"
+	runs := func(t *testing.T, r result, steps int) {
 		t.Helper()
-		if r.err == nil {
-			t.Fatal("expected an error, got nil")
+		if r.err != nil || r.code != shared.TestPass || r.steps != steps {
+			t.Errorf("got err=%v code=%d steps=%d, want nil, TestPass, %d", r.err, r.code, r.steps, steps)
+		}
+	}
+	warns := func(t *testing.T, r result, wants ...string) {
+		t.Helper()
+		if strings.Count(r.log, warning) != 1 {
+			t.Fatalf("want one warning, got log %q", r.log)
 		}
 		for _, want := range wants {
-			if !strings.Contains(r.err.Error(), want) {
-				t.Errorf("error %q does not contain %s", r.err, want)
+			if !strings.Contains(r.log, want) {
+				t.Errorf("warning %q does not contain %s", r.log, want)
 			}
-		}
-		if r.code != shared.BadUsage {
-			t.Errorf("exit code = %d, want BadUsage (%d)", r.code, shared.BadUsage)
-		}
-		if r.steps != 0 {
-			t.Errorf("%d steps ran before the check", r.steps)
 		}
 	}
 
-	t.Run("unique ids run", func(t *testing.T) {
+	t.Run("unique ids run without a warning", func(t *testing.T) {
 		r := mobilize(t, nil, reqIdCatalog("cat", reqIdControl("C-01", "C-01.01"), reqIdControl("C-02", "C-02.01")))
-		if r.err != nil || r.code != shared.TestPass || r.steps != 2 {
-			t.Errorf("got err=%v code=%d steps=%d, want nil, TestPass, 2", r.err, r.code, r.steps)
+		runs(t, r, 2)
+		if strings.Contains(r.log, warning) {
+			t.Errorf("unexpected warning: %q", r.log)
 		}
 	})
 
-	t.Run("same id under two controls fails with BadUsage", func(t *testing.T) {
+	t.Run("same id under two controls warns and runs", func(t *testing.T) {
 		r := mobilize(t, nil, reqIdCatalog("repro.cat", reqIdControl("REPRO-01", "REQ.01"), reqIdControl("REPRO-02", "REQ.01")))
-		failsBeforeAnyStep(t, r, "repro.cat", `"REQ.01"`, `"REPRO-01"`, `"REPRO-02"`)
+		runs(t, r, 2)
+		warns(t, r, "catalog=repro.cat", "requirement=REQ.01", `controls=["REPRO-01", "REPRO-02"]`)
 	})
 
 	// Each catalog is its own suite with its own controls, so an id repeated
 	// across catalogs reaches each control once. Catalogs that import controls
 	// repeat ids this way by design.
-	t.Run("same id in two catalogs runs", func(t *testing.T) {
+	t.Run("same id in two catalogs runs without a warning", func(t *testing.T) {
 		r := mobilize(t, nil,
 			reqIdCatalog("cat-a", reqIdControl("A-01", "SHARED.01")),
 			reqIdCatalog("cat-b", reqIdControl("B-01", "SHARED.01")),
 		)
-		if r.err != nil || r.code != shared.TestPass || r.steps != 2 {
-			t.Errorf("got err=%v code=%d steps=%d, want nil, TestPass, 2", r.err, r.code, r.steps)
+		runs(t, r, 2)
+		if strings.Contains(r.log, warning) {
+			t.Errorf("unexpected warning: %q", r.log)
 		}
 	})
 
-	t.Run("imported control that reuses an id fails", func(t *testing.T) {
+	t.Run("imported control that reuses an id warns and runs", func(t *testing.T) {
 		library := reqIdCatalog("library", reqIdControl("LIB-01", "REQ.01"))
 		catalog := reqIdCatalog("cat", reqIdControl("OWN-01", "REQ.01"))
 		catalog.Imports = []gemara.MultiEntryMapping{{
@@ -163,6 +171,7 @@ func TestMobilize_RequirementIdAcrossControls(t *testing.T) {
 			Entries:     []gemara.ArtifactMapping{{ReferenceId: "LIB-01"}},
 		}}
 		r := mobilize(t, map[string]*gemara.ControlCatalog{"library": library}, catalog)
-		failsBeforeAnyStep(t, r, `"REQ.01"`, `"OWN-01"`, `"LIB-01"`)
+		runs(t, r, 2)
+		warns(t, r, "requirement=REQ.01", `controls=["OWN-01", "LIB-01"]`)
 	})
 }
