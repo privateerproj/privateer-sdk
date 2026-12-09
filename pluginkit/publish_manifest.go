@@ -16,6 +16,12 @@ import (
 // command that emits it can't drift on the name.
 const PublishManifestCommand = "publish-manifest"
 
+// CatalogsOnlyFlag makes the publish-manifest subcommand emit only the catalogs
+// declared with AddCatalogs, without the publish-only checks (Publisher,
+// License). `pvtr install --local` uses it, since a plugin under development
+// can be installed and run before it is ready to publish.
+const CatalogsOnlyFlag = "catalogs-only"
+
 // PublishManifest is the machine-readable descriptor `pvtr publish` reads from a
 // built plugin (via the publish-manifest subcommand) in place of CLI flags. The
 // plugin coordinate is Publisher + PluginName. Catalogs declared with
@@ -86,10 +92,7 @@ func (v *EvaluationOrchestrator) PublishManifest() (PublishManifest, error) {
 		return PublishManifest{}, fmt.Errorf("plugin has no catalogs, so it evaluates nothing and cannot be published; declare them with AddCatalogs first")
 	}
 
-	var catalogs []string
-	for _, c := range v.catalogCoordinates {
-		catalogs = append(catalogs, c.String())
-	}
+	catalogs := v.DeclaredCatalogs()
 	steps := v.stepKeys()
 	if len(catalogs) > 0 && len(steps) == 0 {
 		return PublishManifest{}, fmt.Errorf("plugin declares catalogs but registers no evaluation steps; add a suite with AddEvaluationSuite first")
@@ -159,6 +162,16 @@ func (v *EvaluationOrchestrator) PublishManifest() (PublishManifest, error) {
 	slices.SortFunc(evals, func(a, b EvaluatesDeclaration) int { return strings.Compare(a.Catalog, b.Catalog) })
 
 	return PublishManifest{Coordinate: publisher + "/" + pluginID, License: license, Catalogs: catalogs, Steps: steps, Evaluates: evals}, nil
+}
+
+// DeclaredCatalogs returns the grc.store coordinates declared with AddCatalogs,
+// in declaration order, or nil if there are none.
+func (v *EvaluationOrchestrator) DeclaredCatalogs() []string {
+	var catalogs []string
+	for _, c := range v.catalogCoordinates {
+		catalogs = append(catalogs, c.String())
+	}
+	return catalogs
 }
 
 // stepKeys returns the sorted, deduplicated assessment-requirement ids across

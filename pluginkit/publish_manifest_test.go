@@ -2,6 +2,7 @@ package pluginkit
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -324,5 +325,20 @@ func TestAddEvaluationSuite_ImportedControlsStillEvaluated(t *testing.T) {
 	}
 	if !controlIDs["I-1"] {
 		t.Errorf("suite catalog missing imported control I-1; controls = %v", suite.catalog.Controls)
+	}
+}
+
+func TestDeclaredCatalogs(t *testing.T) {
+	v := &EvaluationOrchestrator{}
+	if got := v.DeclaredCatalogs(); got != nil {
+		t.Fatalf("no AddCatalogs: got %v, want nil", got)
+	}
+	// No Publisher or License: DeclaredCatalogs has none of PublishManifest's checks.
+	want := []string{"openssf/osps-baseline@v2026.08.26", "acme/other@v1"}
+	if err := v.AddCatalogs(want...); err != nil {
+		t.Fatal(err)
+	}
+	if got := v.DeclaredCatalogs(); !slices.Equal(got, want) {
+		t.Fatalf("got %v, want %v in declaration order", got, want)
 	}
 }

@@ -49,7 +49,7 @@ See the [plugin development guide](https://privateerproj.com/developer-reference
 
 ### Prerequisites
 
-- **Go 1.26.2 or later** - Required for building and testing
+- **Go 1.27.4 or later** - Required for building and testing (see [`go.mod`](go.mod))
 - **Make** - For using the Makefile build targets
 
 ### Building
