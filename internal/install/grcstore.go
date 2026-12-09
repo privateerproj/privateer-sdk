@@ -142,11 +142,30 @@ func pullVerifyInstall(ctx context.Context, w io.Writer, hub *oci.Client, detail
 		return fmt.Errorf("invalid plugin version %q from verified config", verified.Version)
 	}
 
-	relPath := filepath.Join(coordinate, verified.Version, binaryName)
-	dest := filepath.Join(destDir, relPath)
-	if !strings.HasPrefix(filepath.Clean(dest)+string(filepath.Separator), filepath.Clean(destDir)+string(filepath.Separator)) {
-		return fmt.Errorf("resolved install path %q escapes binaries directory %q", dest, destDir)
+	relPath, err := pathInBinariesDir(destDir, filepath.Join(coordinate, verified.Version, binaryName))
+	if err != nil {
+		return fmt.Errorf("resolved install path: %w", err)
 	}
+
+	// The signed config says which catalogs the plugin evaluates; cache them so
+	// `pvtr run` can load them offline. Nothing here executes the binary. The
+	// plugin's verifier is reused, so the trust root is parsed once.
+	installCatalogs := func() ([]error, error) {
+		return catalog.Install(ctx, w, catalog.NewFetcher(w, hub, verifier), destDir, catalogCoordinates(w, verified.Evaluates))
+	}
+	return commitVerifiedInstall(w, destDir, coordinate, relPath, verified, installCatalogs)
+}
+
+// commitVerifiedInstall caches the plugin's catalogs, then writes the verified
+// binary and its manifest entry. Catalogs go first so a failed catalog install
+// leaves no manifest entry: otherwise `install --from-config` and autoinstall,
+// which skip anything already in the manifest, would never retry it.
+func commitVerifiedInstall(w io.Writer, destDir, coordinate, relPath string, verified *verify.VerifiedPlugin, installCatalogs func() ([]error, error)) error {
+	unpublished, err := installCatalogs()
+	if err != nil {
+		return fmt.Errorf("installing catalogs for %s:%s: %w", coordinate, verified.Version, err)
+	}
+
 	if err := writeVerifiedBinary(destDir, relPath, verified.Binary); err != nil {
 		return fmt.Errorf("writing plugin binary: %w", err)
 	}
@@ -164,13 +183,6 @@ func pullVerifyInstall(ctx context.Context, w io.Writer, hub *oci.Client, detail
 
 	_, _ = fmt.Fprintf(w, "Successfully installed %s:%s (signed by %s)\n", coordinate, verified.Version, verified.SignerIdentity)
 
-	// The signed config says which catalogs the plugin evaluates; cache them so
-	// `pvtr run` can load them offline. Nothing here executes the binary. The
-	// plugin's verifier is reused, so the trust root is parsed once.
-	unpublished, err := catalog.Install(ctx, w, catalog.NewFetcher(w, hub, verifier), destDir, catalogCoordinates(w, verified.Evaluates))
-	if err != nil {
-		return fmt.Errorf("installing catalogs for %s:%s: %w", coordinate, verified.Version, err)
-	}
 	// An older plugin's evaluates can name a catalog it embeds itself and never
 	// published, so a missing one is reported, not fatal.
 	for _, e := range unpublished {
@@ -228,29 +240,13 @@ func fetchIndex(ctx context.Context, w io.Writer, hub *oci.Client, release *oci.
 }
 
 // pinnedIdentityFor determines the effective PinnedIdentity to enforce and
-// any warning to surface, applying the three-tier precedence:
-//
-//  1. Local manifest pin (non-empty existing.SignerIdentity) — always wins.
-//  2. Hub-declared signer identity (hubIdentity) — used on first install.
-//  3. Open TOFU (empty) — only when both are absent.
-//
-// When a local pin and hubIdentity are both non-empty and differ, a warning
-// message is returned so the caller can inform the user; the local pin is
-// still enforced.
+// any warning to surface, delegating to verify.PinnedIdentityFor.
 func pinnedIdentityFor(existing *manifest.Plugin, hubIdentity string) (pin string, warn string) {
-	if existing != nil && existing.SignerIdentity != "" {
-		localPin := existing.SignerIdentity
-		if hubIdentity != "" && hubIdentity != localPin {
-			warn = fmt.Sprintf(
-				"local signer pin %q differs from hub-declared identity %q — "+
-					"enforcing local pin; uninstall first to accept the new identity",
-				localPin, hubIdentity,
-			)
-		}
-		return localPin, warn
+	var localPin string
+	if existing != nil {
+		localPin = existing.SignerIdentity
 	}
-	// No local pin: seed from hub identity (may be empty → open TOFU).
-	return hubIdentity, ""
+	return verify.PinnedIdentityFor(localPin, hubIdentity, "uninstall first to accept the new identity")
 }
 
 // writeVerifiedBinary writes the verified bytes to {destDir}/{relPath}, +x,
