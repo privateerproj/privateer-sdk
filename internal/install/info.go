@@ -90,6 +90,18 @@ const (
 // coordinate. The report is still written first.
 var ErrNotPublished = errors.New("not published on grc.store")
 
+// ErrInvalidArgument marks an error in the argument Info was given, such as
+// a malformed coordinate or one with a version, so a caller can tell it from
+// a lookup failure with errors.Is. The error's message is unchanged.
+var ErrInvalidArgument = errors.New("invalid argument")
+
+// invalidArgument wraps err so errors.Is matches both err and
+// ErrInvalidArgument, keeping err's message as the whole message.
+type invalidArgument struct{ err error }
+
+func (e invalidArgument) Error() string   { return e.err.Error() }
+func (e invalidArgument) Unwrap() []error { return []error{e.err, ErrInvalidArgument} }
+
 // Info writes what grc.store publishes for one plugin coordinate, and how it
 // relates to what is installed: installed versions, the pinned signer
 // identity, and whether an update is available. It only reads.
@@ -103,10 +115,10 @@ func info(ctx context.Context, w io.Writer, hub pluginDetailSource, hubURL, arg 
 	}
 	namespace, pluginID, version, err := parseCoordinate(arg)
 	if err != nil {
-		return err
+		return invalidArgument{err}
 	}
 	if version != "" {
-		return fmt.Errorf("pvtr info takes a plugin, not a version: use %s/%s", namespace, pluginID)
+		return invalidArgument{fmt.Errorf("pvtr info takes a plugin, not a version: use %s/%s", namespace, pluginID)}
 	}
 	coordinate := namespace + "/" + pluginID
 

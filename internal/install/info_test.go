@@ -402,8 +402,12 @@ func TestInfo_BadArguments(t *testing.T) {
 		"acme/scanner@1.0.0": "takes a plugin, not a version",
 		"local/scanner":      "reserved",
 	} {
-		if _, err := runInfoJSON(t, hub, arg); err == nil || !strings.Contains(err.Error(), want) {
+		_, err := runInfoJSON(t, hub, arg)
+		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("info(%q): expected %q, got %v", arg, want, err)
+		}
+		if !errors.Is(err, ErrInvalidArgument) {
+			t.Errorf("info(%q): expected ErrInvalidArgument in %v", arg, err)
 		}
 	}
 	if len(hub.calls) != 0 {
@@ -416,6 +420,9 @@ func TestInfo_HubFailure(t *testing.T) {
 	_, err := runInfoJSON(t, &infoHubStub{err: errors.New("connection refused")}, infoCoord)
 	if err == nil || !strings.Contains(err.Error(), "looking up acme/scanner on grc.store: connection refused") {
 		t.Errorf("expected the lookup error, got %v", err)
+	}
+	if errors.Is(err, ErrInvalidArgument) || errors.Is(err, ErrNotPublished) {
+		t.Errorf("a hub failure must not read as a bad argument or as not published: %v", err)
 	}
 }
 

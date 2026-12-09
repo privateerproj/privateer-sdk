@@ -1,6 +1,8 @@
 package harness
 
 import (
+	"errors"
+
 	"github.com/spf13/cobra"
 
 	"github.com/privateerproj/privateer-sdk/internal/install"
@@ -19,17 +21,47 @@ func infoCmd(writerFn func() Writer) *cobra.Command {
 			"versions, the signer identity pinned at first install and whether it still matches the hub, " +
 			"and the install command when an update is available. Nothing is installed or changed.\n\n" +
 			"Use it before installing a plugin to see who signs it, or afterwards to check an install " +
-			"against the hub. It exits non-zero when the hub has no such plugin.",
+			"against the hub.\n\n" +
+			"Exit status: 0 when the hub publishes the plugin, 1 when it does not (the report is still " +
+			"printed), 3 when the hub cannot be reached or answers with an error, or the manifest cannot " +
+			"be read, and 4 for a usage error such as a malformed coordinate or one with a version.",
 		Example: "  pvtr info openssf/github-repo\n" +
 			"  pvtr info openssf/github-repo --json",
-		Args:         cobra.ExactArgs(1),
+		Args: func(cmd *cobra.Command, args []string) error {
+			if err := cobra.ExactArgs(1)(cmd, args); err != nil {
+				return &ExitCodeError{Code: BadUsage, Err: err}
+			}
+			return nil
+		},
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			w := writerFn()
 			defer func() { _ = w.Flush() }()
-			return install.Info(cmd.Context(), w, args[0], opts)
+			return infoExitError(install.Info(cmd.Context(), w, args[0], opts))
 		},
 	}
 	cmd.Flags().BoolVar(&opts.JSON, "json", false, "Print the plugin's details as JSON")
+	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		return &ExitCodeError{Code: BadUsage, Err: err}
+	})
 	return cmd
+}
+
+// infoExitError gives each outcome of install.Info its own exit code from the
+// shared set, as outdatedExitError does, so a script can tell them apart:
+// TestFail when the hub does not publish the plugin, BadUsage for a bad
+// argument, and InternalError for anything else, such as a hub that cannot
+// be reached or a manifest that cannot be read.
+func infoExitError(err error) error {
+	if err == nil {
+		return nil
+	}
+	code := InternalError
+	switch {
+	case errors.Is(err, install.ErrInvalidArgument):
+		code = BadUsage
+	case errors.Is(err, install.ErrNotPublished):
+		code = TestFail
+	}
+	return &ExitCodeError{Code: code, Err: err}
 }

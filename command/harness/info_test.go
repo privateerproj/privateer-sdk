@@ -121,3 +121,53 @@ func TestInfoCmd_Errors(t *testing.T) {
 		t.Errorf("expected ErrNotPublished, got %v", err)
 	}
 }
+
+func TestInfoCmd_ExitCodes(t *testing.T) {
+	infoFixture(t)
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(down.Close)
+
+	cases := []struct {
+		name string
+		args []string
+		hub  string // overrides the fixture hub when set
+		code int
+	}{
+		{"published", []string{"acme/scanner"}, "", TestPass},
+		{"not published", []string{"acme/missing"}, "", TestFail},
+		{"hub error", []string{"acme/scanner"}, down.URL, InternalError},
+		{"malformed coordinate", []string{"scanner"}, "", BadUsage},
+		{"version given", []string{"acme/scanner@1.0.0"}, "", BadUsage},
+		{"no argument", nil, "", BadUsage},
+		{"two arguments", []string{"a/b", "c/d"}, "", BadUsage},
+		{"unknown flag", []string{"acme/scanner", "--nope"}, "", BadUsage},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := viper.GetString("hub-url")
+			if tc.hub != "" {
+				viper.Set("hub-url", tc.hub)
+				t.Cleanup(func() { viper.Set("hub-url", hub) })
+			}
+			_, err := runInfoCmd(t, tc.args...)
+			if got := ExitCode(err); got != tc.code {
+				t.Errorf("exit code = %d, want %d (err: %v)", got, tc.code, err)
+			}
+		})
+	}
+}
+
+func TestInfoExitError(t *testing.T) {
+	if infoExitError(nil) != nil {
+		t.Error("expected nil for nil")
+	}
+	other := errors.New("boom")
+	if got := ExitCode(infoExitError(other)); got != InternalError {
+		t.Errorf("unexpected error exit code = %d, want %d", got, InternalError)
+	}
+	if err := infoExitError(other); !errors.Is(err, other) || err.Error() != "boom" {
+		t.Errorf("the mapped error must keep the original: %v", err)
+	}
+}
