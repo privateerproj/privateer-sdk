@@ -172,11 +172,15 @@ func TestSearch_MarksInstalledVersions(t *testing.T) {
 		"acme/github-actions  0.1.0   yes     -",
 		"openssf/github-repo  0.33.2  yes     0.33.2, 0.9.0",
 		`2 of 5 plugins on https://hub.example matching "github".`,
-		"Install one with: pvtr install <plugin>. See its releases and signer with: pvtr info <plugin>.",
+		"Install one with: pvtr install <plugin>\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected %q in:\n%s", want, out)
 		}
+	}
+	// pvtr info lands separately (#426); until then nothing points at it.
+	if strings.Contains(out, "pvtr info") {
+		t.Errorf("search points at pvtr info, which does not exist yet:\n%s", out)
 	}
 }
 
