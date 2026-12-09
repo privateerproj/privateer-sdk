@@ -14,10 +14,12 @@ func verifyCmd(writerFn func() Writer) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "verify [<plugin>[@<version>]...]",
 		Short: "Check installed plugin binaries against the digests recorded at install.",
-		Long: "Check every installed plugin (or only the ones named) the way pvtr run does just before " +
-			"it starts one: the binary must be on disk inside binaries-path and match the sha256 digest " +
-			"recorded in plugins.json at install. With require-signed-plugins on, unsigned installs and " +
-			"installs without a recorded digest are refused as well. Nothing is run or changed.\n\n" +
+		Long: "Check every installed plugin (or only the ones named) with the check pvtr run makes just " +
+			"before it starts one: the binary must be on disk and match the sha256 digest recorded in " +
+			"plugins.json at install. With require-signed-plugins on, unsigned installs and installs " +
+			"without a recorded digest are refused as well. verify also requires each binary to be " +
+			"inside binaries-path, symlinks included, which pvtr run does not check. Nothing is run or " +
+			"changed.\n\n" +
 			"Use it as a CI step before pvtr run to fail early on a modified or missing plugin. It exits " +
 			"non-zero when any plugin is modified, missing, refused or cannot be checked. A plugin " +
 			"installed by an older pvtr has no recorded digest; it is reported as unrecorded and does " +

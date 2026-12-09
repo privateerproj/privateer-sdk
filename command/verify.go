@@ -79,11 +79,13 @@ func (r VerifyResult) Failed() bool {
 }
 
 // VerifyInstalledPlugins re-checks installed plugins against plugins.json
-// without running them: each binary must be on disk, inside binaries-path,
-// and match the digest recorded at install, and each entry must pass
-// require-signed-plugins when it is on. These are the checks `pvtr run`
-// applies just before it starts a plugin, so a CI step can catch a modified
-// or missing plugin before a run. It writes a report to w and returns an
+// without running them: each binary must be on disk and match the digest
+// recorded at install, and each entry must pass require-signed-plugins when
+// it is on. That is the check `pvtr run` applies just before it starts a
+// plugin (verifyInstalledBinary), so a CI step can catch a modified or
+// missing plugin before a run. verify also reads every binary inside
+// binaries-path, so one that resolves outside it, through its recorded path
+// or a symlink, fails; pvtr run does not check that. It writes a report to w and returns an
 // error wrapping ErrVerifyFailed when any plugin fails. It only reads.
 //
 // The recorded digests live in plugins.json next to the binaries, so this
