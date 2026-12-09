@@ -5,22 +5,6 @@ import (
 	"sort"
 )
 
-// requestedSuites returns the suites Mobilize will run: one for each entry in
-// policy.catalogs that names exactly one suite, each suite once.
-func (v *EvaluationOrchestrator) requestedSuites() []*EvaluationSuite {
-	var suites []*EvaluationSuite
-	seen := map[*EvaluationSuite]bool{}
-	for _, requested := range v.config.Policy.ControlCatalogs {
-		matches := v.matchSuites(requested)
-		if len(matches) != 1 || seen[matches[0]] {
-			continue
-		}
-		seen[matches[0]] = true
-		suites = append(suites, matches[0])
-	}
-	return suites
-}
-
 // usedApplicability returns every applicability value listed by a requirement
 // of the suite's resolved catalog, imported requirements included. Requirements
 // are matched against these values, not the groups the catalog declares.
@@ -40,18 +24,19 @@ func usedApplicability(suite *EvaluationSuite) map[string]bool {
 }
 
 // checkApplicability fails when the configured applicability matches no
-// requirement of a requested suite. Every requirement of that suite would be
+// requirement of a planned suite. Every requirement of that suite would be
 // Not Applicable, no step would run for it, and it would report a pass.
 //
-// Only the suites named in policy.catalogs count, after imports resolve. A
+// Only the suites Mobilize planned from policy.catalogs count, after imports
+// resolve. A
 // suite whose requirements list no value is skipped; those requirements are
 // already reported invalid. A configured value that no requested requirement
 // uses is logged, not rejected, because a top-level policy may be shared by
 // services whose catalogs use different values.
-func (v *EvaluationOrchestrator) checkApplicability() error {
+func (v *EvaluationOrchestrator) checkApplicability(planned []*EvaluationSuite) error {
 	configured := v.config.Policy.Applicability
 	usedAnywhere := map[string]bool{}
-	for _, suite := range v.requestedSuites() {
+	for _, suite := range planned {
 		used := usedApplicability(suite)
 		if len(used) == 0 {
 			continue

@@ -423,7 +423,7 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	if len(planned) == 0 {
 		return NO_MATCHING_CATALOGS(v.config.Policy.ControlCatalogs, availableCatalogIDs, "mob60")
 	}
-	if err := v.checkApplicability(); err != nil {
+	if err := v.checkApplicability(planned); err != nil {
 		return err
 	}
 

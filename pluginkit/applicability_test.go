@@ -33,7 +33,7 @@ func declaring(catalog *gemara.ControlCatalog, groups ...string) *gemara.Control
 // orchestratorWith registers a suite for each catalog. requested is
 // policy.catalogs; nil requests every catalog.
 func orchestratorWith(applicability, requested []string, catalogs ...*gemara.ControlCatalog) *EvaluationOrchestrator {
-	cfg := &config.Config{Policy: config.Policy{Applicability: applicability, ControlCatalogs: requested}}
+	cfg := &config.Config{Logger: hclog.NewNullLogger(), Policy: config.Policy{Applicability: applicability, ControlCatalogs: requested}}
 	o := &EvaluationOrchestrator{config: cfg}
 	for _, catalog := range catalogs {
 		o.possibleSuites = append(o.possibleSuites, &EvaluationSuite{CatalogId: catalog.Metadata.Id, catalog: catalog, source: catalog})
@@ -145,7 +145,8 @@ func TestCheckApplicability(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := orchestratorWith(tt.applicability, tt.requested, tt.catalogs...).checkApplicability()
+			o := orchestratorWith(tt.applicability, tt.requested, tt.catalogs...)
+			err := o.checkApplicability(plannedSuites(o))
 			if tt.wantCatalog == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
@@ -176,7 +177,7 @@ func TestCheckApplicability_WarnsAboutUnusedValues(t *testing.T) {
 	var out bytes.Buffer
 	o := orchestratorWith([]string{"maturity-1", "maturity2", "maturity2"}, nil, catalogUsing("cat-a", "maturity-1", "maturity-2"))
 	o.config.Logger = hclog.New(&hclog.LoggerOptions{Output: &out, Level: hclog.Warn})
-	if err := o.checkApplicability(); err != nil {
+	if err := o.checkApplicability(plannedSuites(o)); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got := out.String(); !strings.Contains(got, `unused=["maturity2"]`) {
@@ -185,7 +186,7 @@ func TestCheckApplicability_WarnsAboutUnusedValues(t *testing.T) {
 
 	out.Reset()
 	o.config.Policy.Applicability = []string{"maturity-1", "maturity-2"}
-	if err := o.checkApplicability(); err != nil {
+	if err := o.checkApplicability(plannedSuites(o)); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if out.Len() != 0 {
@@ -313,4 +314,11 @@ func TestMobilize_ApplicabilityComesFromRequirements(t *testing.T) {
 			t.Errorf("%d steps ran, want 1 from the imported requirement", steps)
 		}
 	})
+}
+
+// plannedSuites returns the suites Mobilize would plan, as it passes them to
+// checkApplicability.
+func plannedSuites(o *EvaluationOrchestrator) []*EvaluationSuite {
+	planned, _ := o.planSuites()
+	return planned
 }
