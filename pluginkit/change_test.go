@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/hashicorp/go-hclog"
 )
 
 var (
@@ -226,6 +228,30 @@ func TestChangeManager_Allow(t *testing.T) {
 	cm.permit()
 	if !cm.Permitted() {
 		t.Error("Permitted() is false after the SDK permitted the manager")
+	}
+	cm.CorruptedState = true
+	if cm.Permitted() {
+		t.Error("Permitted() is true while Apply refuses every change for corruption")
+	}
+}
+
+// TestChangeManager_WarnsWithoutAttachedLogger covers a change manager the
+// SDK never attached: Allow and a refused Apply still log, to hclog.Default().
+func TestChangeManager_WarnsWithoutAttachedLogger(t *testing.T) {
+	var out strings.Builder
+	prev := hclog.SetDefault(hclog.New(&hclog.LoggerOptions{Output: &out, Level: hclog.Warn}))
+	t.Cleanup(func() { hclog.SetDefault(prev) })
+
+	cm := &ChangeManager{}
+	cm.AddChange("c", pendingChange())
+	cm.Allow()
+	if ok, _ := cm.Apply("c", "target", nil); ok {
+		t.Fatal("Apply succeeded on a change manager the SDK never permitted")
+	}
+	for _, want := range []string{"ChangeManager.Allow is deprecated", "change refused: invasive is off"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("log is missing %q:\n%s", want, out.String())
+		}
 	}
 }
 

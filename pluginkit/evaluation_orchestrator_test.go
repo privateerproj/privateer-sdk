@@ -1731,25 +1731,4 @@ func TestMobilize_ChangeManager(t *testing.T) {
 			t.Errorf("want only cat-a, marked corrupted; got %d suites", len(r.o.Evaluation_Suites))
 		}
 	})
-
-	t.Run("Allow with invasive off warns", func(t *testing.T) {
-		cm := &ChangeManager{}
-		cm.Allow()
-		cfg := setBasicConfig()
-		cfg.Write = false
-		cfg.Policy.ControlCatalogs = []string{"cat-a"}
-		var out strings.Builder
-		cfg.Logger = hclog.New(&hclog.LoggerOptions{Output: &out, Level: hclog.Warn})
-		cat := getTestCatalogWithID("cat-a")
-		o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
-			{CatalogId: "cat-a", catalog: cat, source: cat, config: cfg, steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step_Pass}}},
-		}}
-		o.AddChangeManager(cm)
-		if err := o.Mobilize(); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if !strings.Contains(out.String(), "ChangeManager.Allow no longer permits changes") {
-			t.Errorf("no warning for Allow; log:\n%s", out.String())
-		}
-	})
 }

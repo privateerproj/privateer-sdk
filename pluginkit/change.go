@@ -27,7 +27,8 @@ type ChangeManager struct {
 	// boundary: loaders get the config before the manager is attached, and a
 	// plugin can change the target without the manager at all.
 	permitted bool
-	// logger reports refused changes. The SDK sets it in Mobilize.
+	// logger reports refused changes. The SDK sets it in Mobilize; until
+	// then, warnings go to hclog.Default().
 	logger hclog.Logger
 	// CorruptedState is true if any change has failed to apply or revert, indicating that the system may be in a bad state.
 	CorruptedState bool `yaml:"bad-state,omitempty"`
@@ -63,11 +64,14 @@ type Change struct {
 // run sets invasive.
 func (cm *ChangeManager) Allow() {
 	cm.Allowed = true
+	cm.log().Warn("ChangeManager.Allow is deprecated and no longer permits changes; register the change manager with EvaluationOrchestrator.AddChangeManager and set invasive")
 }
 
-// Permitted reports whether Apply may run changes in this run.
+// Permitted reports whether Apply may run changes now: the SDK permitted
+// this change manager for an invasive run, and the target state is not
+// corrupted.
 func (cm *ChangeManager) Permitted() bool {
-	return cm.permitted
+	return cm.permitted && !cm.CorruptedState
 }
 
 // permit lets Apply run changes. The SDK calls it only when invasive is on.
@@ -115,9 +119,16 @@ func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput
 }
 
 func (cm *ChangeManager) warn(msg string, changeName string) {
+	cm.log().Warn(msg, "change", changeName)
+}
+
+// log returns the run's logger, or hclog.Default() for a change manager the
+// SDK has not attached, so a refusal is never silent.
+func (cm *ChangeManager) log() hclog.Logger {
 	if cm.logger != nil {
-		cm.logger.Warn(msg, "change", changeName)
+		return cm.logger
 	}
+	return hclog.Default()
 }
 
 // Revert reverts a specific change by name.
