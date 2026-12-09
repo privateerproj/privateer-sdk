@@ -64,8 +64,9 @@ type InfoInstall struct {
 	Version string `json:"version"`
 	// Signed is true when plugins.json records a signature-verified install.
 	Signed bool `json:"signed"`
-	// Published is false when the version is no longer in the hub's release
-	// list. Always true when the hub has no record to compare with.
+	// Published is true when the version is in the hub's release list. It is
+	// false when the hub no longer lists it, and when the hub has no record of
+	// the plugin at all, so it never disagrees with the report's Published.
 	Published bool `json:"published"`
 }
 
@@ -80,6 +81,9 @@ const (
 	IdentityNotInstalled  IdentityStatus = "not-installed"
 	IdentityNotPinned     IdentityStatus = "not-pinned"
 	IdentityHubUndeclared IdentityStatus = "hub-undeclared"
+	// IdentityNotPublished is a local pin with no hub record to compare it
+	// with, because the hub has no plugin at the coordinate.
+	IdentityNotPublished IdentityStatus = "not-published"
 )
 
 // ErrNotPublished is returned by Info when the hub has no plugin at the
@@ -188,7 +192,7 @@ func buildPluginInfo(coordinate, hubURL string, detail *oci.PluginDetail, m *man
 		report.Installed = append(report.Installed, InfoInstall{
 			Version:   p.Version,
 			Signed:    p.Signed(),
-			Published: detail == nil || len(detail.Releases) == 0 || hasRelease(detail, p.Version),
+			Published: detail != nil && hasRelease(detail, p.Version),
 		})
 	}
 
@@ -203,6 +207,8 @@ func buildPluginInfo(coordinate, hubURL string, detail *oci.PluginDetail, m *man
 		report.Identity = IdentityNotInstalled
 	case report.PinnedIdentity == "":
 		report.Identity = IdentityNotPinned
+	case !report.Published:
+		report.Identity = IdentityNotPublished
 	case report.SignerIdentity == "":
 		report.Identity = IdentityHubUndeclared
 	case report.PinnedIdentity == report.SignerIdentity:
@@ -279,7 +285,9 @@ func writePluginInfo(w io.Writer, r PluginInfo) {
 			_, _ = fmt.Fprintf(w, "Update available: pvtr install %s@%s\n", r.Coordinate, r.LatestVersion)
 		}
 		for _, in := range r.Installed {
-			if !in.Published {
+			// Without a hub record the status line already says so; one note
+			// per version would only repeat it.
+			if r.Published && !in.Published {
 				_, _ = fmt.Fprintf(w, "Installed version %s is no longer published on grc.store.\n", in.Version)
 			}
 		}
@@ -298,6 +306,8 @@ func identityText(r PluginInfo) string {
 			". Install will enforce your pinned identity, so verify the rotation with the publisher before re-pinning"
 	case IdentityHubUndeclared:
 		return hubText(r.PinnedIdentity) + " (the hub declares no identity to compare with)"
+	case IdentityNotPublished:
+		return hubText(r.PinnedIdentity) + " (the hub has no record of this plugin to compare with)"
 	default:
 		return "none (installed without a signer pin)"
 	}

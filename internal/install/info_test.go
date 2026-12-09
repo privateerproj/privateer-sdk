@@ -276,11 +276,20 @@ func TestInfo_NotPublished(t *testing.T) {
 	}
 	// The local install is still reported, so a plugin pulled from the hub
 	// does not disappear from view.
-	if report.Published || len(report.Installed) != 1 || !report.Installed[0].Published || report.Identity != IdentityHubUndeclared {
+	if report.Published || len(report.Installed) != 1 || report.Identity != IdentityNotPublished {
 		t.Errorf("unexpected report: %+v", report)
 	}
+	// One answer to "is it published": every installed version agrees with
+	// the top-level field.
+	for _, in := range report.Installed {
+		if in.Published {
+			t.Errorf("installed %s reported as published while the hub has no record", in.Version)
+		}
+	}
 	out, _ := runInfoText(t, hub, infoCoord)
-	if !strings.Contains(out, "Status:    not published on this hub") || strings.Contains(out, "VERSION") {
+	if !strings.Contains(out, "Status:    not published on this hub") || strings.Contains(out, "VERSION") ||
+		!strings.Contains(out, "(the hub has no record of this plugin to compare with)") ||
+		strings.Contains(out, "is no longer published") {
 		t.Errorf("unexpected output:\n%s", out)
 	}
 }
@@ -418,7 +427,9 @@ func TestInfo_EmptyReleaseList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("info: %v", err)
 	}
-	if report.Releases == nil || len(report.Releases) != 0 || !report.Installed[0].Published || report.UpdateAvailable {
+	// The hub has a record but lists no release, so the installed version is
+	// not in its release list.
+	if report.Releases == nil || len(report.Releases) != 0 || report.Installed[0].Published || report.UpdateAvailable {
 		t.Errorf("unexpected report: %+v", report)
 	}
 	if out, _ := runInfoText(t, hub, infoCoord); !strings.Contains(out, "No releases are published.") || !strings.Contains(out, "Latest:    -") {
