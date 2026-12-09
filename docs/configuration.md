@@ -7,10 +7,10 @@ defaults.
 
 ## Harness keys
 
-These drive the harness (`pvtr install` / `publish` / `run` / `list`), not a
-plugin serving itself. Their flags sit on the CLI root, except `--concurrency`,
-which only affects `pvtr run` (the flag also appears on plugin binaries, which
-share the flag set, but a plugin serving itself ignores it).
+These drive the harness (`pvtr install` / `uninstall` / `publish` / `run` /
+`list`), not a plugin serving itself. Their flags sit on the CLI root, except
+`--concurrency`, which only affects `pvtr run` (the flag also appears on plugin
+binaries, which share the flag set, but a plugin serving itself ignores it).
 
 <!-- markdownlint-disable MD013 -->
 

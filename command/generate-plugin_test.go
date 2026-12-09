@@ -12,97 +12,6 @@ import (
 	"github.com/spf13/viper"
 )
 
-func TestResolveSourcePath(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-		unixOnly bool
-	}{
-		{
-			name:     "bare file path gets file:// prepended",
-			input:    "/path/to/catalog.yaml",
-			expected: "file:///path/to/catalog.yaml",
-			unixOnly: true,
-		},
-		// Relative paths are tested separately in TestResolveSourcePathRelative
-		// since the expected value depends on the current working directory.
-		{
-			name:     "https URL passed through",
-			input:    "https://example.com/catalog.yaml",
-			expected: "https://example.com/catalog.yaml",
-		},
-		{
-			name:     "file:// URL passed through",
-			input:    "file:///path/to/catalog.yaml",
-			expected: "file:///path/to/catalog.yaml",
-		},
-		{
-			name:     "http URL passed through for fetcher to handle",
-			input:    "http://example.com/catalog.yaml",
-			expected: "http://example.com/catalog.yaml",
-		},
-		{
-			name:     "other schemes passed through for fetcher to handle",
-			input:    "ftp://example.com/catalog.yaml",
-			expected: "ftp://example.com/catalog.yaml",
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.unixOnly && runtime.GOOS == "windows" {
-				t.Skip("input is a Unix-absolute path; not meaningful on Windows")
-			}
-			result, err := resolveSourcePath(tc.input)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if result != tc.expected {
-				t.Errorf("expected %s, got %s", tc.expected, result)
-			}
-		})
-	}
-}
-
-// TestResolveSourcePathRelative verifies relative paths are resolved against
-// the current working directory. Without this resolution, "catalog.yaml" would
-// become "file://catalog.yaml" -- which url.Parse interprets as host=catalog.yaml
-// and an empty path, silently breaking the fetcher.
-func TestResolveSourcePathRelative(t *testing.T) {
-	tmp := t.TempDir()
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("getwd: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(cwd) })
-
-	if err := os.Chdir(tmp); err != nil {
-		t.Fatalf("chdir: %v", err)
-	}
-
-	got, err := resolveSourcePath("catalog.yaml")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	// Compute the expected value using the same cross-platform logic as
-	// resolveSourcePath: forward slashes, with a leading slash so Windows
-	// drive paths become file:///C:/... rather than file://C:/...
-	expectedAbs, err := filepath.Abs("catalog.yaml")
-	if err != nil {
-		t.Fatalf("filepath.Abs: %v", err)
-	}
-	slashed := filepath.ToSlash(expectedAbs)
-	if !strings.HasPrefix(slashed, "/") {
-		slashed = "/" + slashed
-	}
-	want := "file://" + slashed
-	if got != want {
-		t.Errorf("expected %q, got %q", want, got)
-	}
-}
-
 func TestCopyNonTemplateFile(t *testing.T) {
 	tests := []struct {
 		name            string
@@ -345,4 +254,187 @@ func TestUpdateGeneratedPluginDependencies(t *testing.T) {
 			}
 		})
 	}
+}
+
+func writeTestCatalog(t *testing.T, dir, filename, id string) string {
+	t.Helper()
+	content := "metadata:\n" +
+		"  id: " + id + "\n" +
+		"  version: 1.0.0\n" +
+		"  description: test catalog\n" +
+		"  author:\n" +
+		"    id: test\n" +
+		"    name: Test\n" +
+		"    type: Human\n" +
+		"title: Test Catalog " + id + "\n" +
+		"families:\n" +
+		"  - id: fam1\n" +
+		"    title: Family 1\n" +
+		"    description: test family\n" +
+		"controls:\n" +
+		"  - id: CTRL-1\n" +
+		"    family: fam1\n" +
+		"    title: Control 1\n" +
+		"    objective: test objective\n" +
+		"    assessment-requirements:\n" +
+		"      - id: REQ-1\n" +
+		"        text: test requirement\n"
+	path := filepath.Join(dir, filename)
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("failed to write catalog %s: %v", path, err)
+	}
+	return path
+}
+
+func TestGeneratePlugin_SourcePathLiteralPercent(t *testing.T) {
+	runGen := func(t *testing.T, sourcePath string) (int, string) {
+		t.Helper()
+		templatesDir := t.TempDir()
+		tmplPath := filepath.Join(templatesDir, "id.txt.tmpl")
+		if err := os.WriteFile(tmplPath, []byte("{{.Metadata.Id}}"), 0644); err != nil {
+			t.Fatalf("failed to write template: %v", err)
+		}
+		outDir := t.TempDir()
+		cfg := PluginConfig{
+			TemplatesDir: templatesDir,
+			SourcePath:   sourcePath,
+			OutputDir:    outDir,
+			ServiceName:  "test-svc",
+			Organization: "test-org",
+		}
+		code := generatePlugin(hclog.NewNullLogger(), cfg)
+		got, _ := os.ReadFile(filepath.Join(outDir, "id.txt"))
+		return code, string(got)
+	}
+
+	t.Run("relative literal %20 selects INTENDED over DIFFERENT", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestCatalog(t, tmp, "catalog%20source.yaml", "INTENDED")
+		writeTestCatalog(t, tmp, "catalog source.yaml", "DIFFERENT")
+		t.Chdir(tmp)
+
+		templatesDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(templatesDir, "id.txt.tmpl"), []byte("{{.Metadata.Id}}"), 0644); err != nil {
+			t.Fatalf("failed to write template: %v", err)
+		}
+		outDir := t.TempDir()
+		code := generatePlugin(hclog.NewNullLogger(), PluginConfig{
+			TemplatesDir: templatesDir,
+			SourcePath:   "catalog%20source.yaml",
+			OutputDir:    outDir,
+			ServiceName:  "test-svc",
+			Organization: "test-org",
+		})
+		if code != TestPass {
+			t.Fatalf("expected TestPass (%d), got %d", TestPass, code)
+		}
+		got, err := os.ReadFile(filepath.Join(outDir, "id.txt"))
+		if err != nil {
+			t.Fatalf("failed to read rendered output: %v", err)
+		}
+		if string(got) != "INTENDED" {
+			t.Errorf("expected rendered ID %q, got %q", "INTENDED", string(got))
+		}
+		writtenCatalog, err := os.ReadFile(filepath.Join(outDir, "data", "catalogs", "catalog_INTENDED_1_0_0.yaml"))
+		if err != nil {
+			t.Fatalf("expected generated catalog for INTENDED, got error: %v", err)
+		}
+		if !strings.Contains(string(writtenCatalog), "id: INTENDED") {
+			t.Errorf("expected generated catalog to contain INTENDED, got:\n%s", string(writtenCatalog))
+		}
+	})
+
+	t.Run("absolute literal %20 selects INTENDED over DIFFERENT", func(t *testing.T) {
+		tmp := t.TempDir()
+		intendedPath := writeTestCatalog(t, tmp, "catalog%20source.yaml", "INTENDED")
+		writeTestCatalog(t, tmp, "catalog source.yaml", "DIFFERENT")
+
+		code, got := runGen(t, intendedPath)
+		if code != TestPass {
+			t.Fatalf("expected TestPass (%d), got %d", TestPass, code)
+		}
+		if got != "INTENDED" {
+			t.Errorf("expected rendered ID %q, got %q", "INTENDED", got)
+		}
+	})
+
+	t.Run("relative literal %20 when decoded counterpart absent", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestCatalog(t, tmp, "catalog%20source.yaml", "INTENDED")
+		t.Chdir(tmp)
+
+		code, got := runGen(t, "catalog%20source.yaml")
+		if code != TestPass {
+			t.Fatalf("expected TestPass (%d), got %d", TestPass, code)
+		}
+		if got != "INTENDED" {
+			t.Errorf("expected rendered ID %q, got %q", "INTENDED", got)
+		}
+	})
+
+	t.Run("relative literal %2520 not double-decoded", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestCatalog(t, tmp, "catalog%2520source.yaml", "DOUBLE_ESCAPED")
+		writeTestCatalog(t, tmp, "catalog%20source.yaml", "SINGLE_ESCAPED")
+		t.Chdir(tmp)
+
+		code, got := runGen(t, "catalog%2520source.yaml")
+		if code != TestPass {
+			t.Fatalf("expected TestPass (%d), got %d", TestPass, code)
+		}
+		if got != "DOUBLE_ESCAPED" {
+			t.Errorf("expected rendered ID %q, got %q", "DOUBLE_ESCAPED", got)
+		}
+	})
+
+	t.Run("relative filename with space", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestCatalog(t, tmp, "catalog source.yaml", "WITH_SPACE")
+		t.Chdir(tmp)
+
+		code, got := runGen(t, "catalog source.yaml")
+		if code != TestPass {
+			t.Fatalf("expected TestPass (%d), got %d", TestPass, code)
+		}
+		if got != "WITH_SPACE" {
+			t.Errorf("expected rendered ID %q, got %q", "WITH_SPACE", got)
+		}
+	})
+
+	t.Run("explicit encoded file URI selects space filename", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestCatalog(t, tmp, "catalog source.yaml", "SPACE_VIA_URI")
+		writeTestCatalog(t, tmp, "catalog%20source.yaml", "LITERAL_PERCENT")
+		t.Chdir(tmp)
+
+		code, got := runGen(t, "file://./catalog%20source.yaml")
+		if code != TestPass {
+			t.Fatalf("expected TestPass (%d), got %d", TestPass, code)
+		}
+		if got != "SPACE_VIA_URI" {
+			t.Errorf("expected rendered ID %q, got %q", "SPACE_VIA_URI", got)
+		}
+	})
+
+	t.Run("explicit file URI with %2520 selects literal %20 filename", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeTestCatalog(t, tmp, "catalog%20source.yaml", "INTENDED")
+		writeTestCatalog(t, tmp, "catalog source.yaml", "DIFFERENT")
+		t.Chdir(tmp)
+
+		code, got := runGen(t, "file://./catalog%2520source.yaml")
+		if code != TestPass {
+			t.Fatalf("expected TestPass (%d), got %d", TestPass, code)
+		}
+		if got != "INTENDED" {
+			t.Errorf("expected rendered ID %q, got %q", "INTENDED", got)
+		}
+	})
+
+	t.Run("unsupported URI scheme returns InternalError", func(t *testing.T) {
+		code, _ := runGen(t, "ftp://example.com/catalog.yaml")
+		if code != InternalError {
+			t.Errorf("expected InternalError (%d), got %d", InternalError, code)
+		}
+	})
 }
