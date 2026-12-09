@@ -131,8 +131,13 @@ func TestSearch_SignedOnly(t *testing.T) {
 		t.Errorf("signed-only = %s", got)
 	}
 	out, _ := runSearchText(t, searchListing(), SearchOptions{Terms: []string{"repo"}, SignedOnly: true})
-	if !strings.Contains(out, `2 of 5 signed plugins on https://hub.example matching "repo".`) {
+	// 4 of the 5 listed plugins are signed, so the summary counts those 4.
+	if !strings.Contains(out, `2 of 4 signed plugins on https://hub.example matching "repo".`) {
 		t.Errorf("unexpected summary:\n%s", out)
+	}
+	out, _ = runSearchText(t, searchListing(), SearchOptions{Terms: []string{"nothing-matches"}, SignedOnly: true})
+	if !strings.Contains(out, `No signed plugins matching "nothing-matches" on https://hub.example (4 listed).`) {
+		t.Errorf("unexpected empty summary:\n%s", out)
 	}
 }
 

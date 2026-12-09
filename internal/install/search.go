@@ -78,7 +78,9 @@ func search(ctx context.Context, w io.Writer, hub pluginBrowser, hubURL string, 
 
 // searchScan counts what matchPlugins saw, for the summary line.
 type searchScan struct {
-	// Listed is how many valid plugins the hub listed.
+	// Listed is how many valid plugins the hub listed, counting only signed
+	// ones with --signed, so the summary's "N of M signed plugins" compares
+	// like with like.
 	Listed int
 	// Skipped is how many hub entries were dropped because their coordinate
 	// is not a valid grc.store coordinate.
@@ -137,10 +139,13 @@ func matchPlugins(items []oci.BrowseItem, terms []string, signedOnly bool, insta
 			continue
 		}
 		seen[coord] = true
+		if signedOnly && !it.Signed {
+			continue
+		}
 		scan.Listed++
 
 		rank, ok := searchRank(strings.ToLower(it.Namespace), strings.ToLower(it.PluginID), terms)
-		if !ok || (signedOnly && !it.Signed) {
+		if !ok {
 			continue
 		}
 		latest := it.LatestVersion
