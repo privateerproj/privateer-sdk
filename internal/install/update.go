@@ -27,7 +27,9 @@ const (
 	// published on the hub).
 	UpdateStatusSkipped = "skipped"
 	// UpdateStatusIdentityChanged: the hub declares a signer identity other
-	// than the one pinned locally, so the update was not attempted.
+	// than the one pinned locally, and update does not attempt the release.
+	// pvtr install would still try it, enforcing the pin against the real
+	// signature; update leaves that choice to the user.
 	UpdateStatusIdentityChanged = "identity-changed"
 	// UpdateStatusFailed: the hub lookup or the install failed.
 	UpdateStatusFailed = "failed"
@@ -107,9 +109,10 @@ type updater struct {
 // the same lookup as Outdated, so the two agree, and installs through
 // FromStore, so the signature, digest chain and the locally pinned signer
 // identity are enforced as they are for `pvtr install`. A plugin whose
-// identity on the hub no longer matches the local pin is not attempted:
-// install would refuse its new release, and accepting a rotated identity is
-// left to the user.
+// declared identity on the hub no longer matches the local pin is not
+// attempted. Install would warn and enforce the pin against the release's
+// real signature, so a release still signed by the pinned identity would
+// install; update does not decide that unattended, and leaves it to the user.
 //
 // It reads the active config for targets that pin a plugin version: pvtr run
 // keeps using a pinned version after an update, so those targets are named in
@@ -208,8 +211,8 @@ func updateOne(ctx context.Context, w io.Writer, u updater, entry *manifest.Plug
 	r.To = o.Latest
 	if o.IdentityChanged {
 		r.Status = UpdateStatusIdentityChanged
-		r.Reason = fmt.Sprintf("grc.store now declares signer %s, but %s is pinned locally, so install would refuse %s; verify the rotation with the publisher before re-pinning",
-			hubText(o.HubIdentity), hubText(o.PinnedIdentity), o.Latest)
+		r.Reason = fmt.Sprintf("grc.store now declares signer %s, but %s is pinned locally, so update does not attempt %s. pvtr install %s@%s still checks the release against your pin; verify the rotation with the publisher before re-pinning",
+			hubText(o.HubIdentity), hubText(o.PinnedIdentity), o.Latest, o.coordinate, o.Latest)
 		return r
 	}
 	if opts.DryRun {

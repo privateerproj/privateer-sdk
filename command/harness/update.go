@@ -20,9 +20,11 @@ func updateCmd(writerFn func() Writer) *cobra.Command {
 			"ones named) that has one. What counts as out of date is the same as for pvtr outdated.\n\n" +
 			"Each release is installed the way pvtr install installs it: the signature, digest chain " +
 			"and the signer identity pinned at first install are all verified. A plugin whose signer " +
-			"identity on grc.store no longer matches the pinned one is not updated; verify the " +
-			"rotation with the publisher first. Plugins installed with --local, GitHub Releases " +
-			"installs and plugins no longer on grc.store are skipped. One plugin failing does not " +
+			"identity declared on grc.store no longer matches the pinned one is not attempted: " +
+			"pvtr install still checks such a release against the pin, and update leaves that to " +
+			"you. Verify the rotation with the publisher before re-pinning. Plugins installed with " +
+			"--local, GitHub Releases installs and plugins no longer on grc.store are skipped. One " +
+			"plugin failing does not " +
 			"stop the others.\n\n" +
 			"The old versions stay installed unless --prune is set. --prune removes the versions an " +
 			"update replaced, but keeps any version a target in the config pins with its version " +

@@ -189,6 +189,7 @@ func TestUpdate_IdentityChangedIsNotAttempted(t *testing.T) {
 	}
 	for _, want := range []string{
 		`Not updating acme/rotated 1.0.0: grc.store now declares signer "keyless:https://other.example#new.yml"`,
+		"so update does not attempt 2.0.0. pvtr install acme/rotated@2.0.0 still checks the release against your pin",
 		"verify the rotation with the publisher before re-pinning",
 		"Updated acme/scanner 1.0.0 -> 1.2.0",
 		"1 updated, 1 failed.",
