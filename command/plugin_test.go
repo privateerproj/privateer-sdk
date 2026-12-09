@@ -1,10 +1,12 @@
 package command
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
 	"github.com/privateerproj/privateer-sdk/pluginkit"
+	"github.com/spf13/viper"
 )
 
 var (
@@ -91,5 +93,22 @@ func TestVersionCommand(t *testing.T) {
 	}
 	if cmd.Run == nil {
 		t.Error("Expected cmd.Run to be set")
+	}
+}
+
+func TestVersionCommandVerboseFlag(t *testing.T) {
+	defer viper.Reset()
+	cmd := versionCommand(buildVersion, buildGitCommitHash, buildTime)
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"-v"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("version -v returned an error: %v", err)
+	}
+	for _, want := range []string{"Commit:", buildGitCommitHash, "Build Time:", buildTime} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("verbose output %q does not contain %q", out.String(), want)
+		}
 	}
 }
