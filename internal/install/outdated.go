@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/mod/semver"
@@ -22,7 +23,11 @@ const (
 	StatusUpdateAvailable = "update-available"
 	StatusNotOnHub        = "not-found"
 	StatusLocal           = "local"
-	StatusError           = "error"
+	// StatusNotFromHub is an entry with no grc.store coordinate: a GitHub
+	// Releases install, whose owner/repo name may match an unrelated plugin on
+	// the hub, so it is not looked up.
+	StatusNotFromHub = "not-from-hub"
+	StatusError      = "error"
 )
 
 // pluginDetailSource is the hub lookup Outdated needs; *oci.Client is one.
@@ -41,9 +46,20 @@ type OutdatedOptions struct {
 	ExitCode bool
 }
 
-// ErrUpdatesAvailable is returned by Outdated with ExitCode set when at least
-// one installed plugin has a newer version on grc.store.
-var ErrUpdatesAvailable = errors.New("updates are available")
+// Errors Outdated returns, so a caller can tell the outcomes apart (the
+// command maps each to its own exit code). When lookups fail and updates are
+// also found with ExitCode set, the error wraps both.
+var (
+	// ErrUpdatesAvailable means at least one installed plugin has a newer
+	// version on grc.store. Only returned with ExitCode set.
+	ErrUpdatesAvailable = errors.New("updates are available")
+	// ErrHubLookup means at least one plugin could not be checked: the hub
+	// lookup failed or returned a version that is not valid semver.
+	ErrHubLookup = errors.New("grc.store lookup failed")
+	// ErrNotInstalled means a plugin named on the command line is not
+	// installed.
+	ErrNotInstalled = errors.New("not installed")
+)
 
 // OutdatedPlugin is one installed plugin compared with grc.store.
 type OutdatedPlugin struct {
@@ -54,21 +70,25 @@ type OutdatedPlugin struct {
 	// InstalledUnpublished is true when the installed version is no longer
 	// in the hub's release list.
 	InstalledUnpublished bool `json:"installedUnpublished,omitempty"`
-	// IdentityChanged is true when the hub's signer identity differs from the
-	// identity pinned locally at first install; install will refuse an update
-	// signed by the new identity until the plugin is uninstalled.
+	// IdentityChanged is true when the hub's declared signer identity differs
+	// from the identity pinned locally at first install. Install keeps
+	// enforcing the local pin and only warns about the difference.
 	IdentityChanged bool   `json:"identityChanged,omitempty"`
 	PinnedIdentity  string `json:"pinnedIdentity,omitempty"`
 	HubIdentity     string `json:"hubIdentity,omitempty"`
 	// Error holds the lookup error when Status is "error".
 	Error string `json:"error,omitempty"`
+
+	// coordinate is the grc.store coordinate the update command installs.
+	coordinate string
 }
 
 // Outdated compares the latest installed version of each installed plugin
 // with the latest version grc.store publishes and writes a report to w. It
 // only reads: nothing is installed or changed. A lookup that fails for one
-// plugin is reported for that plugin and makes Outdated return an error after
-// the report, so one unreachable entry does not hide the rest.
+// plugin is reported for that plugin and makes Outdated return an error
+// wrapping ErrHubLookup after the report, so one unreachable entry does not
+// hide the rest.
 func Outdated(ctx context.Context, w io.Writer, opts OutdatedOptions) error {
 	return outdated(ctx, w, oci.NewClient(), opts)
 }
@@ -113,13 +133,14 @@ func outdated(ctx context.Context, w io.Writer, hub pluginDetailSource, opts Out
 			updates++
 		}
 	}
+	var errs []error
 	if len(failed) > 0 {
-		return fmt.Errorf("could not check %s on grc.store", strings.Join(failed, ", "))
+		errs = append(errs, fmt.Errorf("could not check %s on grc.store: %w", strings.Join(failed, ", "), ErrHubLookup))
 	}
 	if opts.ExitCode && updates > 0 {
-		return ErrUpdatesAvailable
+		errs = append(errs, ErrUpdatesAvailable)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // pluginsToCheck returns the installed plugin names to check, sorted: the
@@ -142,7 +163,7 @@ func pluginsToCheck(m *manifest.Manifest, binDir string, requested []string) ([]
 		for _, r := range requested {
 			name := strings.TrimSpace(r)
 			if !installed[name] {
-				return nil, fmt.Errorf("%s is not installed in %s", name, binDir)
+				return nil, fmt.Errorf("%s is %w in %s", name, ErrNotInstalled, binDir)
 			}
 			if !seen[name] {
 				seen[name] = true
@@ -156,18 +177,19 @@ func pluginsToCheck(m *manifest.Manifest, binDir string, requested []string) ([]
 
 // checkOutdated compares one installed entry with the hub's record.
 func checkOutdated(ctx context.Context, hub pluginDetailSource, entry *manifest.Plugin) OutdatedPlugin {
-	p := OutdatedPlugin{Name: entry.Name, Installed: entry.Version, PinnedIdentity: entry.SignerIdentity}
+	p := OutdatedPlugin{Name: entry.Name, Installed: entry.Version, PinnedIdentity: entry.SignerIdentity, coordinate: entry.Coordinate}
 
 	// --local installs have no grc.store coordinate to compare against.
-	coordinate := entry.Coordinate
-	if coordinate == "" && !strings.HasPrefix(entry.Name, "local/") {
-		// Older grc.store installs may predate the coordinate field; the name
-		// is the coordinate for them.
-		coordinate = entry.Name
-	}
-	namespace, pluginID, ok := strings.Cut(coordinate, "/")
-	if strings.HasPrefix(entry.Name, "local/") || !ok || namespace == "" || pluginID == "" {
+	if strings.HasPrefix(entry.Name, "local/") {
 		p.Status = StatusLocal
+		return p
+	}
+	// The coordinate field landed with the grc.store installer, so an entry
+	// without one is a GitHub Releases install. Its owner/repo name is not a
+	// hub coordinate and could match an unrelated plugin, so it is skipped.
+	namespace, pluginID, ok := strings.Cut(entry.Coordinate, "/")
+	if !ok || namespace == "" || pluginID == "" {
+		p.Status = StatusNotFromHub
 		return p
 	}
 
@@ -182,13 +204,22 @@ func checkOutdated(ctx context.Context, hub pluginDetailSource, entry *manifest.
 		return p
 	}
 
+	// The latest version is printed into a command the user is told to run,
+	// and the hub URL is configurable, so anything but semver is rejected
+	// rather than passed on. Semver allows only [0-9A-Za-z.+-].
+	if detail.LatestVersion != "" && !isSemver(detail.LatestVersion) {
+		p.Status = StatusError
+		p.Error = fmt.Sprintf("grc.store returned a latest version that is not valid semver: %q", detail.LatestVersion)
+		return p
+	}
+
 	p.Latest = detail.LatestVersion
 	p.HubIdentity = detail.SignerIdentity
 	p.IdentityChanged = entry.SignerIdentity != "" && detail.SignerIdentity != "" &&
 		entry.SignerIdentity != detail.SignerIdentity
 	p.InstalledUnpublished = len(detail.Releases) > 0 && !hasRelease(detail, entry.Version)
 
-	if detail.LatestVersion != "" && compareSemver(detail.LatestVersion, entry.Version) > 0 {
+	if detail.LatestVersion != "" && manifest.CompareVersions(detail.LatestVersion, entry.Version) > 0 {
 		p.Status = StatusUpdateAvailable
 	} else {
 		p.Status = StatusUpToDate
@@ -205,15 +236,16 @@ func hasRelease(detail *oci.PluginDetail, version string) bool {
 	return false
 }
 
-// compareSemver orders two versions as semver, accepting them with or without
-// a leading "v". If either is not valid semver it falls back to comparing the
-// strings, like the manifest's own version ordering.
-func compareSemver(a, b string) int {
-	va, vb := "v"+normalizeVersion(a), "v"+normalizeVersion(b)
-	if semver.IsValid(va) && semver.IsValid(vb) {
-		return semver.Compare(va, vb)
-	}
-	return strings.Compare(a, b)
+// isSemver reports whether v is a semver version, with or without a leading
+// "v".
+func isSemver(v string) bool {
+	return semver.IsValid("v" + normalizeVersion(v))
+}
+
+// hubText quotes a string that came from the hub for printing, so control
+// characters such as ANSI escapes are shown escaped rather than interpreted.
+func hubText(s string) string {
+	return strconv.Quote(s)
 }
 
 // writeOutdatedTable prints the report as tab-separated columns (the harness
@@ -237,19 +269,15 @@ func writeOutdatedTable(w io.Writer, report []OutdatedPlugin, binDir string) {
 	for _, p := range report {
 		switch p.Status {
 		case StatusUpdateAvailable:
-			note := fmt.Sprintf("Update %s with: pvtr install %s@%s", p.Name, p.Name, p.Latest)
-			if p.IdentityChanged {
-				note += fmt.Sprintf(" (this will fail: the hub's signer identity %s differs from the one pinned at install, %s; "+
-					"if the publisher really changed it, run pvtr uninstall %s first)", p.HubIdentity, p.PinnedIdentity, p.Name)
-			}
-			notes = append(notes, note)
-		case StatusUpToDate:
-			if p.IdentityChanged {
-				notes = append(notes, fmt.Sprintf("%s: the hub's signer identity %s differs from the one pinned at install, %s",
-					p.Name, p.HubIdentity, p.PinnedIdentity))
-			}
+			// p.Latest passed isSemver, so it is safe to print in a command.
+			notes = append(notes, fmt.Sprintf("Update %s with: pvtr install %s@%s", p.Name, p.coordinate, p.Latest))
 		case StatusError:
-			notes = append(notes, fmt.Sprintf("%s: %s", p.Name, p.Error))
+			notes = append(notes, fmt.Sprintf("%s: %s", p.Name, hubText(p.Error)))
+		}
+		if p.IdentityChanged {
+			notes = append(notes, fmt.Sprintf("%s: grc.store declares signer identity %s, which differs from the identity pinned at install, %s; "+
+				"install will enforce your pinned identity, so verify the rotation with the publisher before re-pinning",
+				p.Name, hubText(p.HubIdentity), hubText(p.PinnedIdentity)))
 		}
 		if p.InstalledUnpublished {
 			notes = append(notes, fmt.Sprintf("%s: installed version %s is no longer published on grc.store", p.Name, p.Installed))
@@ -273,6 +301,8 @@ func statusText(p OutdatedPlugin) string {
 		return "not on grc.store"
 	case StatusLocal:
 		return "local install (not checked)"
+	case StatusNotFromHub:
+		return "not from grc.store (not checked)"
 	default:
 		return "check failed"
 	}

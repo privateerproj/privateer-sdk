@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -97,8 +98,8 @@ func TestOutdatedCmd_ExitCodeAndJSON(t *testing.T) {
 	outdatedFixture(t, "1.1.0")
 
 	w, err := runOutdatedCmd(t, "--json", "--exit-code")
-	if !errors.Is(err, install.ErrUpdatesAvailable) {
-		t.Fatalf("expected ErrUpdatesAvailable, got %v", err)
+	if !errors.Is(err, install.ErrUpdatesAvailable) || ExitCode(err) != TestFail {
+		t.Fatalf("expected ErrUpdatesAvailable with exit code %d, got %v (%d)", TestFail, err, ExitCode(err))
 	}
 	var report []install.OutdatedPlugin
 	if err := json.Unmarshal(w.Bytes(), &report); err != nil {
@@ -115,7 +116,55 @@ func TestOutdatedCmd_NamedPlugin(t *testing.T) {
 	if _, err := runOutdatedCmd(t, "acme/scanner", "--exit-code"); err != nil {
 		t.Errorf("expected an up-to-date plugin to pass, got %v", err)
 	}
-	if _, err := runOutdatedCmd(t, "acme/other"); err == nil || !strings.Contains(err.Error(), "not installed") {
-		t.Errorf("expected a not-installed error, got %v", err)
+	if _, err := runOutdatedCmd(t, "acme/other"); err == nil || !strings.Contains(err.Error(), "not installed") || ExitCode(err) != BadUsage {
+		t.Errorf("expected a not-installed error with exit code %d, got %v (%d)", BadUsage, err, ExitCode(err))
+	}
+}
+
+func TestOutdatedCmd_ExitCodes(t *testing.T) {
+	t.Run("hub lookup failure", func(t *testing.T) {
+		outdatedFixture(t, "1.1.0")
+		viper.Set("hub-url", "http://127.0.0.1:1") // nothing listens here
+		_, err := runOutdatedCmd(t, "--exit-code")
+		if !errors.Is(err, install.ErrHubLookup) || ExitCode(err) != InternalError {
+			t.Errorf("expected exit code %d for a failed lookup, got %v (%d)", InternalError, err, ExitCode(err))
+		}
+	})
+	t.Run("unreadable manifest", func(t *testing.T) {
+		outdatedFixture(t, "1.1.0")
+		if err := os.WriteFile(filepath.Join(viper.GetString("binaries-path"), "plugins.json"), []byte("not json"), 0o644); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if _, err := runOutdatedCmd(t); ExitCode(err) != InternalError {
+			t.Errorf("expected exit code %d, got %v (%d)", InternalError, err, ExitCode(err))
+		}
+	})
+	t.Run("unknown flag", func(t *testing.T) {
+		outdatedFixture(t, "1.1.0")
+		if _, err := runOutdatedCmd(t, "--nope"); ExitCode(err) != BadUsage {
+			t.Errorf("expected exit code %d, got %v (%d)", BadUsage, err, ExitCode(err))
+		}
+	})
+	t.Run("up to date", func(t *testing.T) {
+		outdatedFixture(t, "1.0.0")
+		if _, err := runOutdatedCmd(t, "--exit-code"); ExitCode(err) != TestPass {
+			t.Errorf("expected exit code 0, got %v (%d)", err, ExitCode(err))
+		}
+	})
+}
+
+func TestExitCode(t *testing.T) {
+	if got := ExitCode(nil); got != 0 {
+		t.Errorf("ExitCode(nil) = %d", got)
+	}
+	if got := ExitCode(errors.New("plain")); got != 1 {
+		t.Errorf("a plain error should exit 1, got %d", got)
+	}
+	wrapped := fmt.Errorf("context: %w", &ExitCodeError{Code: BadUsage, Err: errors.New("bad")})
+	if got := ExitCode(wrapped); got != BadUsage {
+		t.Errorf("a wrapped ExitCodeError should keep its code, got %d", got)
+	}
+	if wrapped.Error() != "context: bad" {
+		t.Errorf("unexpected message %q", wrapped.Error())
 	}
 }
