@@ -588,3 +588,46 @@ func TestUpdate_HubTextIsEscaped(t *testing.T) {
 		}
 	}
 }
+
+// --dry-run --prune asks Uninstall's dry run about each version, so a version
+// the real run would refuse is reported, not listed as "Would prune".
+func TestUpdate_PruneDryRunGoesThroughUninstall(t *testing.T) {
+	binDir, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"), grcEntry("acme/scanner", "1.1.0"))
+	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.1.0", "1.0.0")
+	var asked []string
+	refusing := func(w io.Writer, arg string, opts UninstallOptions) error {
+		if !opts.DryRun {
+			t.Errorf("a dry run called Uninstall for real on %s", arg)
+			return nil
+		}
+		asked = append(asked, arg)
+		if arg == "acme/scanner@1.0.0" {
+			return errors.New("refusing to delete a binary outside the binaries directory")
+		}
+		return Uninstall(w, arg, opts)
+	}
+
+	var buf bytes.Buffer
+	err := update(context.Background(), &buf, updater{hub: hub, install: inst.install, uninstall: refusing}, UpdateOptions{DryRun: true, Prune: true})
+	if !errors.Is(err, ErrUpdateFailed) {
+		t.Fatalf("expected the refused prune to fail the dry run, got %v", err)
+	}
+	if got := strings.Join(asked, ","); got != "acme/scanner@1.0.0,acme/scanner@1.1.0" {
+		t.Errorf("asked Uninstall about %s", got)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"  Would prune acme/scanner 1.1.0",
+		"  Could not prune acme/scanner 1.0.0: refusing to delete a binary outside the binaries directory",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "Would prune acme/scanner 1.0.0") {
+		t.Errorf("listed a version the real run would refuse:\n%s", out)
+	}
+	if got := strings.Join(installedKeys(t, binDir), ","); got != "acme/scanner@1.0.0,acme/scanner@1.1.0" {
+		t.Errorf("dry run changed the install: %s", got)
+	}
+}

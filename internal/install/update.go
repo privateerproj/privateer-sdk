@@ -291,9 +291,12 @@ func pinsVersion(pins []ConfigPin, version string) bool {
 
 // prune removes the versions of r's plugin that were installed before the
 // update (m is the manifest as loaded before any install), keeping the ones a
-// target pins. With dryRun it only lists them. Each removal goes through
-// Uninstall, so its manifest-first ordering and symlink-safe deletes apply.
-// Uninstall's own output is dropped; the result reports each version.
+// target pins. Each removal goes through Uninstall, so its manifest-first
+// ordering and symlink-safe deletes apply; with dryRun it goes through
+// Uninstall's dry run, so the same planning and containment checks decide
+// what would be pruned, and a version the real run would refuse is reported
+// as a prune error rather than listed. Uninstall's own output is dropped; the
+// result reports each version.
 func prune(u updater, m *manifest.Manifest, r *UpdateResult, pins []ConfigPin, dryRun bool) {
 	for _, old := range m.Versions(r.Name) {
 		switch {
@@ -301,10 +304,8 @@ func prune(u updater, m *manifest.Manifest, r *UpdateResult, pins []ConfigPin, d
 			// Already the new version; nothing to prune.
 		case pinsVersion(pins, old.Version):
 			r.Kept = append(r.Kept, old.Version)
-		case dryRun:
-			r.Pruned = append(r.Pruned, old.Version)
 		default:
-			if err := u.uninstall(io.Discard, r.Name+"@"+old.Version, UninstallOptions{}); err != nil {
+			if err := u.uninstall(io.Discard, r.Name+"@"+old.Version, UninstallOptions{DryRun: dryRun}); err != nil {
 				r.PruneErrors = append(r.PruneErrors, fmt.Sprintf("%s: %v", old.Version, err))
 				continue
 			}
