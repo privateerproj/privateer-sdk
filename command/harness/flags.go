@@ -3,7 +3,6 @@ package harness
 import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
-
 )
 
 // SetHarnessFlags registers the harness-global flags on a harness's root command
