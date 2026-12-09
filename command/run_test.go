@@ -1,7 +1,10 @@
 package command
 
 import (
+	"bytes"
+	"errors"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -376,4 +379,63 @@ func TestRunParallel(t *testing.T) {
 			t.Errorf("peak in-flight = %d, want exactly %d", peak.Load(), cap)
 		}
 	})
+}
+
+// TestSettleStart covers how runOne reads a plugin's Start result. The plugin
+// controls both the code and the error, so an unknown code or an error paired
+// with TestPass must never count as a success.
+func TestSettleStart(t *testing.T) {
+	tests := []struct {
+		name           string
+		code           int
+		err            error
+		wantCode       int
+		wantSuccessful bool
+		wantError      bool
+		wantLog        string
+	}{
+		{"pass", TestPass, nil, TestPass, true, false, ""},
+		{"fail", TestFail, nil, TestFail, false, false, ""},
+		{"no tests", NoTests, nil, NoTests, false, false, ""},
+		{"fail with error", TestFail, errors.New("boom"), TestFail, false, true, ""},
+		{"pass with error", TestPass, errors.New("boom"), InternalError, false, true, ""},
+		{"unknown code", 7, nil, InternalError, false, false, "unknown exit code 7"},
+		{"negative code", -1, nil, InternalError, false, false, "unknown exit code -1"},
+		{"unknown code with error", 42, errors.New("boom"), InternalError, false, true, "unknown exit code 42"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := hclog.New(&hclog.LoggerOptions{Output: &buf, Level: hclog.Error})
+			pkg := &PluginPkg{ServiceTarget: "svc"}
+			got := settleStart(logger, pkg, tt.code, tt.err)
+			if got != tt.wantCode {
+				t.Errorf("code = %d, want %d", got, tt.wantCode)
+			}
+			if pkg.Successful != tt.wantSuccessful {
+				t.Errorf("Successful = %v, want %v", pkg.Successful, tt.wantSuccessful)
+			}
+			if (pkg.Error != nil) != tt.wantError {
+				t.Errorf("Error = %v, want set: %v", pkg.Error, tt.wantError)
+			}
+			if tt.wantLog != "" && !strings.Contains(buf.String(), tt.wantLog) {
+				t.Errorf("log %q does not contain %q", buf.String(), tt.wantLog)
+			}
+		})
+	}
+}
+
+// TestRunSequential_UnknownCodeIsNotAPass is the end to end shape of the bug:
+// one plugin reporting a code outside the canonical set must not let the run
+// exit TestPass.
+func TestRunSequential_UnknownCodeIsNotAPass(t *testing.T) {
+	got := runSequential(pkgs(2), func(num int, _ *PluginPkg) (int, bool) {
+		if num == 2 {
+			return 42, false
+		}
+		return TestPass, false
+	})
+	if got != InternalError {
+		t.Errorf("exit = %d, want %d", got, InternalError)
+	}
 }
