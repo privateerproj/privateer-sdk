@@ -8,8 +8,6 @@ import (
 	"sort"
 	"strings"
 
-	"golang.org/x/mod/semver"
-
 	"github.com/privateerproj/privateer-sdk/config"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 	"github.com/privateerproj/privateer-sdk/internal/oci"
@@ -111,7 +109,7 @@ func installedByCoordinate(m *manifest.Manifest) map[string][]string {
 		}
 	}
 	for coord, versions := range out {
-		sort.Slice(versions, func(i, j int) bool { return searchVersionLess(versions[j], versions[i]) })
+		sort.Slice(versions, func(i, j int) bool { return manifest.CompareVersions(versions[i], versions[j]) > 0 })
 		out[coord] = versions
 	}
 	return out
@@ -130,8 +128,7 @@ func matchPlugins(items []oci.BrowseItem, terms []string, signedOnly bool, insta
 	var matches []ranked
 	seen := make(map[string]bool)
 	for _, it := range items {
-		if !validNameSegmentRegex.MatchString(it.Namespace) || !validNameSegmentRegex.MatchString(it.PluginID) ||
-			checkReservedNamespace(it.Namespace) != nil {
+		if checkCoordinate(it.Namespace, it.PluginID) != nil {
 			scan.Skipped++
 			continue
 		}
@@ -147,7 +144,7 @@ func matchPlugins(items []oci.BrowseItem, terms []string, signedOnly bool, insta
 			continue
 		}
 		latest := it.LatestVersion
-		if latest != "" && !semver.IsValid("v"+normalizeVersion(latest)) {
+		if latest != "" && !isSemver(latest) {
 			latest = ""
 			scan.BadVersions++
 		}
@@ -190,16 +187,6 @@ func searchRank(namespace, pluginID string, terms []string) (rank int, ok bool) 
 		}
 	}
 	return rank, true
-}
-
-// searchVersionLess orders versions as semver when both are, and as strings
-// otherwise.
-func searchVersionLess(a, b string) bool {
-	va, vb := "v"+normalizeVersion(a), "v"+normalizeVersion(b)
-	if semver.IsValid(va) && semver.IsValid(vb) {
-		return semver.Compare(va, vb) < 0
-	}
-	return a < b
 }
 
 // writeSearchResults prints the matches as tab-separated columns (the
