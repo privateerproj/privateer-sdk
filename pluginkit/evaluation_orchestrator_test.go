@@ -1259,7 +1259,7 @@ func TestLoadPayload_DeduplicatesOrchestratorAndSuiteLoader(t *testing.T) {
 	}
 	orchestrator.AddLoader(sharedLoader)
 
-	if err := orchestrator.loadPayload(); err != nil {
+	if err := orchestrator.loadPayload(orchestrator.possibleSuites); err != nil {
 		t.Fatalf("unexpected error from loadPayload: %v", err)
 	}
 
@@ -1292,7 +1292,7 @@ func TestLoadPayload_DeduplicatesAcrossSuites(t *testing.T) {
 		},
 	}
 
-	if err := orchestrator.loadPayload(); err != nil {
+	if err := orchestrator.loadPayload(orchestrator.possibleSuites); err != nil {
 		t.Fatalf("unexpected error from loadPayload: %v", err)
 	}
 
@@ -1326,7 +1326,7 @@ func TestLoadPayload_DistinctLoadersExecutedIndependently(t *testing.T) {
 		},
 	}
 
-	if err := orchestrator.loadPayload(); err != nil {
+	if err := orchestrator.loadPayload(orchestrator.possibleSuites); err != nil {
 		t.Fatalf("unexpected error from loadPayload: %v", err)
 	}
 
@@ -1353,7 +1353,7 @@ func TestLoadPayload_ErrorPropagates(t *testing.T) {
 	t.Run("orchestrator loader error", func(t *testing.T) {
 		orchestrator := &EvaluationOrchestrator{}
 		orchestrator.AddLoader(failingLoader)
-		err := orchestrator.loadPayload()
+		err := orchestrator.loadPayload(orchestrator.possibleSuites)
 		if !errors.Is(err, expectedErr) {
 			t.Errorf("expected error %v, got %v", expectedErr, err)
 		}
@@ -1365,7 +1365,7 @@ func TestLoadPayload_ErrorPropagates(t *testing.T) {
 				{CatalogId: "suite-1", loader: failingLoader},
 			},
 		}
-		err := orchestrator.loadPayload()
+		err := orchestrator.loadPayload(orchestrator.possibleSuites)
 		if !errors.Is(err, expectedErr) {
 			t.Errorf("expected error %v, got %v", expectedErr, err)
 		}
@@ -1387,7 +1387,7 @@ func TestBenchmark_APICallReporter_DeduplicatedPayloadDoesNotDoubleCount(t *test
 	}
 	orchestrator.AddLoader(countingLoader)
 
-	if err := orchestrator.loadPayload(); err != nil {
+	if err := orchestrator.loadPayload(orchestrator.possibleSuites); err != nil {
 		t.Fatalf("loadPayload failed: %v", err)
 	}
 
@@ -1439,6 +1439,204 @@ func TestEvaluationOrchestrator_WriteResults_SARIFConversionError(t *testing.T) 
 	outPath := filepath.Join(tmpDir, "test-service", "test-service.sarif")
 	if _, statErr := os.Stat(outPath); !errors.Is(statErr, os.ErrNotExist) {
 		t.Errorf("SARIF file %s: got stat error %v, want file to not exist", outPath, statErr)
+	}
+}
+
+// TestMobilize_LoadsOnlyRequestedSuites registers cat-a and cat-b, each with
+// its own loader, and requests a subset. Each loader is its own function
+// literal: closures from one literal share a cache key until #398 lands.
+func TestMobilize_LoadsOnlyRequestedSuites(t *testing.T) {
+	run := func(t *testing.T, requested []string, loaderA, loaderB DataLoader) (*EvaluationOrchestrator, error) {
+		t.Helper()
+		cfg := setBasicConfig()
+		cfg.Write = false
+		cfg.Policy.ControlCatalogs = requested
+		catA, catB := getTestCatalogWithID("cat-a"), getTestCatalogWithID("cat-b")
+		steps := map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step_Pass}}
+		o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
+			{CatalogId: "cat-a", catalog: catA, source: catA, config: cfg, steps: steps, loader: loaderA},
+			{CatalogId: "cat-b", catalog: catB, source: catB, config: cfg, steps: steps, loader: loaderB},
+		}}
+		return o, o.Mobilize()
+	}
+
+	t.Run("unrequested suite's loader does not run", func(t *testing.T) {
+		var a, b int
+		o, err := run(t, []string{"cat-a"},
+			func(_ *config.Config) (any, error) { a++; return "payload-a", nil },
+			func(_ *config.Config) (any, error) { b++; return "payload-b", nil })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if a != 1 || b != 0 {
+			t.Errorf("loader calls: cat-a=%d cat-b=%d, want 1 and 0", a, b)
+		}
+		if o.possibleSuites[1].payload != nil {
+			t.Errorf("unrequested suite got payload %v", o.possibleSuites[1].payload)
+		}
+	})
+
+	t.Run("unrequested suite's failing loader does not fail the run", func(t *testing.T) {
+		o, err := run(t, []string{"cat-a"},
+			func(_ *config.Config) (any, error) { return "payload-a", nil },
+			func(_ *config.Config) (any, error) {
+				return nil, errors.New("cat-b needs a var this target does not set")
+			})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(o.Evaluation_Suites) != 1 || o.Evaluation_Suites[0].CatalogId != "cat-a" {
+			t.Fatalf("evaluated %d suites, want cat-a only", len(o.Evaluation_Suites))
+		}
+		if code := ExitCodeFor(o, err); code != shared.TestPass {
+			t.Errorf("exit code = %d, want TestPass (%d)", code, shared.TestPass)
+		}
+	})
+
+	t.Run("requested suite's failing loader still fails the run", func(t *testing.T) {
+		var a int
+		o, err := run(t, []string{"cat-b"},
+			func(_ *config.Config) (any, error) { a++; return "payload-a", nil },
+			func(_ *config.Config) (any, error) { return nil, errors.New("boom") })
+		if err == nil || !strings.Contains(err.Error(), "boom") {
+			t.Fatalf("want the cat-b loader error, got %v", err)
+		}
+		if code := ExitCodeFor(o, err); code != shared.InternalError {
+			t.Errorf("exit code = %d, want InternalError (%d)", code, shared.InternalError)
+		}
+		if a != 0 {
+			t.Errorf("unrequested cat-a loader ran %d times", a)
+		}
+	})
+
+	t.Run("loader shared by requested suites runs once", func(t *testing.T) {
+		var calls int
+		loader := DataLoader(func(_ *config.Config) (any, error) { calls++; return "payload", nil })
+		o, err := run(t, []string{"cat-a", "cat-b"}, loader, loader)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if calls != 1 {
+			t.Errorf("shared loader ran %d times, want 1", calls)
+		}
+		if len(o.Evaluation_Suites) != 2 {
+			t.Errorf("evaluated %d suites, want 2", len(o.Evaluation_Suites))
+		}
+	})
+
+	t.Run("no requested suite matches: no suite loader runs", func(t *testing.T) {
+		var a, b int
+		o, err := run(t, []string{"cat-z"},
+			func(_ *config.Config) (any, error) { a++; return "payload-a", nil },
+			func(_ *config.Config) (any, error) { b++; return "payload-b", nil })
+		if err == nil || !strings.Contains(err.Error(), "no requested catalogs matched") {
+			t.Fatalf("want the no-match error, got %v", err)
+		}
+		if a != 0 || b != 0 {
+			t.Errorf("loader calls: cat-a=%d cat-b=%d, want 0 and 0", a, b)
+		}
+		if code := ExitCodeFor(o, err); code != shared.BadUsage {
+			t.Errorf("exit code = %d, want BadUsage (%d)", code, shared.BadUsage)
+		}
+	})
+}
+
+// TestMobilize_NothingToRunBeforeLoading checks that a run with nothing to
+// evaluate reports that, even when the orchestrator loader would fail.
+func TestMobilize_NothingToRunBeforeLoading(t *testing.T) {
+	failing := func(calls *int) DataLoader {
+		return func(*config.Config) (any, error) { *calls++; return nil, errors.New("token missing") }
+	}
+	cat := getTestCatalogWithID("cat-a")
+
+	t.Run("no requested catalog matches", func(t *testing.T) {
+		var calls int
+		cfg := setBasicConfig()
+		cfg.Policy.ControlCatalogs = []string{"cat-z"}
+		o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
+			{CatalogId: "cat-a", catalog: cat, source: cat, config: cfg},
+		}}
+		o.AddLoader(failing(&calls))
+		err := o.Mobilize()
+		if err == nil || !strings.Contains(err.Error(), "no requested catalogs matched") {
+			t.Fatalf("want the no-match error, got %v", err)
+		}
+		if code := ExitCodeFor(o, err); code != shared.BadUsage {
+			t.Errorf("exit code = %d, want BadUsage (%d)", code, shared.BadUsage)
+		}
+		if calls != 0 {
+			t.Errorf("orchestrator loader ran %d times", calls)
+		}
+	})
+
+	t.Run("no suites registered", func(t *testing.T) {
+		var calls int
+		cfg := setBasicConfig()
+		cfg.Policy.ControlCatalogs = []string{"cat-a"}
+		o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg}
+		o.AddLoader(failing(&calls))
+		err := o.Mobilize()
+		if !errors.Is(err, ErrDevBug) || !strings.Contains(err.Error(), "mob50") {
+			t.Fatalf("want the no-suites error, got %v", err)
+		}
+		if calls != 0 {
+			t.Errorf("orchestrator loader ran %d times", calls)
+		}
+	})
+}
+
+// TestLoadPayload_ClearsSuitesOutsideTheRun checks that a suite left out of a
+// later load drops the payload an earlier load gave it, so apiCallsReported
+// counts only this run's payloads.
+func TestLoadPayload_ClearsSuitesOutsideTheRun(t *testing.T) {
+	o := &EvaluationOrchestrator{possibleSuites: []*EvaluationSuite{
+		{CatalogId: "cat-a", loader: func(*config.Config) (any, error) { return &countingPayload{calls: 3}, nil }},
+		{CatalogId: "cat-b", loader: func(*config.Config) (any, error) { return &countingPayload{calls: 5}, nil }},
+	}}
+	if err := o.loadPayload(o.possibleSuites); err != nil {
+		t.Fatalf("first loadPayload failed: %v", err)
+	}
+	if calls, _ := o.apiCallsReported(); calls != 8 {
+		t.Fatalf("first run reported %d calls, want 8", calls)
+	}
+	if err := o.loadPayload(o.possibleSuites[:1]); err != nil {
+		t.Fatalf("second loadPayload failed: %v", err)
+	}
+	if o.possibleSuites[1].payload != nil {
+		t.Errorf("cat-b kept payload %v from the earlier load", o.possibleSuites[1].payload)
+	}
+	if calls, _ := o.apiCallsReported(); calls != 3 {
+		t.Errorf("second run reported %d calls, want 3 from cat-a only", calls)
+	}
+}
+
+// TestLoadPayload_OnlyGivenSuites checks that a suite not passed in keeps no
+// payload and its loader does not run, while the orchestrator loader still runs.
+func TestLoadPayload_OnlyGivenSuites(t *testing.T) {
+	// Separate function literals: closures from one literal share a cache key
+	// until #398 lands.
+	var orch, a, b int
+	o := &EvaluationOrchestrator{possibleSuites: []*EvaluationSuite{
+		{CatalogId: "cat-a", loader: func(_ *config.Config) (any, error) { a++; return "payload-a", nil }},
+		{CatalogId: "cat-b", loader: func(_ *config.Config) (any, error) { b++; return "payload-b", nil }},
+		{CatalogId: "cat-c"},
+	}}
+	o.AddLoader(func(_ *config.Config) (any, error) { orch++; return "shared", nil })
+
+	if err := o.loadPayload([]*EvaluationSuite{o.possibleSuites[0], o.possibleSuites[2]}); err != nil {
+		t.Fatalf("loadPayload failed: %v", err)
+	}
+	if orch != 1 || a != 1 || b != 0 {
+		t.Errorf("loader calls: orchestrator=%d cat-a=%d cat-b=%d, want 1, 1, 0", orch, a, b)
+	}
+	if got := o.possibleSuites[0].payload; got != "payload-a" {
+		t.Errorf("cat-a payload = %v, want payload-a", got)
+	}
+	if got := o.possibleSuites[1].payload; got != nil {
+		t.Errorf("cat-b payload = %v, want nil", got)
+	}
+	if got := o.possibleSuites[2].payload; got != "shared" {
+		t.Errorf("cat-c payload = %v, want the orchestrator payload", got)
 	}
 }
 

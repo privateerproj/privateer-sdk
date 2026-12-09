@@ -112,9 +112,11 @@ func (v *EvaluationOrchestrator) apiCallsReported() (int, bool) {
 	}
 
 	add(v.Payload)
-	// possibleSuites, not Evaluation_Suites: loadPayload runs every possible
-	// suite's loader, and payload-only mode leaves Evaluation_Suites empty.
-	// The loader guard skips suites sharing v.Payload, so nothing double-counts.
+	// possibleSuites, not Evaluation_Suites: payload-only mode leaves
+	// Evaluation_Suites empty. loadPayload runs only the planned suites'
+	// loaders and clears every other suite's payload, so add skips those as
+	// nil. The loader guard skips suites sharing v.Payload, so nothing
+	// double-counts.
 	for _, suite := range v.possibleSuites {
 		if suite.loader != nil {
 			add(suite.payload)
