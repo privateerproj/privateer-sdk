@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -71,13 +70,11 @@ func generatePlugin(logger hclog.Logger, cfg PluginConfig) (exitCode int) {
 	data.ServiceName = cfg.ServiceName
 	data.Organization = cfg.Organization
 
-	sourcePath, err := resolveSourcePath(cfg.SourcePath)
-	if err != nil {
-		logger.Error(fmt.Sprintf("invalid source path: %s", err))
-		return InternalError
-	}
-
-	if err := data.LoadFiles(context.Background(), &fetcher.URI{}, []string{sourcePath}); err != nil {
+	// Pass cfg.SourcePath directly without file:// wrapping so fetcher.URI
+	// opens local paths verbatim without percent-decoding %20/%2520.
+	// Bare % in Unix paths still requires go-gemara's Load to skip url.Parse
+	// when no URI scheme is present.
+	if err := data.LoadFiles(context.Background(), &fetcher.URI{}, []string{cfg.SourcePath}); err != nil {
 		logger.Error(err.Error())
 		return InternalError
 	}
@@ -88,7 +85,7 @@ func generatePlugin(logger hclog.Logger, cfg PluginConfig) (exitCode int) {
 	}
 
 	var renderFailures int
-	err = filepath.Walk(cfg.TemplatesDir,
+	err := filepath.Walk(cfg.TemplatesDir,
 		func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
@@ -122,7 +119,7 @@ func generatePlugin(logger hclog.Logger, cfg PluginConfig) (exitCode int) {
 	}
 
 	if err := updateGeneratedPluginDependencies(cfg.OutputDir, logger); err != nil {
-    logger.Warn(fmt.Sprintf("plugin generated, but updating its dependencies failed: %s; run `go get github.com/privateerproj/privateer-sdk@latest && go mod tidy` in %s", err, cfg.OutputDir))
+		logger.Warn(fmt.Sprintf("plugin generated, but updating its dependencies failed: %s; run `go get github.com/privateerproj/privateer-sdk@latest && go mod tidy` in %s", err, cfg.OutputDir))
 		return InternalError
 	}
 
@@ -338,33 +335,6 @@ func snakeCase(in string) string {
 	return strings.TrimSpace(
 		strings.ReplaceAll(
 			strings.ReplaceAll(in, ".", "_"), "-", "_"))
-}
-
-// resolveSourcePath ensures the source path has a URI scheme.
-// Bare file paths get resolved to absolute and prefixed with file://;
-// all other schemes are passed through for the fetcher to validate.
-//
-// Absolute resolution matters because url.Parse("file://foo/bar") treats
-// "foo" as the host and "/bar" as the path, so a relative input would silently
-// reach the fetcher with the leading directory stripped.
-func resolveSourcePath(sourcePath string) (string, error) {
-	parsed, err := url.Parse(sourcePath)
-	if err != nil {
-		return "", err
-	}
-	if parsed.Scheme == "" {
-		abs, err := filepath.Abs(sourcePath)
-		if err != nil {
-			return "", err
-		}
-		// Build a well-formed file:// URL across platforms, converting OS-native separators and ensuring file:///C:/path on Windows.
-		slashed := filepath.ToSlash(abs)
-		if !strings.HasPrefix(slashed, "/") {
-			slashed = "/" + slashed
-		}
-		return "file://" + slashed, nil
-	}
-	return sourcePath, nil
 }
 
 func copyNonTemplateFile(data CatalogData, templatePath, relativeFilepath, outputDir string) error {
