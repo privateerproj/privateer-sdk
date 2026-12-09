@@ -655,8 +655,13 @@ func (v *EvaluationOrchestrator) WriteResults() error {
 			result, err = mergeSARIF(sarifDocs)
 			err = errMod(err, "wr26")
 		}
+	case "junit":
+		// JUnit XML lets CI systems that read test reports show each
+		// requirement as a test case.
+		result, err = v.marshalJUnit()
+		err = errMod(err, "wr28")
 	default:
-		err = fmt.Errorf("output type '%s' is not supported. Supported types are 'json', 'yaml', 'sarif', and 'gemara'", v.config.Output)
+		err = fmt.Errorf("output type '%s' is not supported. Supported types are 'json', 'yaml', 'sarif', 'gemara', and 'junit'", v.config.Output)
 		err = errMod(err, "wr30")
 	}
 	if err != nil {
@@ -717,10 +722,13 @@ func (v *EvaluationOrchestrator) marshalGemara() ([]byte, error) {
 }
 
 func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result []byte, extension string) error {
-	// gemara output is YAML-encoded; write it with a .yaml extension
-	// rather than a literal ".gemara" so tooling recognizes the format.
-	if extension == "gemara" {
+	// gemara output is YAML-encoded and junit output is XML; write them with
+	// the extension of their encoding so tooling recognizes the format.
+	switch extension {
+	case "gemara":
 		extension = "yaml"
+	case "junit":
+		extension = "xml"
 	}
 	if !strings.Contains(extension, ".") {
 		extension = fmt.Sprintf(".%s", extension)
