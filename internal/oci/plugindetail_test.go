@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -40,6 +41,26 @@ func TestGetPluginDetail_Found(t *testing.T) {
 	}
 	if d.SignerIdentity == "" {
 		t.Error("signer_identity should be present on the plugin-level endpoint")
+	}
+}
+
+func TestGetPluginDetail_ErrorBodyIsQuoted(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("\x1b]0;pwned\x07\x1b[2Jdatabase down\n"))
+	}))
+	defer srv.Close()
+	c := &Client{baseURL: srv.URL, httpClient: srv.Client()}
+	_, err := c.GetPluginDetails(context.Background(), "acme", "scanner")
+	if err == nil {
+		t.Fatal("expected an error for a 500")
+	}
+	msg := err.Error()
+	if strings.ContainsAny(msg, "\x1b\x07") {
+		t.Fatalf("control characters from the hub reached the error: %q", msg)
+	}
+	if !strings.Contains(msg, `returned status 500: "\x1b]0;pwned\a\x1b[2Jdatabase down"`) {
+		t.Errorf("expected the status and the quoted body, got %q", msg)
 	}
 }
 
