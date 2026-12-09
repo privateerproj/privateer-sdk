@@ -409,6 +409,7 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	}
 	for _, suite := range v.possibleSuites {
 		v.resolveImports(suite)
+		v.warnRequirementIdConflicts(suite)
 	}
 
 	// Init before loadPayload so retrieval is timed; nil when off.
