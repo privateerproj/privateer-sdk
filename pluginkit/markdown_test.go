@@ -1,0 +1,678 @@
+package pluginkit
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/gemaraproj/go-gemara"
+
+	"github.com/privateerproj/privateer-sdk/shared"
+)
+
+// mdResults is every gemara result.
+var mdResults = []gemara.Result{gemara.NotRun, gemara.Passed, gemara.Failed, gemara.NeedsReview, gemara.NotApplicable, gemara.Unknown}
+
+// mdReq is one requirement in a Markdown fixture.
+type mdReq struct {
+	control, requirement string
+	result               gemara.Result
+	message              string
+}
+
+// mdFixture builds an orchestrator with one suite per catalog, in order, the
+// way Mobilize leaves it.
+func mdFixture(suites map[string][]mdReq, order ...string) *EvaluationOrchestrator {
+	o := &EvaluationOrchestrator{ServiceName: "my-service", PluginName: "my-plugin", PluginVersion: "1.2.3"}
+	for _, catalog := range order {
+		suite := &EvaluationSuite{CatalogId: catalog}
+		byControl := map[string]*gemara.ControlEvaluation{}
+		for _, r := range suites[catalog] {
+			eval, ok := byControl[r.control]
+			if !ok {
+				eval = &gemara.ControlEvaluation{Name: r.control + " name", Control: gemara.EntryMapping{EntryId: r.control}}
+				byControl[r.control] = eval
+				suite.EvaluationLog.Evaluations = append(suite.EvaluationLog.Evaluations, eval)
+			}
+			eval.AssessmentLogs = append(eval.AssessmentLogs, &gemara.AssessmentLog{
+				Requirement: gemara.EntryMapping{EntryId: r.requirement},
+				Result:      r.result,
+				Message:     r.message,
+			})
+			suite.Result = gemara.UpdateAggregateResult(suite.Result, r.result)
+		}
+		o.Evaluation_Suites = append(o.Evaluation_Suites, suite)
+	}
+	return o
+}
+
+// splitRow splits a Markdown table row into its cells, the way GitHub does:
+// a pipe ends a cell unless a backslash escapes it. It returns nil for a
+// line that is not a row.
+func splitRow(line string) []string {
+	if !strings.HasPrefix(line, "|") || !strings.HasSuffix(line, "|") || strings.HasSuffix(line, `\|`) {
+		return nil
+	}
+	var cells []string
+	var cell strings.Builder
+	for i := 1; i < len(line); i++ {
+		switch {
+		case line[i] == '\\' && i+1 < len(line):
+			cell.WriteByte(line[i])
+			cell.WriteByte(line[i+1])
+			i++
+		case line[i] == '|':
+			cells = append(cells, strings.TrimSpace(cell.String()))
+			cell.Reset()
+		default:
+			cell.WriteByte(line[i])
+		}
+	}
+	return cells
+}
+
+// mdTables returns each table in a document as its rows of cells, header and
+// delimiter row included, and fails the test when a row's cell count differs
+// from its header's.
+func mdTables(t *testing.T, doc string) [][][]string {
+	t.Helper()
+	var tables [][][]string
+	var current [][]string
+	for _, line := range strings.Split(doc, "\n") {
+		cells := splitRow(line)
+		if cells == nil {
+			if current != nil {
+				tables = append(tables, current)
+				current = nil
+			}
+			continue
+		}
+		if current != nil && len(cells) != len(current[0]) {
+			t.Errorf("row has %d cells, its header %d:\n%s", len(cells), len(current[0]), line)
+		}
+		current = append(current, cells)
+	}
+	if current != nil {
+		tables = append(tables, current)
+	}
+	return tables
+}
+
+// mdUnescape reverses markdownCell: it is what a reader sees.
+func mdUnescape(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+		}
+		b.WriteByte(s[i])
+	}
+	return strings.NewReplacer("<br>", "\n", "&lt;", "<", "&gt;", ">", "&amp;", "&").Replace(b.String())
+}
+
+// mdNormalize is s as a cell shows it: trimmed lines, blank ones dropped.
+func mdNormalize(s string) string {
+	return strings.Join(markdownLines(s), "\n")
+}
+
+func TestMarkdownCell(t *testing.T) {
+	for in, want := range map[string]string{
+		"plain text":                       "plain text",
+		"CCC.ObjStor.CN01.AR01":            "CCC.ObjStor.CN01.AR01",
+		"a | b":                            `a \| b`,
+		`back\slash`:                       `back\\slash`,
+		"*bold* _em_ `code` ~strike~":      "\\*bold\\* \\_em\\_ \\`code\\` \\~strike\\~",
+		"[link](http://x)":                 `\[link\](http://x)`,
+		"<script>alert(1)</script> & co":   "&lt;script&gt;alert(1)&lt;/script&gt; &amp; co",
+		"costs $5 and $6":                  `costs \$5 and \$6`,
+		"one\ntwo":                         "one<br>two",
+		"one\r\ntwo\rthree":                "one<br>two<br>three",
+		"  padded  \n\n\n  lines  \n":      "padded<br>lines",
+		"one\n   \t \ntwo":                 "one<br>two",
+		"":                                 "",
+		"# not a heading - or a list. +=!": "# not a heading - or a list. +=!",
+	} {
+		if got := markdownCell(in); got != want {
+			t.Errorf("markdownCell(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestMarkdownText(t *testing.T) {
+	if got := markdownText("my | repo\n<b>"); got != `my \| repo &lt;b&gt;` {
+		t.Errorf("markdownText = %q", got)
+	}
+}
+
+func TestMarkdownCell_RoundTrips(t *testing.T) {
+	for _, s := range []string{"a|b", `\|`, `\\|`, "&lt;", "<br>", "x\ny", "*_`[]~$&<>\\", "\t tab \t"} {
+		cell := markdownCell(s)
+		if got := mdUnescape(cell); got != mdNormalize(s) {
+			t.Errorf("%q -> %q reads back as %q, want %q", s, cell, got, mdNormalize(s))
+		}
+	}
+}
+
+// FuzzMarkdownCell checks that any text stays in one cell of one row, adds
+// no HTML, and reads back as written.
+func FuzzMarkdownCell(f *testing.F) {
+	for _, seed := range []string{"", "a|b", `\|`, "x\ny", "<br>", "&amp;", "`|`", "\\", "| | |", "\r\n\r\n"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		cell := markdownCell(s)
+		if strings.ContainsAny(cell, "\r\n") {
+			t.Fatalf("cell %q spans lines", cell)
+		}
+		if strings.Contains(strings.ReplaceAll(cell, "<br>", ""), "<") {
+			t.Fatalf("cell %q holds raw HTML", cell)
+		}
+		row := "| x | " + cell + " | y |"
+		if cells := splitRow(row); len(cells) != 3 || cells[0] != "x" || cells[2] != "y" {
+			t.Fatalf("text %q splits the row into %q", s, cells)
+		}
+		if got := mdUnescape(cell); got != mdNormalize(s) {
+			t.Fatalf("%q reads back as %q, want %q", s, got, mdNormalize(s))
+		}
+	})
+}
+
+func TestMarshalMarkdown_Summary(t *testing.T) {
+	var reqs []mdReq
+	for _, r := range mdResults {
+		reqs = append(reqs, mdReq{"C01", "TR-" + r.String(), r, ""})
+	}
+	reqs = append(reqs, mdReq{"C02", "TR-Failed-2", gemara.Failed, ""})
+	o := mdFixture(map[string][]mdReq{"cat-a": reqs, "cat-b": {{"B01", "B01.TR01", gemara.Passed, ""}}}, "cat-a", "cat-b")
+	doc := string(o.marshalMarkdown())
+	tables := mdTables(t, doc)
+	summary := tables[0]
+	wantHeader := []string{"Catalog", "Result", "Requirements", "Failed", "Unknown", "Needs Review", "Passed", "Not Applicable", "Not Run"}
+	if !slices.Equal(summary[0], wantHeader) {
+		t.Errorf("summary header = %q", summary[0])
+	}
+	if want := []string{"cat-a", "Failed", "7", "2", "1", "1", "1", "1", "1"}; !slices.Equal(summary[2], want) {
+		t.Errorf("cat-a row = %q, want %q", summary[2], want)
+	}
+	if want := []string{"cat-b", "Passed", "1", "0", "0", "0", "1", "0", "0"}; !slices.Equal(summary[3], want) {
+		t.Errorf("cat-b row = %q, want %q", summary[3], want)
+	}
+	if !strings.Contains(doc, "- Plugin: my-plugin 1.2.3\n- Result: **Failed**\n") {
+		t.Errorf("header lines:\n%s", doc)
+	}
+	if !strings.HasPrefix(doc, "# Results for my-service\n") {
+		t.Errorf("title:\n%s", doc)
+	}
+}
+
+func TestMarshalMarkdown_OverallResult(t *testing.T) {
+	for _, tc := range []struct {
+		results []gemara.Result
+		want    gemara.Result
+	}{
+		{[]gemara.Result{gemara.Passed, gemara.Passed}, gemara.Passed},
+		{[]gemara.Result{gemara.Passed, gemara.NeedsReview}, gemara.NeedsReview},
+		{[]gemara.Result{gemara.NeedsReview, gemara.Unknown}, gemara.Unknown},
+		{[]gemara.Result{gemara.Unknown, gemara.Failed, gemara.Passed}, gemara.Failed},
+		{[]gemara.Result{gemara.NotApplicable, gemara.NotRun}, gemara.NotApplicable},
+	} {
+		o := &EvaluationOrchestrator{}
+		want := gemara.NotRun
+		for i, r := range tc.results {
+			o.Evaluation_Suites = append(o.Evaluation_Suites, &EvaluationSuite{CatalogId: "c" + string(rune('a'+i)), Result: r})
+			want = gemara.UpdateAggregateResult(want, r)
+		}
+		if want != tc.want {
+			t.Fatalf("gemara aggregates %v to %v, the table says %v", tc.results, want, tc.want)
+		}
+		if doc := string(o.marshalMarkdown()); !strings.Contains(doc, "- Result: **"+tc.want.String()+"**\n") {
+			t.Errorf("%v: want overall %v:\n%s", tc.results, tc.want, doc)
+		}
+	}
+}
+
+func TestMarshalMarkdown_NeedsAttentionOrder(t *testing.T) {
+	o := mdFixture(map[string][]mdReq{"cat": {
+		{"C01", "R1", gemara.NeedsReview, "review one"},
+		{"C01", "R2", gemara.Passed, "fine"},
+		{"C02", "R3", gemara.Failed, "fail one"},
+		{"C02", "R4", gemara.Unknown, "unknown one"},
+		{"C03", "R5", gemara.Failed, "fail two"},
+		{"C03", "R6", gemara.NeedsReview, "review two"},
+		{"C03", "R7", gemara.NotApplicable, "n/a"},
+	}}, "cat")
+	doc := string(o.marshalMarkdown())
+	tables := mdTables(t, doc)
+	if len(tables) != 3 {
+		t.Fatalf("want summary, needs attention and other tables, got %d:\n%s", len(tables), doc)
+	}
+	var got []string
+	for _, row := range tables[1][2:] {
+		got = append(got, row[0]+":"+row[2])
+	}
+	want := []string{"Failed:R3", "Failed:R5", "Unknown:R4", "Needs Review:R1", "Needs Review:R6"}
+	if !slices.Equal(got, want) {
+		t.Errorf("needs attention = %v, want %v", got, want)
+	}
+	got = nil
+	for _, row := range tables[2][2:] {
+		got = append(got, row[0]+":"+row[2])
+	}
+	if want := []string{"Passed:R2", "Not Applicable:R7"}; !slices.Equal(got, want) {
+		t.Errorf("other requirements keep catalog order: %v, want %v", got, want)
+	}
+	if !strings.Contains(doc, "### Needs attention (5)\n") || !strings.Contains(doc, "<summary>Other requirements (2)</summary>") {
+		t.Errorf("section counts:\n%s", doc)
+	}
+	if tables[1][0][4] != "Recommendation" || len(tables[2][0]) != 4 {
+		t.Errorf("only the needs attention table has a recommendation column: %q / %q", tables[1][0], tables[2][0])
+	}
+}
+
+func TestMarshalMarkdown_Sections(t *testing.T) {
+	t.Run("all passing", func(t *testing.T) {
+		doc := string(mdFixture(map[string][]mdReq{"cat": {{"C01", "R1", gemara.Passed, ""}}}, "cat").marshalMarkdown())
+		if !strings.Contains(doc, "\n## cat: Passed\n\nNo requirement failed or needs review.\n") || strings.Contains(doc, "Needs attention") {
+			t.Errorf("a passing catalog:\n%s", doc)
+		}
+	})
+	t.Run("all failing", func(t *testing.T) {
+		doc := string(mdFixture(map[string][]mdReq{"cat": {{"C01", "R1", gemara.Failed, ""}}}, "cat").marshalMarkdown())
+		if strings.Contains(doc, "<details>") || strings.Contains(doc, "No requirement failed") {
+			t.Errorf("a catalog with only problems has a details block or the all-clear:\n%s", doc)
+		}
+	})
+	t.Run("no requirements", func(t *testing.T) {
+		doc := string(mdFixture(map[string][]mdReq{"cat": nil}, "cat").marshalMarkdown())
+		if !strings.Contains(doc, "| cat | Not Run | 0 | 0 | 0 | 0 | 0 | 0 | 0 |") {
+			t.Errorf("an empty catalog:\n%s", doc)
+		}
+	})
+	t.Run("corrupted", func(t *testing.T) {
+		o := mdFixture(map[string][]mdReq{"a": {{"C01", "R1", gemara.Passed, ""}}, "b": {{"C01", "R1", gemara.Passed, ""}}}, "a", "b")
+		o.Evaluation_Suites[0].CorruptedState = true
+		doc := string(o.marshalMarkdown())
+		if strings.Count(doc, "> **Warning:**") != 1 || strings.Index(doc, "> **Warning:**") > strings.Index(doc, "## b:") {
+			t.Errorf("want one warning, under catalog a:\n%s", doc)
+		}
+	})
+	t.Run("no catalogs", func(t *testing.T) {
+		doc := string((&EvaluationOrchestrator{ServiceName: "svc", PluginName: "p"}).marshalMarkdown())
+		want := "# Results for svc\n\n- Plugin: p\n- Result: **Not Run**\n\nNo catalogs were evaluated.\n"
+		if doc != want {
+			t.Errorf("document:\n%q\nwant:\n%q", doc, want)
+		}
+	})
+	t.Run("nil entries and controls without an id", func(t *testing.T) {
+		o := mdFixture(map[string][]mdReq{"cat": {{"C01", "R1", gemara.Failed, ""}}}, "cat")
+		o.Evaluation_Suites[0].EvaluationLog.Evaluations = append(o.Evaluation_Suites[0].EvaluationLog.Evaluations,
+			nil,
+			&gemara.ControlEvaluation{Name: "Named Control", AssessmentLogs: []*gemara.AssessmentLog{nil, {Requirement: gemara.EntryMapping{EntryId: "R2"}, Result: gemara.Failed}}},
+		)
+		tables := mdTables(t, string(o.marshalMarkdown()))
+		if tables[0][2][2] != "2" || len(tables[1]) != 4 || tables[1][3][1] != "Named Control" {
+			t.Errorf("tables = %q", tables)
+		}
+	})
+}
+
+func TestMarshalMarkdown_EscapesEverywhere(t *testing.T) {
+	o := mdFixture(map[string][]mdReq{"cat|<x>": {
+		{"C|01", "R|1", gemara.Failed, "bad | worse\n<img src=x>"},
+		{"C|01", "R|2", gemara.Passed, "a | b"},
+	}}, "cat|<x>")
+	o.ServiceName = "svc\n# not a heading"
+	o.Evaluation_Suites[0].EvaluationLog.Evaluations[0].AssessmentLogs[0].Recommendation = "use `x` | y"
+	doc := string(o.marshalMarkdown())
+	if strings.Contains(doc, "<img") || strings.Contains(doc, "<x>") {
+		t.Errorf("raw HTML reached the document:\n%s", doc)
+	}
+	if !strings.HasPrefix(doc, "# Results for svc # not a heading\n") {
+		t.Errorf("a line break in the service name started a new line:\n%s", doc)
+	}
+	tables := mdTables(t, doc)
+	row := tables[1][2]
+	if mdUnescape(row[3]) != "bad | worse\n<img src=x>" || mdUnescape(row[4]) != "use `x` | y" || mdUnescape(row[2]) != "R|1" {
+		t.Errorf("cells do not read back: %q", row)
+	}
+	if mdUnescape(tables[0][2][0]) != "cat|<x>" {
+		t.Errorf("catalog cell = %q", tables[0][2][0])
+	}
+}
+
+// The document must agree with the run's exit code: a catalog lists
+// requirements that need attention exactly when ExitCodeFor reports TestFail.
+// Each result runs through Mobilize, so the results are the SDK's own.
+func TestMarshalMarkdown_AgreesWithExitCode(t *testing.T) {
+	for _, result := range mdResults {
+		t.Run(result.String(), func(t *testing.T) {
+			cfg := setBasicConfig()
+			cfg.Write = false
+			cfg.Policy.ControlCatalogs = []string{"cat"}
+			cat := getTestCatalogWithID("cat")
+			step := func(any) (gemara.Result, string, gemara.ConfidenceLevel) {
+				return result, "step says " + result.String(), gemara.High
+			}
+			o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
+				{CatalogId: "cat", catalog: cat, source: cat, config: cfg, steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step}}},
+			}}
+			err := o.Mobilize()
+			if err != nil {
+				t.Fatalf("Mobilize: %v", err)
+			}
+			doc := string(o.marshalMarkdown())
+			listed := strings.Contains(doc, "### Needs attention")
+			failed := ExitCodeFor(o, err) == shared.TestFail
+			if listed != failed {
+				t.Errorf("needs attention listed = %v, but ExitCodeFor fails = %v:\n%s", listed, failed, doc)
+			}
+			if !strings.Contains(doc, "- Result: **"+o.Evaluation_Suites[0].Result.String()+"**") {
+				t.Errorf("overall result is not the suite's %v:\n%s", o.Evaluation_Suites[0].Result, doc)
+			}
+			var row []string
+			for _, table := range mdTables(t, doc)[1:] {
+				for _, r := range table[2:] {
+					if strings.HasPrefix(r[2], "CCC.Core.C01.TR01") {
+						row = r
+					}
+				}
+			}
+			if row == nil || row[0] != result.String() || row[3] != markdownCell("step says "+result.String()) {
+				t.Errorf("the requirement row is %q:\n%s", row, doc)
+			}
+			// What needs attention quotes the requirement; the rest do not.
+			quoted := strings.Contains(row[2], "<br>When a port is exposed for non-SSH")
+			if quoted != failed {
+				t.Errorf("requirement text quoted = %v, needs attention = %v: %q", quoted, failed, row[2])
+			}
+		})
+	}
+}
+
+// The requirements listed under needs attention are the ones gemara's SARIF
+// converter reports as other than passing. Both are written through
+// WriteResults from the same results.
+func TestWriteResults_MarkdownAgreesWithSARIF(t *testing.T) {
+	var reqs []mdReq
+	for _, r := range mdResults {
+		reqs = append(reqs, mdReq{"C01", "TR-" + strings.ReplaceAll(r.String(), " ", ""), r, "message"})
+	}
+	write := func(output string) []byte {
+		cfg := setBasicConfig()
+		cfg.Output = output
+		cfg.Write = true
+		cfg.WriteDirectory = t.TempDir()
+		o := mdFixture(map[string][]mdReq{"cat": reqs}, "cat")
+		o.ServiceName = "svc"
+		o.config = cfg
+		for _, suite := range o.Evaluation_Suites {
+			suite.config = cfg
+		}
+		if err := o.WriteResults(); err != nil {
+			t.Fatalf("WriteResults(%s): %v", output, err)
+		}
+		ext := map[string]string{"markdown": "md", "sarif": "sarif"}[output]
+		data, err := os.ReadFile(filepath.Join(cfg.WriteDirectory, "svc", "svc."+ext))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+
+	var sarif struct {
+		Runs []struct {
+			Results []struct {
+				RuleID string `json:"ruleId"`
+				Kind   string `json:"kind"`
+			} `json:"results"`
+		} `json:"runs"`
+	}
+	if err := json.Unmarshal(write("sarif"), &sarif); err != nil {
+		t.Fatal(err)
+	}
+	var sarifProblems []string
+	for _, r := range sarif.Runs[0].Results {
+		if r.Kind != "pass" {
+			sarifProblems = append(sarifProblems, r.RuleID)
+		}
+	}
+	tables := mdTables(t, string(write("markdown")))
+	var mdProblems []string
+	for _, row := range tables[1][2:] {
+		mdProblems = append(mdProblems, row[2])
+	}
+	slices.Sort(sarifProblems)
+	slices.Sort(mdProblems)
+	if !slices.Equal(sarifProblems, mdProblems) || len(mdProblems) != 3 {
+		t.Errorf("needs attention lists %v, SARIF reports %v as other than passing", mdProblems, sarifProblems)
+	}
+}
+
+// TestMarshalMarkdown_Document pins the whole document for a small run, so a
+// change to the layout shows up in review.
+func TestMarshalMarkdown_Document(t *testing.T) {
+	o := mdFixture(map[string][]mdReq{"cat": {
+		{"C01", "C01.TR01", gemara.Passed, "ok"},
+		{"C01", "C01.TR02", gemara.Failed, "bad"},
+		{"C02", "C02.TR01", gemara.NotApplicable, ""},
+	}}, "cat")
+	o.Evaluation_Suites[0].EvaluationLog.Evaluations[0].AssessmentLogs[1].Recommendation = "Fix it."
+	want := `# Results for my-service
+
+- Plugin: my-plugin 1.2.3
+- Result: **Failed**
+
+| Catalog | Result | Requirements | Failed | Unknown | Needs Review | Passed | Not Applicable | Not Run |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| cat | Failed | 3 | 1 | 0 | 0 | 1 | 1 | 0 |
+
+## cat: Failed
+
+### Needs attention (1)
+
+| Result | Control | Requirement | Message | Recommendation |
+| --- | --- | --- | --- | --- |
+| Failed | C01 | C01.TR02 | bad | Fix it. |
+
+<details>
+<summary>Other requirements (2)</summary>
+
+| Result | Control | Requirement | Message |
+| --- | --- | --- | --- |
+| Passed | C01 | C01.TR01 | ok |
+| Not Applicable | C02 | C02.TR01 | |
+
+</details>
+`
+	if got := string(o.marshalMarkdown()); got != want {
+		t.Errorf("document:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestWriteResults_Markdown(t *testing.T) {
+	path := writeResultsFixture(t, "markdown", false, nil)
+	if filepath.Ext(path) != ".md" {
+		t.Fatalf("results path = %s, want a .md file", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("expected markdown output at %s: %v", path, err)
+	}
+	doc := string(data)
+	if !strings.HasPrefix(doc, "# Results for test-service\n") || !strings.Contains(doc, "| test-catalog |") {
+		t.Errorf("unexpected document:\n%s", doc)
+	}
+}
+
+func TestWriteResults_UnsupportedOutputNamesMarkdown(t *testing.T) {
+	cfg := setBasicConfig()
+	cfg.Output = "csv"
+	cfg.Write = true
+	cfg.WriteDirectory = t.TempDir()
+	o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg}
+	err := o.WriteResults()
+	if err == nil || !strings.Contains(err.Error(), "'gemara', and 'markdown'") {
+		t.Errorf("err = %v, want it to list markdown", err)
+	}
+}
+
+func TestSplitRow(t *testing.T) {
+	for line, want := range map[string][]string{
+		"| a | b |":         {"a", "b"},
+		`| a \| b | c |`:    {`a \| b`, "c"},
+		`| a \\| b |`:       {`a \\`, "b"},
+		"| |":               {""},
+		"not a row":         nil,
+		`| ends escaped \|`: nil,
+	} {
+		if got := splitRow(line); !slices.Equal(got, want) {
+			t.Errorf("splitRow(%q) = %q, want %q", line, got, want)
+		}
+	}
+}
+
+func TestMarshalMarkdown_RunDetails(t *testing.T) {
+	o := mdFixture(map[string][]mdReq{"a": {{"C01", "R1", gemara.Passed, ""}}, "b": {{"C01", "R1", gemara.Passed, ""}}}, "a", "b")
+	o.config = setBasicConfig()
+	o.config.Policy.Applicability = []string{"maturity-1", "tlp_green"}
+	o.Evaluation_Suites[1].EvaluationLog.Metadata.Date = "2026-01-02T03:04:05Z"
+	doc := string(o.marshalMarkdown())
+	if !strings.Contains(doc, "- Result: **Passed**\n- Applicability: maturity-1, tlp\\_green\n- Date: 2026-01-02T03:04:05Z\n") {
+		t.Errorf("run details:\n%s", doc)
+	}
+
+	o.config.Policy.Applicability = nil
+	o.Evaluation_Suites[1].EvaluationLog.Metadata.Date = ""
+	doc = string(o.marshalMarkdown())
+	if strings.Contains(doc, "- Applicability:") || strings.Contains(doc, "- Date:") {
+		t.Errorf("empty details are printed:\n%s", doc)
+	}
+	o.config = nil
+	if doc := string(o.marshalMarkdown()); strings.Contains(doc, "- Applicability:") {
+		t.Errorf("a run without config prints applicability:\n%s", doc)
+	}
+}
+
+func TestMarkdownDate_FirstSuiteWithOne(t *testing.T) {
+	suites := []*EvaluationSuite{{}, {}, {}}
+	if got := markdownDate(suites); got != "" {
+		t.Errorf("no dates gave %q", got)
+	}
+	suites[1].EvaluationLog.Metadata.Date = "first"
+	suites[2].EvaluationLog.Metadata.Date = "second"
+	if got := markdownDate(suites); got != "first" {
+		t.Errorf("markdownDate = %q, want the first suite with a date", got)
+	}
+}
+
+func TestMarshalMarkdown_RequirementText(t *testing.T) {
+	o := mdFixture(map[string][]mdReq{"cat": {
+		{"C01", "C01.TR01", gemara.Failed, "bad"},
+		{"C01", "C01.TR02", gemara.Passed, "ok"},
+		{"C09", "C09.TR01", gemara.Unknown, "?"},
+	}}, "cat")
+	o.Evaluation_Suites[0].catalog = &gemara.ControlCatalog{Controls: []gemara.Control{
+		{Id: "C01", AssessmentRequirements: []gemara.AssessmentRequirement{
+			{Id: "C01.TR01", Text: "Traffic MUST use TLS | 1.2+."},
+			{Id: "C01.TR02", Text: "Logs MUST be kept."},
+		}},
+		{Id: "C02"},
+	}}
+	tables := mdTables(t, string(o.marshalMarkdown()))
+	attention, others := tables[1], tables[2]
+	if attention[2][2] != `C01.TR01<br>Traffic MUST use TLS \| 1.2+.` {
+		t.Errorf("C01.TR01 cell = %q", attention[2][2])
+	}
+	if attention[3][2] != "C09.TR01" {
+		t.Errorf("a requirement missing from the catalog = %q, want its id alone", attention[3][2])
+	}
+	if others[2][2] != "C01.TR02" {
+		t.Errorf("other requirements quote their text: %q", others[2][2])
+	}
+	if got := requirementTexts(nil); len(got) != 0 {
+		t.Errorf("a nil catalog gave %v", got)
+	}
+}
+
+// The summary's counts are the SDK's own results: a run through Mobilize is
+// written as json and as markdown, and the counts per catalog and result in
+// the markdown summary match the assessment logs in the json.
+func TestWriteResults_MarkdownCountsMatchJSON(t *testing.T) {
+	results := map[string]gemara.Result{"cat-a": gemara.Failed, "cat-b": gemara.Passed, "cat-c": gemara.NeedsReview}
+	write := func(output string) []byte {
+		cfg := setBasicConfig()
+		cfg.Output = output
+		cfg.Write = true
+		cfg.WriteDirectory = t.TempDir()
+		cfg.Policy.ControlCatalogs = []string{"cat-a", "cat-b", "cat-c"}
+		o := &EvaluationOrchestrator{PluginName: "test-plugin", config: cfg}
+		for _, id := range cfg.Policy.ControlCatalogs {
+			result := results[id]
+			step := func(any) (gemara.Result, string, gemara.ConfidenceLevel) { return result, "step", gemara.High }
+			cat := getTestCatalogWithID(id)
+			o.possibleSuites = append(o.possibleSuites, &EvaluationSuite{CatalogId: id, catalog: cat, source: cat, config: cfg,
+				steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step}}})
+		}
+		if err := o.Mobilize(); err != nil {
+			t.Fatalf("Mobilize: %v", err)
+		}
+		if err := o.WriteResults(); err != nil {
+			t.Fatalf("WriteResults(%s): %v", output, err)
+		}
+		// Mobilize names the service from the config.
+		ext := map[string]string{"markdown": "md", "json": "json"}[output]
+		data, err := os.ReadFile(filepath.Join(cfg.WriteDirectory, o.ServiceName, o.ServiceName+"."+ext))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+
+	var run struct {
+		Suites []struct {
+			CatalogID string `json:"catalog-id"`
+			Result    string `json:"result"`
+			Log       struct {
+				Evaluations []struct {
+					Logs []struct {
+						Result string `json:"result"`
+					} `json:"assessment-logs"`
+				} `json:"evaluations"`
+			} `json:"control-evaluations"`
+		} `json:"evaluation-suites"`
+	}
+	if err := json.Unmarshal(write("json"), &run); err != nil {
+		t.Fatal(err)
+	}
+	summary := mdTables(t, string(write("markdown")))[0]
+	header := summary[0]
+	if len(summary)-2 != len(run.Suites) {
+		t.Fatalf("summary has %d catalogs, json %d", len(summary)-2, len(run.Suites))
+	}
+	for i, s := range run.Suites {
+		row := summary[i+2]
+		if row[0] != s.CatalogID || row[1] != s.Result {
+			t.Errorf("summary row %q, json suite %s %s", row, s.CatalogID, s.Result)
+		}
+		counts := map[string]int{}
+		total := 0
+		for _, e := range s.Log.Evaluations {
+			for _, l := range e.Logs {
+				counts[l.Result]++
+				total++
+			}
+		}
+		if row[2] != strconv.Itoa(total) {
+			t.Errorf("%s requirements = %s, json has %d", s.CatalogID, row[2], total)
+		}
+		for col := 3; col < len(header); col++ {
+			if row[col] != strconv.Itoa(counts[header[col]]) {
+				t.Errorf("%s %s = %s, json has %d", s.CatalogID, header[col], row[col], counts[header[col]])
+			}
+		}
+	}
+}
