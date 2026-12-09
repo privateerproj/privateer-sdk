@@ -1,6 +1,9 @@
 package shared
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestMergeExitCode(t *testing.T) {
 	tests := []struct {
@@ -22,6 +25,12 @@ func TestMergeExitCode(t *testing.T) {
 		{"BadUsage beats Aborted", Aborted, BadUsage, BadUsage},
 		{"NoTests beats TestPass", TestPass, NoTests, NoTests},
 		{"TestFail beats NoTests", NoTests, TestFail, TestFail},
+		{"unknown code after TestPass merges as InternalError", TestPass, 7, InternalError},
+		{"code past the canonical set merges as InternalError", TestPass, exitCodeCount, InternalError},
+		{"large unknown code merges as InternalError", TestPass, 42, InternalError},
+		{"negative code merges as InternalError", TestPass, -1, InternalError},
+		{"unknown code beats TestFail", TestFail, 42, InternalError},
+		{"TestPass after unknown code keeps InternalError", 42, TestPass, InternalError},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -50,5 +59,30 @@ func TestExitSeverityCoversEveryExitCode(t *testing.T) {
 			t.Errorf("exit codes %d and %d share severity %d", otherCode, code, severity)
 		}
 		codeBySeverity[severity] = code
+	}
+}
+
+func TestNormalizeExitCode(t *testing.T) {
+	boom := errors.New("boom")
+	tests := []struct {
+		name string
+		code int
+		err  error
+		want int
+	}{
+		{"pass", TestPass, nil, TestPass},
+		{"fail", TestFail, nil, TestFail},
+		{"fail with error keeps the code", TestFail, boom, TestFail},
+		{"pass with error", TestPass, boom, InternalError},
+		{"unknown code", 42, nil, InternalError},
+		{"negative code", -1, nil, InternalError},
+		{"unknown code with error", 42, boom, InternalError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := NormalizeExitCode(tt.code, tt.err); got != tt.want {
+				t.Errorf("NormalizeExitCode(%d, %v) = %d, want %d", tt.code, tt.err, got, tt.want)
+			}
+		})
 	}
 }
