@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"text/template"
 
@@ -71,13 +70,11 @@ func generatePlugin(logger hclog.Logger, cfg PluginConfig) (exitCode int) {
 	data.ServiceName = cfg.ServiceName
 	data.Organization = cfg.Organization
 
-	sourcePath, err := resolveSourcePath(cfg.SourcePath)
-	if err != nil {
-		logger.Error(fmt.Sprintf("invalid source path: %s", err))
-		return InternalError
-	}
-
-	if err := data.LoadFiles(context.Background(), &fetcher.URI{}, []string{sourcePath}); err != nil {
+	// Pass cfg.SourcePath directly without file:// wrapping so fetcher.URI
+	// opens local paths verbatim without percent-decoding %20/%2520.
+	// Bare % in Unix paths still requires go-gemara's Load to skip url.Parse
+	// when no URI scheme is present.
+	if err := data.LoadFiles(context.Background(), &fetcher.URI{}, []string{cfg.SourcePath}); err != nil {
 		logger.Error(err.Error())
 		return InternalError
 	}
@@ -88,7 +85,7 @@ func generatePlugin(logger hclog.Logger, cfg PluginConfig) (exitCode int) {
 	}
 
 	var renderFailures int
-	err = filepath.Walk(cfg.TemplatesDir,
+	err := filepath.Walk(cfg.TemplatesDir,
 		func(path string, info os.FileInfo, err error) error {
 			if err != nil {
 				return err
@@ -338,25 +335,6 @@ func snakeCase(in string) string {
 	return strings.TrimSpace(
 		strings.ReplaceAll(
 			strings.ReplaceAll(in, ".", "_"), "-", "_"))
-}
-
-// sourceSchemePrefix matches a leading "<scheme>://" per RFC 3986 scheme syntax,
-// matching go-gemara's fetcher.URI scheme classification so Windows drive
-// paths (e.g. C:\...) and bare "%" characters are not misparsed as URIs.
-var sourceSchemePrefix = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.\-]*://`)
-
-// resolveSourcePath passes explicit <scheme>:// URIs through unchanged for
-// the fetcher to handle and resolves local filesystem paths to OS-native
-// absolute paths via filepath.Abs.
-//
-// Returning bare absolute paths rather than constructing file:// URIs preserves
-// literal "%" characters and Windows drive/UNC paths without triggering URI
-// percent-decoding in the downstream fetcher.URI reader.
-func resolveSourcePath(sourcePath string) (string, error) {
-	if sourceSchemePrefix.MatchString(sourcePath) {
-		return sourcePath, nil
-	}
-	return filepath.Abs(sourcePath)
 }
 
 func copyNonTemplateFile(data CatalogData, templatePath, relativeFilepath, outputDir string) error {

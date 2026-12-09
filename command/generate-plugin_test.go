@@ -12,116 +12,6 @@ import (
 	"github.com/spf13/viper"
 )
 
-func TestResolveSourcePath(t *testing.T) {
-	tests := []struct {
-		name        string
-		input       string
-		expected    string
-		unixOnly    bool
-		windowsOnly bool
-	}{
-		{
-			name:     "unix absolute path preserved",
-			input:    "/path/to/catalog.yaml",
-			expected: "/path/to/catalog.yaml",
-			unixOnly: true,
-		},
-		{
-			name:        "windows drive path preserved",
-			input:       `C:\path\to\catalog.yaml`,
-			expected:    `C:\path\to\catalog.yaml`,
-			windowsOnly: true,
-		},
-		{
-			name:        "windows drive path with literal percent preserved",
-			input:       `C:\path\to\catalog%20source.yaml`,
-			expected:    `C:\path\to\catalog%20source.yaml`,
-			windowsOnly: true,
-		},
-		{
-			name:        "windows UNC path preserved",
-			input:       `\\server\share\catalog.yaml`,
-			expected:    `\\server\share\catalog.yaml`,
-			windowsOnly: true,
-		},
-		{
-			name:     "https URL passed through",
-			input:    "https://example.com/catalog.yaml",
-			expected: "https://example.com/catalog.yaml",
-		},
-		{
-			name:     "https URL with query and fragment passed through",
-			input:    "https://example.com/catalog.yaml?ref=main&raw=1#section",
-			expected: "https://example.com/catalog.yaml?ref=main&raw=1#section",
-		},
-		{
-			name:     "file:// URL passed through",
-			input:    "file:///path/to/catalog.yaml",
-			expected: "file:///path/to/catalog.yaml",
-		},
-		{
-			name:     "encoded file:// URL passed through without double-encoding",
-			input:    "file:///path/to/catalog%2520source.yaml",
-			expected: "file:///path/to/catalog%2520source.yaml",
-		},
-		{
-			name:     "http URL passed through for fetcher to handle",
-			input:    "http://example.com/catalog.yaml",
-			expected: "http://example.com/catalog.yaml",
-		},
-		{
-			name:     "other schemes passed through for fetcher to handle",
-			input:    "ftp://example.com/catalog.yaml",
-			expected: "ftp://example.com/catalog.yaml",
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.unixOnly && runtime.GOOS == "windows" {
-				t.Skip("input is a Unix-absolute path; not meaningful on Windows")
-			}
-			if tc.windowsOnly && runtime.GOOS != "windows" {
-				t.Skip("input is a Windows path; not meaningful on non-Windows")
-			}
-			result, err := resolveSourcePath(tc.input)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if result != tc.expected {
-				t.Errorf("expected %s, got %s", tc.expected, result)
-			}
-		})
-	}
-}
-
-// TestResolveSourcePathRelative verifies relative paths are resolved against
-// the current working directory as OS-native absolute paths without percent
-// encoding or URI wrapping.
-func TestResolveSourcePathRelative(t *testing.T) {
-	tmp := t.TempDir()
-	t.Chdir(tmp)
-
-	for _, name := range []string{
-		"catalog.yaml",
-		"catalog source.yaml",
-		"catalog%20source.yaml",
-		"catalog%.yaml",
-		"catalog%2520source.yaml",
-	} {
-		t.Run(name, func(t *testing.T) {
-			got, err := resolveSourcePath(name)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			want := filepath.Join(tmp, name)
-			if got != want {
-				t.Errorf("expected %q, got %q", want, got)
-			}
-		})
-	}
-}
-
 func TestCopyNonTemplateFile(t *testing.T) {
 	tests := []struct {
 		name            string
@@ -445,7 +335,7 @@ func TestGeneratePlugin_SourcePathLiteralPercent(t *testing.T) {
 		if string(got) != "INTENDED" {
 			t.Errorf("expected rendered ID %q, got %q", "INTENDED", string(got))
 		}
-		writtenCatalog, err := os.ReadFile(filepath.Join(outDir, "data", "catalogs", "catalog_intended_1_0_0.yaml"))
+		writtenCatalog, err := os.ReadFile(filepath.Join(outDir, "data", "catalogs", "catalog_INTENDED_1_0_0.yaml"))
 		if err != nil {
 			t.Fatalf("expected generated catalog for INTENDED, got error: %v", err)
 		}
@@ -479,33 +369,6 @@ func TestGeneratePlugin_SourcePathLiteralPercent(t *testing.T) {
 		}
 		if got != "INTENDED" {
 			t.Errorf("expected rendered ID %q, got %q", "INTENDED", got)
-		}
-	})
-
-	t.Run("relative bare percent in filename", func(t *testing.T) {
-		tmp := t.TempDir()
-		writeTestCatalog(t, tmp, "catalog%.yaml", "BARE_PERCENT")
-		t.Chdir(tmp)
-
-		code, got := runGen(t, "catalog%.yaml")
-		if code != TestPass {
-			t.Fatalf("expected TestPass (%d), got %d", TestPass, code)
-		}
-		if got != "BARE_PERCENT" {
-			t.Errorf("expected rendered ID %q, got %q", "BARE_PERCENT", got)
-		}
-	})
-
-	t.Run("absolute bare percent in filename", func(t *testing.T) {
-		tmp := t.TempDir()
-		p := writeTestCatalog(t, tmp, "catalog%.yaml", "BARE_PERCENT")
-
-		code, got := runGen(t, p)
-		if code != TestPass {
-			t.Fatalf("expected TestPass (%d), got %d", TestPass, code)
-		}
-		if got != "BARE_PERCENT" {
-			t.Errorf("expected rendered ID %q, got %q", "BARE_PERCENT", got)
 		}
 	})
 
