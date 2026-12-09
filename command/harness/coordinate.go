@@ -13,8 +13,12 @@ import "github.com/privateerproj/privateer-sdk/internal/install"
 // It runs the same check the installer runs before it contacts grc.store, so
 // a tool that inspects a config without installing anything, such as
 // `pvtr config validate`, can tell which plugins autoinstall would refuse
-// outright. It makes no network call and does not check that the plugin is
-// published.
+// outright. That only matters for a plugin that is not installed: the
+// autoinstall preflight skips plugins already in plugins.json, so an installed
+// plugin runs even when this check rejects its name, as a local/ install
+// does. Check installation first, and call this only for plugins autoinstall
+// would have to install. It makes no network call and does not check that the
+// plugin is published.
 func ValidateCoordinate(arg string) error {
 	return install.ValidateCoordinate(arg)
 }
