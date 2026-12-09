@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gemaraproj/go-gemara"
 	hclog "github.com/hashicorp/go-hclog"
@@ -21,15 +22,25 @@ import (
 
 // The tests in this file run Run against real plugin subprocesses: this test
 // binary started again with pluginProcessEnv set, which makes TestMain serve a
-// plugin instead of running tests. The other Run tests replace runOne, so
-// these are the ones that cover starting a plugin, the go-plugin handshake,
-// the Start call over RPC and the exit code the host settles on.
+// plugin instead of running tests. The other Run tests pass runSequential and
+// runParallel a fake runFunc, so these are the ones that cover starting a
+// plugin, the go-plugin handshake, the Start call over RPC and the exit code
+// the host settles on.
 const (
 	// pluginProcessEnv selects which plugin TestMain serves.
 	pluginProcessEnv = "SDK_TEST_PLUGIN_PROCESS"
 	// rawCodeEnv and rawErrEnv set what the raw plugin's Start returns.
 	rawCodeEnv = "SDK_TEST_PLUGIN_CODE"
 	rawErrEnv  = "SDK_TEST_PLUGIN_ERR"
+	// startedDirEnv and targetEnv make every plugin process, whatever its
+	// mode, create startedDirEnv/<targetEnv> as soon as it starts, so a test
+	// can tell a plugin that never started from one that started and failed.
+	startedDirEnv = "SDK_TEST_PLUGIN_STARTED_DIR"
+	targetEnv     = "SDK_TEST_PLUGIN_TARGET"
+	// barrierEnv makes each plugin process wait, after it records its start,
+	// until that many plugin processes have started. Only a run that starts
+	// them at the same time gets past it.
+	barrierEnv = "SDK_TEST_PLUGIN_BARRIER"
 
 	// processPlugin is a plugin built with pluginkit, like a real one.
 	processPlugin = "pluginkit"
@@ -44,13 +55,53 @@ const (
 
 func TestMain(m *testing.M) {
 	if mode := os.Getenv(pluginProcessEnv); mode != "" {
+		if err := recordStart(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(InternalError)
+		}
 		os.Exit(servePluginProcess(mode))
 	}
 	os.Exit(m.Run())
 }
 
-// servePluginProcess runs in the plugin subprocess. It returns only when the
-// plugin could not be served.
+// recordStart creates this plugin process's start marker and then waits at
+// the barrier, when the test asked for one.
+func recordStart() error {
+	dir := os.Getenv(startedDirEnv)
+	if dir == "" {
+		return nil
+	}
+	if err := os.WriteFile(filepath.Join(dir, os.Getenv(targetEnv)), nil, 0o600); err != nil {
+		return err
+	}
+	want, _ := strconv.Atoi(os.Getenv(barrierEnv))
+	if want == 0 {
+		return nil
+	}
+	deadline := time.Now().Add(barrierTimeout)
+	for {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		if len(entries) >= want {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("barrier: %d of %d plugin processes started within %s", len(entries), want, barrierTimeout)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// barrierTimeout bounds the wait at the barrier, well inside go-plugin's
+// one minute handshake timeout.
+const barrierTimeout = 20 * time.Second
+
+// servePluginProcess runs in the plugin subprocess and returns its exit
+// code. Serving returns normally once the host ends the session after Start,
+// which is the usual way out; the other returns are for a plugin that could
+// not be set up or served.
 func servePluginProcess(mode string) int {
 	switch mode {
 	case processPlugin:
@@ -134,6 +185,7 @@ type processTarget struct {
 type processRun struct {
 	t       *testing.T
 	results string
+	started string
 	pkgs    []*PluginPkg
 	log     strings.Builder
 }
@@ -144,7 +196,10 @@ func newProcessRun(t *testing.T, targets ...processTarget) *processRun {
 	t.Cleanup(resetViper)
 
 	dir := t.TempDir()
-	r := &processRun{t: t, results: filepath.Join(dir, "results")}
+	r := &processRun{t: t, results: filepath.Join(dir, "results"), started: filepath.Join(dir, "started")}
+	if err := os.Mkdir(r.started, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	cfgTargets := map[string]any{}
 	for _, tg := range targets {
 		cfgTargets[tg.name] = map[string]any{
@@ -184,7 +239,11 @@ func newProcessRun(t *testing.T, targets ...processTarget) *processRun {
 			Requested:     true,
 		}
 		pkg.queueCmd()
-		pkg.Command.Env = append(pkg.Command.Env, pluginProcessEnv+"="+tg.mode)
+		pkg.Command.Env = append(pkg.Command.Env,
+			pluginProcessEnv+"="+tg.mode,
+			startedDirEnv+"="+r.started,
+			targetEnv+"="+tg.name,
+		)
 		pkg.Command.Env = append(pkg.Command.Env, tg.env...)
 		r.pkgs = append(r.pkgs, pkg)
 	}
@@ -195,6 +254,23 @@ func newProcessRun(t *testing.T, targets ...processTarget) *processRun {
 func (r *processRun) run() int {
 	logger := hclog.New(&hclog.LoggerOptions{Output: &r.log, Level: hclog.Error})
 	return Run(logger, func() []*PluginPkg { return r.pkgs })
+}
+
+// ranPlugin reports whether the target's plugin process started.
+func (r *processRun) ranPlugin(target string) bool {
+	r.t.Helper()
+	_, err := os.Stat(filepath.Join(r.started, target))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		r.t.Fatal(err)
+	}
+	return err == nil
+}
+
+// setEnv adds an environment variable to every target's plugin process.
+func (r *processRun) setEnv(kv string) {
+	for _, pkg := range r.pkgs {
+		pkg.Command.Env = append(pkg.Command.Env, kv)
+	}
 }
 
 // result reads the result of PROC.C01.TR01 from the target's results file,
@@ -289,10 +365,12 @@ func TestRun_PluginProcessFailures(t *testing.T) {
 			errMsg: "test loader failed",
 		},
 		{
-			name:   "step panic",
+			// Nothing in the plugin recovers a step panic, so the process
+			// dies mid-Start and the host sees the RPC connection drop.
+			name:   "plugin process dies during Start",
 			target: processTarget{name: "svc", mode: processPlugin, vars: outcome("panic")},
 			code:   InternalError,
-			errMsg: "plugin svc:",
+			errMsg: "plugin svc: unexpected EOF",
 		},
 		{
 			name:   "unknown exit code",
@@ -345,22 +423,53 @@ func TestRun_PluginProcessMerge(t *testing.T) {
 			{name: "reviewing", mode: processPlugin, vars: outcome("review")},
 		}
 	}
-	for _, concurrency := range []int{1, 3} {
-		t.Run(fmt.Sprintf("concurrency %d", concurrency), func(t *testing.T) {
-			r := newProcessRun(t, targets()...)
+
+	// BadUsage sits between TestFail results, so the run's code tells the
+	// merge rules apart: the most severe code wins (BadUsage), where keeping
+	// the last code or the first failure would both give TestFail.
+	mixed := func() []processTarget {
+		return []processTarget{
+			{name: "passing", mode: processPlugin, vars: outcome("pass")},
+			{name: "failing", mode: processPlugin, vars: outcome("fail")},
+			{name: "usage", mode: rawPlugin, env: []string{rawCodeEnv + "=" + strconv.Itoa(BadUsage)}},
+			{name: "reviewing", mode: processPlugin, vars: outcome("review")},
+		}
+	}
+	for _, concurrency := range []int{1, 4} {
+		t.Run(fmt.Sprintf("the most severe code wins, concurrency %d", concurrency), func(t *testing.T) {
+			r := newProcessRun(t, mixed()...)
 			viper.Set("concurrency", concurrency)
-			if code := r.run(); code != TestFail {
-				t.Fatalf("exit = %d, want %d; log:\n%s", code, TestFail, r.log.String())
+			if code := r.run(); code != BadUsage {
+				t.Fatalf("exit = %d, want %d; log:\n%s", code, BadUsage, r.log.String())
 			}
 			for target, want := range map[string]string{"passing": "Passed", "failing": "Failed", "reviewing": "Needs Review"} {
 				if got := r.result(target); got != want {
 					t.Errorf("%s: PROC.C01.TR01 = %q, want %q", target, got, want)
 				}
 			}
+			if !r.ranPlugin("usage") {
+				t.Error("the BadUsage plugin never started")
+			}
 		})
 	}
 
-	t.Run("a plugin error does not stop the next plugin", func(t *testing.T) {
+	t.Run("concurrency 3 runs the plugins at the same time", func(t *testing.T) {
+		r := newProcessRun(t, targets()...)
+		// Each plugin waits until all three have started, which only a run
+		// that starts them together gets past.
+		r.setEnv(barrierEnv + "=3")
+		viper.Set("concurrency", 3)
+		if code := r.run(); code != TestFail {
+			t.Fatalf("exit = %d, want %d; log:\n%s", code, TestFail, r.log.String())
+		}
+		for target, want := range map[string]string{"passing": "Passed", "failing": "Failed", "reviewing": "Needs Review"} {
+			if got := r.result(target); got != want {
+				t.Errorf("%s: PROC.C01.TR01 = %q, want %q", target, got, want)
+			}
+		}
+	})
+
+	t.Run("a plugin process that dies during Start does not stop the next plugin", func(t *testing.T) {
 		r := newProcessRun(t,
 			processTarget{name: "broken", mode: processPlugin, vars: outcome("panic")},
 			processTarget{name: "after", mode: processPlugin, vars: outcome("pass")},
@@ -381,8 +490,11 @@ func TestRun_PluginProcessMerge(t *testing.T) {
 		if code := r.run(); code != InternalError {
 			t.Fatalf("exit = %d, want %d; log:\n%s", code, InternalError, r.log.String())
 		}
-		if got := r.result("after"); got != "" {
-			t.Errorf("the plugin after the crash ran: PROC.C01.TR01 = %q", got)
+		if !r.ranPlugin("crashing") {
+			t.Fatal("the crashing plugin never started, so this run proves nothing")
+		}
+		if r.ranPlugin("after") {
+			t.Error("the plugin after the crash started")
 		}
 	})
 
@@ -395,9 +507,12 @@ func TestRun_PluginProcessMerge(t *testing.T) {
 		if got := r.result("passing"); got != "Passed" {
 			t.Errorf("passing: PROC.C01.TR01 = %q, want Passed", got)
 		}
+		if !r.ranPlugin("passing") {
+			t.Error("the target's own plugin never started")
+		}
 		for _, other := range []string{"failing", "reviewing"} {
-			if got := r.result(other); got != "" {
-				t.Errorf("%s ran outside the target: PROC.C01.TR01 = %q", other, got)
+			if r.ranPlugin(other) {
+				t.Errorf("%s started outside the target", other)
 			}
 		}
 	})
