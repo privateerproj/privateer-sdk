@@ -1,0 +1,281 @@
+package command
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/internal/manifest"
+)
+
+// Verify statuses. The values are part of `pvtr verify --json` output.
+const (
+	// VerifyStatusVerified: the binary matches the digest recorded at install.
+	VerifyStatusVerified = "verified"
+	// VerifyStatusUnrecorded: no digest was recorded (installed by an older
+	// pvtr), so there is nothing to check the binary against.
+	VerifyStatusUnrecorded = "unrecorded"
+	// VerifyStatusModified: the binary does not match the recorded digest.
+	VerifyStatusModified = "modified"
+	// VerifyStatusMissing: the binary is not on disk.
+	VerifyStatusMissing = "missing"
+	// VerifyStatusRefused: require-signed-plugins refuses the entry.
+	VerifyStatusRefused = "refused"
+	// VerifyStatusError: the binary could not be checked.
+	VerifyStatusError = "error"
+)
+
+// ErrVerifyFailed is returned by VerifyInstalledPlugins when at least one
+// checked plugin is modified, missing, refused or could not be checked.
+var ErrVerifyFailed = errors.New("plugin verification failed")
+
+// VerifyOptions controls VerifyInstalledPlugins.
+type VerifyOptions struct {
+	// Plugins limits the check to these installed plugins, each a name (every
+	// installed version) or name@version; empty checks every installed plugin.
+	Plugins []string
+	// JSON prints the results as JSON instead of a table.
+	JSON bool
+}
+
+// VerifyResult is the outcome for one installed plugin version.
+type VerifyResult struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	// Signed is true when plugins.json records a signature-verified install.
+	Signed     bool   `json:"signed"`
+	Status     string `json:"status"`
+	BinaryPath string `json:"binaryPath"`
+	// RecordedDigest is the digest plugins.json recorded at install, and
+	// ActualDigest the digest of the binary on disk when it could be hashed.
+	RecordedDigest string `json:"recordedDigest,omitempty"`
+	ActualDigest   string `json:"actualDigest,omitempty"`
+	// Message explains any status other than verified, with the fix.
+	Message string `json:"message,omitempty"`
+}
+
+// Failed reports whether the result should fail verification.
+func (r VerifyResult) Failed() bool {
+	switch r.Status {
+	case VerifyStatusVerified, VerifyStatusUnrecorded:
+		return false
+	default:
+		return true
+	}
+}
+
+// VerifyInstalledPlugins re-checks installed plugins against plugins.json
+// without running them: each binary must be on disk, inside binaries-path,
+// and match the digest recorded at install, and each entry must pass
+// require-signed-plugins when it is on. These are the checks `pvtr run`
+// applies just before it starts a plugin, so a CI step can catch a modified
+// or missing plugin before a run. It writes a report to w and returns an
+// error wrapping ErrVerifyFailed when any plugin fails. It only reads.
+//
+// The recorded digests live in plugins.json next to the binaries, so this
+// catches accidental or out-of-band changes to a binary, not someone who can
+// also rewrite plugins.json.
+func VerifyInstalledPlugins(w io.Writer, opts VerifyOptions) error {
+	binDir := config.GetBinariesPath()
+	m, err := manifest.Load(binDir)
+	if err != nil {
+		return fmt.Errorf("loading plugin manifest: %w", err)
+	}
+	entries, err := entriesToVerify(m, binDir, opts.Plugins)
+	if err != nil {
+		return err
+	}
+
+	requireSigned := config.RequireSignedPlugins()
+	results := make([]VerifyResult, 0, len(entries))
+	for i := range entries {
+		results = append(results, verifyEntry(&entries[i], binDir, requireSigned))
+	}
+
+	if opts.JSON {
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(results); err != nil {
+			return fmt.Errorf("writing JSON: %w", err)
+		}
+	} else {
+		writeVerifyTable(w, results, binDir, requireSigned)
+	}
+
+	var failed []string
+	for _, r := range results {
+		if r.Failed() {
+			failed = append(failed, r.Name+"@"+r.Version)
+		}
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("%w: %s", ErrVerifyFailed, strings.Join(failed, ", "))
+	}
+	return nil
+}
+
+// entriesToVerify returns the manifest entries to check, sorted by name and
+// version: the requested ones, or every installed entry.
+func entriesToVerify(m *manifest.Manifest, binDir string, requested []string) ([]manifest.Plugin, error) {
+	var out []manifest.Plugin
+	if len(requested) == 0 {
+		for _, p := range m.Plugins {
+			out = append(out, p)
+		}
+	} else {
+		seen := make(map[string]bool)
+		for _, arg := range requested {
+			arg = strings.TrimSpace(arg)
+			name, version, pinned := strings.Cut(arg, "@")
+			var matches []manifest.Plugin
+			for _, p := range m.Plugins {
+				if p.Name == name && (!pinned || sameVersion(p.Version, version)) {
+					matches = append(matches, p)
+				}
+			}
+			if len(matches) == 0 {
+				return nil, fmt.Errorf("%s is not installed in %s", arg, binDir)
+			}
+			for _, p := range matches {
+				if key := p.Name + "@" + p.Version; !seen[key] {
+					seen[key] = true
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Version < out[j].Version
+	})
+	return out, nil
+}
+
+// sameVersion compares versions with or without a leading "v".
+func sameVersion(a, b string) bool {
+	return strings.TrimPrefix(a, "v") == strings.TrimPrefix(b, "v")
+}
+
+// verifyEntry applies the run-time checks to one entry.
+func verifyEntry(entry *manifest.Plugin, binDir string, requireSigned bool) VerifyResult {
+	r := VerifyResult{
+		Name:       entry.Name,
+		Version:    entry.Version,
+		Signed:     entry.Signed(),
+		BinaryPath: filepath.Join(binDir, entry.BinaryPath),
+
+		RecordedDigest: entry.BinaryDigest,
+	}
+	ref := entry.Name + "@" + entry.Version
+
+	// pvtr writes every binary under binaries-path; a recorded path that
+	// leaves it was not written by install.
+	if !filepath.IsLocal(entry.BinaryPath) {
+		r.Status = VerifyStatusError
+		r.Message = fmt.Sprintf("%s records binary path %q, which is outside %s; %s", ref, entry.BinaryPath, binDir, reinstallHint(entry))
+		return r
+	}
+	if err := checkSignedPolicy(entry, requireSigned); err != nil {
+		r.Status = VerifyStatusRefused
+		r.Message = strings.TrimPrefix(err.Error(), ErrPluginVerification.Error()+": ")
+		return r
+	}
+
+	info, err := os.Stat(r.BinaryPath)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		r.Status = VerifyStatusMissing
+		r.Message = fmt.Sprintf("%s binary is missing at %s; %s", ref, r.BinaryPath, reinstallHint(entry))
+		return r
+	case err != nil:
+		r.Status = VerifyStatusError
+		r.Message = fmt.Sprintf("cannot read %s binary: %v", ref, err)
+		return r
+	case info.IsDir():
+		r.Status = VerifyStatusError
+		r.Message = fmt.Sprintf("%s binary path %s is a directory; %s", ref, r.BinaryPath, reinstallHint(entry))
+		return r
+	}
+
+	if entry.BinaryDigest == "" {
+		r.Status = VerifyStatusUnrecorded
+		r.Message = fmt.Sprintf("%s has no recorded binary digest (installed by an older pvtr), so it cannot be checked; %s to record one", ref, reinstallHint(entry))
+		return r
+	}
+	// The same comparison verifyBinaryDigest makes before pvtr run starts a
+	// plugin, kept separate here to report both digests.
+	got, err := manifest.DigestFile(r.BinaryPath)
+	if err != nil {
+		r.Status = VerifyStatusError
+		r.Message = fmt.Sprintf("cannot hash %s binary: %v", ref, err)
+		return r
+	}
+	r.ActualDigest = got
+	if got != entry.BinaryDigest {
+		r.Status = VerifyStatusModified
+		r.Message = fmt.Sprintf("%s binary at %s does not match the digest recorded at install (got %s, want %s); it may have been tampered with. pvtr run will refuse it: %s",
+			ref, r.BinaryPath, got, entry.BinaryDigest, reinstallHint(entry))
+		return r
+	}
+	r.Status = VerifyStatusVerified
+	return r
+}
+
+// writeVerifyTable prints the results as tab-separated columns (the harness
+// writer aligns them), a note for each result that needs attention, and a
+// summary line.
+func writeVerifyTable(w io.Writer, results []VerifyResult, binDir string, requireSigned bool) {
+	if len(results) == 0 {
+		_, _ = fmt.Fprintf(w, "No plugins are installed in %s.\n", binDir)
+		return
+	}
+	_, _ = fmt.Fprintln(w, "PLUGIN\tVERSION\tSIGNED\tSTATUS")
+	for _, r := range results {
+		signed := "no"
+		if r.Signed {
+			signed = "yes"
+		}
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Name, r.Version, signed, r.Status)
+	}
+
+	var notes []string
+	counts := map[string]int{}
+	for _, r := range results {
+		counts[r.Status]++
+		if r.Message != "" {
+			notes = append(notes, r.Message)
+		}
+	}
+	if len(notes) > 0 {
+		_, _ = fmt.Fprintln(w)
+		for _, n := range notes {
+			_, _ = fmt.Fprintln(w, n)
+		}
+	}
+
+	failed := 0
+	for _, r := range results {
+		if r.Failed() {
+			failed++
+		}
+	}
+	summary := fmt.Sprintf("%d checked: %d verified", len(results), counts[VerifyStatusVerified])
+	if n := counts[VerifyStatusUnrecorded]; n > 0 {
+		summary += fmt.Sprintf(", %d unrecorded", n)
+	}
+	summary += fmt.Sprintf(", %d failed.", failed)
+	if !requireSigned {
+		summary += " Unsigned plugins are allowed; set require-signed-plugins to refuse them."
+	}
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, summary)
+}

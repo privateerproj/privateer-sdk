@@ -1,0 +1,333 @@
+package command
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"text/tabwriter"
+
+	"github.com/spf13/viper"
+
+	"github.com/privateerproj/privateer-sdk/internal/manifest"
+)
+
+// verifyPlugin describes one installed entry for setupVerifyDir: content is
+// written as its binary unless skipBinary is set, and recorded as its digest
+// unless noDigest is set.
+type verifyPlugin struct {
+	name, version string
+	content       []byte
+	signed        bool
+	noDigest      bool
+	skipBinary    bool
+	binaryPath    string // defaults to name/version/bin
+}
+
+// setupVerifyDir writes the plugins to a temp binaries-path with a manifest
+// and returns the directory.
+func setupVerifyDir(t *testing.T, plugins ...verifyPlugin) string {
+	t.Helper()
+	t.Cleanup(viper.Reset)
+	binDir := t.TempDir()
+	viper.Set("binaries-path", binDir)
+	m := &manifest.Manifest{Plugins: map[string]manifest.Plugin{}}
+	for _, p := range plugins {
+		rel := p.binaryPath
+		if rel == "" {
+			rel = filepath.Join(p.name, p.version, "bin")
+		}
+		entry := manifest.Plugin{Name: p.name, Version: p.version, BinaryPath: rel}
+		if p.signed {
+			entry.Coordinate = p.name
+			entry.IndexDigest = "sha256:index"
+			entry.SignerIdentity = "keyless:test"
+		}
+		if !p.noDigest {
+			entry.BinaryDigest = manifest.DigestBytes(p.content)
+		}
+		if !p.skipBinary && filepath.IsLocal(rel) {
+			full := filepath.Join(binDir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			if err := os.WriteFile(full, p.content, 0o755); err != nil {
+				t.Fatalf("write binary: %v", err)
+			}
+		}
+		m.Add(entry)
+	}
+	if err := m.Save(binDir); err != nil {
+		t.Fatalf("saving manifest: %v", err)
+	}
+	return binDir
+}
+
+func runVerifyJSON(t *testing.T, opts VerifyOptions) ([]VerifyResult, error) {
+	t.Helper()
+	opts.JSON = true
+	var buf bytes.Buffer
+	err := VerifyInstalledPlugins(&buf, opts)
+	var results []VerifyResult
+	if buf.Len() > 0 {
+		if jerr := json.Unmarshal(buf.Bytes(), &results); jerr != nil {
+			t.Fatalf("invalid JSON: %v\n%s", jerr, buf.String())
+		}
+	}
+	return results, err
+}
+
+func runVerifyText(t *testing.T, opts VerifyOptions) (string, error) {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tabwriter.NewWriter(&buf, 1, 1, 2, ' ', 0)
+	err := VerifyInstalledPlugins(tw, opts)
+	_ = tw.Flush()
+	return buf.String(), err
+}
+
+func verifyByKey(results []VerifyResult) map[string]VerifyResult {
+	out := make(map[string]VerifyResult, len(results))
+	for _, r := range results {
+		out[r.Name+"@"+r.Version] = r
+	}
+	return out
+}
+
+func TestVerify_AllVerified(t *testing.T) {
+	setupVerifyDir(t,
+		verifyPlugin{name: "acme/b", version: "1.0.0", content: []byte("b"), signed: true},
+		verifyPlugin{name: "acme/a", version: "2.0.0", content: []byte("a2"), signed: true},
+		verifyPlugin{name: "acme/a", version: "1.0.0", content: []byte("a1"), signed: true},
+	)
+
+	results, err := runVerifyJSON(t, VerifyOptions{})
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	var keys []string
+	for _, r := range results {
+		keys = append(keys, r.Name+"@"+r.Version)
+		if r.Status != VerifyStatusVerified || !r.Signed || r.ActualDigest != r.RecordedDigest || r.Message != "" {
+			t.Errorf("unexpected result: %+v", r)
+		}
+	}
+	if strings.Join(keys, ",") != "acme/a@1.0.0,acme/a@2.0.0,acme/b@1.0.0" {
+		t.Errorf("results not sorted: %v", keys)
+	}
+
+	out, err := runVerifyText(t, VerifyOptions{})
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	for _, want := range []string{
+		"PLUGIN  VERSION  SIGNED  STATUS",
+		"acme/a  1.0.0    yes     verified",
+		"3 checked: 3 verified, 0 failed. Unsigned plugins are allowed; set require-signed-plugins to refuse them.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestVerify_ModifiedBinary(t *testing.T) {
+	binDir := setupVerifyDir(t, verifyPlugin{name: "acme/a", version: "1.0.0", content: []byte("original"), signed: true})
+	if err := os.WriteFile(filepath.Join(binDir, "acme/a/1.0.0/bin"), []byte("swapped"), 0o755); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	results, err := runVerifyJSON(t, VerifyOptions{})
+	if !errors.Is(err, ErrVerifyFailed) || !strings.Contains(err.Error(), "acme/a@1.0.0") {
+		t.Fatalf("expected ErrVerifyFailed naming acme/a@1.0.0, got %v", err)
+	}
+	r := results[0]
+	if r.Status != VerifyStatusModified || r.ActualDigest != manifest.DigestBytes([]byte("swapped")) || r.RecordedDigest != manifest.DigestBytes([]byte("original")) {
+		t.Errorf("unexpected result: %+v", r)
+	}
+	if !strings.Contains(r.Message, "may have been tampered with") || !strings.Contains(r.Message, "pvtr install acme/a@1.0.0") {
+		t.Errorf("expected tamper advice with the reinstall command, got %q", r.Message)
+	}
+}
+
+func TestVerify_MissingBinaryAndDirectory(t *testing.T) {
+	binDir := setupVerifyDir(t,
+		verifyPlugin{name: "acme/gone", version: "1.0.0", content: []byte("x"), signed: true, skipBinary: true},
+		verifyPlugin{name: "acme/dir", version: "1.0.0", content: []byte("x"), signed: true, skipBinary: true},
+	)
+	if err := os.MkdirAll(filepath.Join(binDir, "acme/dir/1.0.0/bin"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	results, err := runVerifyJSON(t, VerifyOptions{})
+	if !errors.Is(err, ErrVerifyFailed) {
+		t.Fatalf("expected ErrVerifyFailed, got %v", err)
+	}
+	got := verifyByKey(results)
+	if r := got["acme/gone@1.0.0"]; r.Status != VerifyStatusMissing || !strings.Contains(r.Message, "is missing") {
+		t.Errorf("gone: %+v", r)
+	}
+	if r := got["acme/dir@1.0.0"]; r.Status != VerifyStatusError || !strings.Contains(r.Message, "is a directory") {
+		t.Errorf("dir: %+v", r)
+	}
+}
+
+func TestVerify_UnrecordedDigest(t *testing.T) {
+	setupVerifyDir(t, verifyPlugin{name: "acme/old", version: "1.0.0", content: []byte("x"), signed: true, noDigest: true})
+
+	t.Run("allowed by default", func(t *testing.T) {
+		results, err := runVerifyJSON(t, VerifyOptions{})
+		if err != nil {
+			t.Fatalf("an unrecorded digest should not fail by default, got %v", err)
+		}
+		if results[0].Status != VerifyStatusUnrecorded || !strings.Contains(results[0].Message, "older pvtr") {
+			t.Errorf("unexpected result: %+v", results[0])
+		}
+		out, _ := runVerifyText(t, VerifyOptions{})
+		if !strings.Contains(out, "1 checked: 0 verified, 1 unrecorded, 0 failed.") {
+			t.Errorf("unexpected summary:\n%s", out)
+		}
+	})
+
+	t.Run("refused under require-signed-plugins", func(t *testing.T) {
+		viper.Set("require-signed-plugins", true)
+		t.Cleanup(func() { viper.Set("require-signed-plugins", false) })
+		results, err := runVerifyJSON(t, VerifyOptions{})
+		if !errors.Is(err, ErrVerifyFailed) || results[0].Status != VerifyStatusRefused {
+			t.Errorf("expected a refusal, got %v %+v", err, results)
+		}
+	})
+}
+
+func TestVerify_RequireSignedPlugins(t *testing.T) {
+	setupVerifyDir(t,
+		verifyPlugin{name: "local/mine", version: "local", content: []byte("l")},
+		verifyPlugin{name: "acme/a", version: "1.0.0", content: []byte("a"), signed: true},
+	)
+
+	results, err := runVerifyJSON(t, VerifyOptions{})
+	if err != nil {
+		t.Fatalf("an unsigned install with a matching digest passes by default, got %v", err)
+	}
+	if r := verifyByKey(results)["local/mine@local"]; r.Status != VerifyStatusVerified || r.Signed {
+		t.Errorf("local/mine: %+v", r)
+	}
+
+	viper.Set("require-signed-plugins", true)
+	results, err = runVerifyJSON(t, VerifyOptions{})
+	if !errors.Is(err, ErrVerifyFailed) {
+		t.Fatalf("expected ErrVerifyFailed, got %v", err)
+	}
+	got := verifyByKey(results)
+	if r := got["local/mine@local"]; r.Status != VerifyStatusRefused || !strings.Contains(r.Message, "is not signed") ||
+		strings.HasPrefix(r.Message, ErrPluginVerification.Error()) {
+		t.Errorf("local/mine: %+v", r)
+	}
+	if got["acme/a@1.0.0"].Status != VerifyStatusVerified {
+		t.Errorf("acme/a: %+v", got["acme/a@1.0.0"])
+	}
+	out, _ := runVerifyText(t, VerifyOptions{})
+	if strings.Contains(out, "Unsigned plugins are allowed") {
+		t.Errorf("the policy hint should not show when the policy is on:\n%s", out)
+	}
+}
+
+func TestVerify_BinaryPathOutsideBinariesPath(t *testing.T) {
+	for _, path := range []string{"../elsewhere/bin", "/usr/bin/true"} {
+		t.Run(path, func(t *testing.T) {
+			setupVerifyDir(t, verifyPlugin{name: "acme/a", version: "1.0.0", content: []byte("a"), signed: true, binaryPath: path})
+			results, err := runVerifyJSON(t, VerifyOptions{})
+			if !errors.Is(err, ErrVerifyFailed) {
+				t.Fatalf("expected ErrVerifyFailed, got %v", err)
+			}
+			if r := results[0]; r.Status != VerifyStatusError || !strings.Contains(r.Message, "outside") || r.ActualDigest != "" {
+				t.Errorf("expected the path to be refused without hashing, got %+v", r)
+			}
+		})
+	}
+}
+
+func TestVerify_NamedPlugins(t *testing.T) {
+	setupVerifyDir(t,
+		verifyPlugin{name: "acme/a", version: "1.0.0", content: []byte("a1"), signed: true},
+		verifyPlugin{name: "acme/a", version: "2.0.0", content: []byte("a2"), signed: true},
+		verifyPlugin{name: "acme/b", version: "1.0.0", content: []byte("b"), signed: true},
+	)
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"acme/a"}, "acme/a@1.0.0,acme/a@2.0.0"},
+		{[]string{"acme/a@v2.0.0"}, "acme/a@2.0.0"},
+		{[]string{"acme/b", " acme/b ", "acme/a@1.0.0"}, "acme/a@1.0.0,acme/b@1.0.0"},
+	} {
+		results, err := runVerifyJSON(t, VerifyOptions{Plugins: tc.args})
+		if err != nil {
+			t.Fatalf("verify %v: %v", tc.args, err)
+		}
+		var keys []string
+		for _, r := range results {
+			keys = append(keys, r.Name+"@"+r.Version)
+		}
+		if strings.Join(keys, ",") != tc.want {
+			t.Errorf("verify %v checked %v, want %s", tc.args, keys, tc.want)
+		}
+	}
+
+	for _, arg := range []string{"acme/missing", "acme/a@9.9.9"} {
+		if _, err := runVerifyJSON(t, VerifyOptions{Plugins: []string{arg}}); err == nil || !strings.Contains(err.Error(), arg+" is not installed") {
+			t.Errorf("verify %s: expected a not-installed error, got %v", arg, err)
+		}
+	}
+}
+
+func TestVerify_NothingInstalled(t *testing.T) {
+	binDir := setupVerifyDir(t)
+
+	out, err := runVerifyText(t, VerifyOptions{})
+	if err != nil || !strings.Contains(out, "No plugins are installed in "+binDir) {
+		t.Errorf("unexpected result: %v\n%s", err, out)
+	}
+	results, err := runVerifyJSON(t, VerifyOptions{})
+	if err != nil || results == nil || len(results) != 0 {
+		t.Errorf("expected an empty JSON array, got %v, %v", results, err)
+	}
+}
+
+func TestVerify_MalformedManifest(t *testing.T) {
+	binDir := setupVerifyDir(t)
+	if err := os.WriteFile(filepath.Join(binDir, "plugins.json"), []byte("not json"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if _, err := runVerifyJSON(t, VerifyOptions{}); err == nil || !strings.Contains(err.Error(), "loading plugin manifest") {
+		t.Errorf("expected a manifest error, got %v", err)
+	}
+}
+
+// TestVerify_AgreesWithRun checks verify and the pre-exec check pvtr run
+// applies reach the same verdict on the same entries.
+func TestVerify_AgreesWithRun(t *testing.T) {
+	binDir := setupVerifyDir(t,
+		verifyPlugin{name: "acme/ok", version: "1.0.0", content: []byte("ok"), signed: true},
+		verifyPlugin{name: "acme/bad", version: "1.0.0", content: []byte("orig"), signed: true},
+	)
+	if err := os.WriteFile(filepath.Join(binDir, "acme/bad/1.0.0/bin"), []byte("changed"), 0o755); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	m, err := manifest.Load(binDir)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	results, _ := runVerifyJSON(t, VerifyOptions{})
+	for _, r := range results {
+		entry := m.FindVersion(r.Name, r.Version)
+		runErr := verifyInstalledBinary(entry, r.BinaryPath, false)
+		if (runErr != nil) != r.Failed() {
+			t.Errorf("%s@%s: verify says failed=%v, run check says %v", r.Name, r.Version, r.Failed(), runErr)
+		}
+	}
+}
