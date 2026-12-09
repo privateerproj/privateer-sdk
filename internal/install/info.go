@@ -30,11 +30,11 @@ type PluginInfo struct {
 	// Published is false when the hub has no plugin at Coordinate. The local
 	// fields are still filled in, so an installed plugin that was removed from
 	// the hub is reported rather than hidden.
-	Published      bool           `json:"published"`
-	LatestVersion  string         `json:"latestVersion,omitempty"`
-	SignerIdentity string         `json:"signerIdentity,omitempty"`
-	Releases       []InfoRelease  `json:"releases"`
-	Installed      []InfoInstall  `json:"installed"`
+	Published      bool          `json:"published"`
+	LatestVersion  string        `json:"latestVersion,omitempty"`
+	SignerIdentity string        `json:"signerIdentity,omitempty"`
+	Releases       []InfoRelease `json:"releases"`
+	Installed      []InfoInstall `json:"installed"`
 	// PinnedIdentity is the signer identity pvtr install enforces for the
 	// coordinate, and PinnedFrom the installed entry ("name@version") it comes
 	// from. Install takes the pin from the newest entry with the coordinate's
