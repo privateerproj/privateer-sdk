@@ -218,8 +218,31 @@ func updateOne(ctx context.Context, w io.Writer, u updater, entry *manifest.Plug
 		r.Status, r.Reason = UpdateStatusFailed, err.Error()
 		return r
 	}
+	// --prune removes the old versions of entry.Name, and with them its
+	// signer pin, so a nil error is not enough: the new version must be in
+	// plugins.json under this name before the update counts.
+	if err := installRecorded(entry.Name, o.Latest); err != nil {
+		r.Status, r.Reason = UpdateStatusFailed, err.Error()
+		return r
+	}
 	r.Status = UpdateStatusUpdated
 	return r
+}
+
+// installRecorded reloads plugins.json and reports an error unless it records
+// version of the plugin named name.
+func installRecorded(name, version string) error {
+	binDir := config.GetBinariesPath()
+	m, err := manifest.Load(binDir)
+	if err != nil {
+		return fmt.Errorf("install finished, but plugins.json could not be read to confirm it: %w; old versions were left in place", err)
+	}
+	for _, p := range m.Versions(name) {
+		if manifest.CompareVersions(p.Version, version) == 0 {
+			return nil
+		}
+	}
+	return fmt.Errorf("install finished, but plugins.json in %s records no %s@%s; old versions were left in place", binDir, name, version)
 }
 
 // configPins returns, for each plugin, the targets in the active config that

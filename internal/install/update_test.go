@@ -29,6 +29,9 @@ type fakeInstaller struct {
 	binDir string
 	calls  []string
 	fail   map[string]error
+	// recordAs makes the install of an arg land under another plugin name,
+	// as an install that records a different entry would.
+	recordAs map[string]string
 }
 
 func (f *fakeInstaller) install(_ context.Context, w io.Writer, arg string) error {
@@ -37,6 +40,9 @@ func (f *fakeInstaller) install(_ context.Context, w io.Writer, arg string) erro
 		return err
 	}
 	coord, version, _ := strings.Cut(arg, "@")
+	if name, ok := f.recordAs[arg]; ok {
+		coord = name
+	}
 	entry := grcEntry(coord, version)
 	writeTestFile(f.t, filepath.Join(f.binDir, entry.BinaryPath), "#!/bin/sh\n")
 	if err := manifest.Update(f.binDir, func(m *manifest.Manifest) error {
@@ -518,5 +524,41 @@ func TestUpdate_PruneFailureIsReported(t *testing.T) {
 	}
 	if got := strings.Join(installedKeys(t, binDir), ","); got != "acme/scanner@1.0.0,acme/scanner@1.2.0" {
 		t.Errorf("installed = %s", got)
+	}
+}
+
+// An install that returns nil but does not record the new version under the
+// plugin's name fails the update, and nothing is pruned: prune would
+// otherwise remove every old version, and the signer pin with them.
+func TestUpdate_PruneRequiresTheNewVersionRecorded(t *testing.T) {
+	binDir, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"), grcEntry("acme/scanner", "1.1.0"))
+	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.1.0", "1.0.0")
+	inst.recordAs = map[string]string{"acme/scanner@1.2.0": "acme/elsewhere"}
+	uninstalls := 0
+	counting := func(w io.Writer, arg string, opts UninstallOptions) error {
+		uninstalls++
+		return Uninstall(w, arg, opts)
+	}
+
+	var buf bytes.Buffer
+	err := update(context.Background(), &buf, updater{hub: hub, install: inst.install, uninstall: counting}, UpdateOptions{Prune: true, JSON: true})
+	if !errors.Is(err, ErrUpdateFailed) {
+		t.Fatalf("expected ErrUpdateFailed, got %v", err)
+	}
+	var results []UpdateResult
+	if jerr := json.Unmarshal(buf.Bytes(), &results); jerr != nil {
+		t.Fatalf("invalid JSON: %v\n%s", jerr, buf.String())
+	}
+	r := results[0]
+	if r.Status != UpdateStatusFailed || !strings.Contains(r.Reason, "records no acme/scanner@1.2.0") || len(r.Pruned) != 0 {
+		t.Errorf("unexpected result: %+v", r)
+	}
+	if uninstalls != 0 {
+		t.Errorf("prune ran %d uninstalls after an unrecorded install", uninstalls)
+	}
+	for _, v := range []string{"1.0.0", "1.1.0"} {
+		if !strings.Contains(strings.Join(installedKeys(t, binDir), ","), "acme/scanner@"+v) {
+			t.Errorf("acme/scanner@%s was removed", v)
+		}
 	}
 }
