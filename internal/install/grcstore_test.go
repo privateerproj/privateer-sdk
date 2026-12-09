@@ -133,10 +133,8 @@ func TestPathContainmentCheck(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			dest := filepath.Join(destDir, c.relPath)
-			clean := filepath.Clean(dest) + string(filepath.Separator)
-			base := filepath.Clean(destDir) + string(filepath.Separator)
-			escaped := !strings.HasPrefix(clean, base)
+			_, err := pathInBinariesDir(destDir, c.relPath)
+			escaped := err != nil
 			if escaped != c.escapes {
 				t.Errorf("path %q: expected escapes=%v, got %v", c.relPath, c.escapes, escaped)
 			}
