@@ -83,6 +83,28 @@ func TestPublishManifestCommand(t *testing.T) {
 	}
 }
 
+func TestPublishManifestCommand_SilencesUsageOnError(t *testing.T) {
+	ActiveEvaluationOrchestrator = &pluginkit.EvaluationOrchestrator{}
+	t.Cleanup(func() { ActiveEvaluationOrchestrator = nil })
+
+	cmd := publishManifestCommand()
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{})
+
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "Publisher") {
+		t.Fatalf("expected the command to surface the no-Publisher error, got %v", err)
+	}
+	if strings.Contains(stdout.String(), "Usage:") || strings.Contains(stderr.String(), "Usage:") {
+		t.Fatalf("expected no Cobra usage text on error, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "Publisher") {
+		t.Fatalf("expected concise error message on stderr, got %q", stderr.String())
+	}
+}
+
 func TestVersionCommand(t *testing.T) {
 	cmd := versionCommand(buildVersion, buildGitCommitHash, buildTime)
 	if cmd.Use != "version" {
