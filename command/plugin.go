@@ -81,20 +81,28 @@ func debugCommand() *cobra.Command {
 // works without config or mobilization, the same way `version` does. `pvtr
 // publish` execs this on the built binary and parses stdout.
 func publishManifestCommand() *cobra.Command {
-	return &cobra.Command{
+	var catalogsOnly bool
+	cmd := &cobra.Command{
 		Use:   pluginkit.PublishManifestCommand,
 		Short: "Emit the grc.store publish manifest (coordinate + evaluated catalogs) as JSON.",
 		Long: "Print the machine-readable manifest `pvtr publish` consumes: the plugin's " +
 			"grc.store coordinate and the control catalogs it evaluates. Fails if the plugin " +
-			"author has not set orchestrator.Publisher.",
+			"author has not set orchestrator.Publisher. With --" + pluginkit.CatalogsOnlyFlag +
+			", print only the declared catalogs, which needs no Publisher or License.",
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if ActiveEvaluationOrchestrator == nil {
 				return fmt.Errorf("no active evaluation orchestrator")
 			}
-			m, err := ActiveEvaluationOrchestrator.PublishManifest()
-			if err != nil {
-				return err
+			var m pluginkit.PublishManifest
+			if catalogsOnly {
+				m.Catalogs = ActiveEvaluationOrchestrator.DeclaredCatalogs()
+			} else {
+				var err error
+				m, err = ActiveEvaluationOrchestrator.PublishManifest()
+				if err != nil {
+					return err
+				}
 			}
 			b, err := json.MarshalIndent(m, "", "  ")
 			if err != nil {
@@ -104,6 +112,8 @@ func publishManifestCommand() *cobra.Command {
 			return err
 		},
 	}
+	cmd.Flags().BoolVar(&catalogsOnly, pluginkit.CatalogsOnlyFlag, false, "Print only the catalogs declared with AddCatalogs, without the publish checks")
+	return cmd
 }
 
 func versionCommand(
