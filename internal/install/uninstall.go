@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/privateerproj/privateer-sdk/config"
@@ -27,8 +26,9 @@ type UninstallOptions struct {
 // removal is one manifest entry Uninstall takes out, with the binary to delete.
 type removal struct {
 	entry manifest.Plugin
-	// binary is the absolute path to delete, or "" when it must be kept
-	// because another remaining entry uses the same file.
+	// binary is the path to delete, relative to the binaries directory, or
+	// "" when it must be kept because another remaining entry uses the same
+	// file.
 	binary string
 }
 
@@ -39,27 +39,36 @@ type removal struct {
 // The manifest is updated first, under its lock, so it never points at a
 // binary that is gone; files are deleted afterwards. A binary path is only
 // deleted when it resolves inside the binaries directory, so a tampered
-// manifest cannot make uninstall delete files elsewhere. Emptied version and
-// plugin directories are removed too. Cached catalogs are kept, since other
-// plugins may evaluate them.
+// manifest cannot make uninstall delete files elsewhere; deletes go through an
+// os.Root on the binaries directory, so a symlink inside it cannot send them
+// outside either. Emptied version and plugin directories are removed too, but
+// never a symlinked one. Cached catalogs are kept, since other plugins may
+// evaluate them.
 func Uninstall(w io.Writer, arg string, opts UninstallOptions) error {
 	name, version, err := parseUninstallArg(arg)
 	if err != nil {
 		return err
 	}
 	binDir := config.GetBinariesPath()
+	root, err := openBinariesDir(binDir)
+	if err != nil {
+		return err
+	}
+	if root != nil {
+		defer func() { _ = root.Close() }()
+	}
 
 	var removals []removal
 	var removedLast bool // no version of name is left installed
 	plan := func(m *manifest.Manifest) error {
-		removals, err = planUninstall(m, binDir, name, version, opts.All)
+		removals, err = planUninstall(m, root, binDir, name, version, opts.All)
 		if err != nil {
 			return err
 		}
 		for _, r := range removals {
 			m.RemoveVersion(r.entry.Name, r.entry.Version)
 		}
-		removedLast = len(installedVersions(m, name)) == 0
+		removedLast = len(m.Versions(name)) == 0
 		return nil
 	}
 
@@ -72,7 +81,7 @@ func Uninstall(w io.Writer, arg string, opts UninstallOptions) error {
 			return err
 		}
 		for _, r := range removals {
-			_, _ = fmt.Fprintf(w, "Would remove %s %s%s\n", r.entry.Name, r.entry.Version, binaryNote(binDir, r))
+			_, _ = fmt.Fprintf(w, "Would remove %s %s%s\n", r.entry.Name, r.entry.Version, binaryNote(r))
 		}
 		return nil
 	}
@@ -83,12 +92,12 @@ func Uninstall(w io.Writer, arg string, opts UninstallOptions) error {
 
 	var errs []error
 	for _, r := range removals {
-		if r.binary != "" {
-			if err := removeBinary(binDir, r.binary); err != nil {
-				errs = append(errs, err)
+		if r.binary != "" && root != nil {
+			if err := removeBinary(root, r.binary); err != nil {
+				errs = append(errs, fmt.Errorf("deleting %s: %w", filepath.Join(binDir, r.binary), err))
 			}
 		}
-		_, _ = fmt.Fprintf(w, "Removed %s %s%s\n", r.entry.Name, r.entry.Version, binaryNote(binDir, r))
+		_, _ = fmt.Fprintf(w, "Removed %s %s%s\n", r.entry.Name, r.entry.Version, binaryNote(r))
 	}
 	if pin := droppedPin(removals); removedLast && pin != "" {
 		_, _ = fmt.Fprintf(w, "The signer identity pinned for %s (%s) was removed with it; the next install trusts the identity grc.store reports.\n", name, pin)
@@ -110,8 +119,9 @@ func parseUninstallArg(arg string) (name, version string, err error) {
 }
 
 // planUninstall picks the manifest entries to remove for name (and version, if
-// given) and the binaries that can be deleted with them.
-func planUninstall(m *manifest.Manifest, binDir, name, version string, all bool) ([]removal, error) {
+// given) and the binaries that can be deleted with them. root is the binaries
+// directory opened as an os.Root, or nil when it does not exist.
+func planUninstall(m *manifest.Manifest, root *os.Root, binDir, name, version string, all bool) ([]removal, error) {
 	var entries []manifest.Plugin
 	if version != "" {
 		entry := m.FindVersion(name, version)
@@ -123,7 +133,7 @@ func planUninstall(m *manifest.Manifest, binDir, name, version string, all bool)
 		}
 		entries = []manifest.Plugin{*entry}
 	} else {
-		entries = installedVersions(m, name)
+		entries = m.Versions(name)
 		if len(entries) == 0 {
 			return nil, notInstalledError(m, binDir, name, "")
 		}
@@ -149,27 +159,15 @@ func planUninstall(m *manifest.Manifest, binDir, name, version string, all bool)
 	for _, e := range entries {
 		r := removal{entry: e}
 		if e.BinaryPath != "" && !kept[filepath.Clean(e.BinaryPath)] {
-			path, err := binaryPathWithin(binDir, e.BinaryPath)
+			rel, err := deletablePath(root, binDir, e.BinaryPath)
 			if err != nil {
 				return nil, fmt.Errorf("refusing to uninstall %s %s: %w", e.Name, e.Version, err)
 			}
-			r.binary = path
+			r.binary = rel
 		}
 		removals = append(removals, r)
 	}
 	return removals, nil
-}
-
-// installedVersions returns every manifest entry for name, sorted by version.
-func installedVersions(m *manifest.Manifest, name string) []manifest.Plugin {
-	var out []manifest.Plugin
-	for _, p := range m.Plugins {
-		if p.Name == name {
-			out = append(out, p)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Version < out[j].Version })
-	return out
 }
 
 func versionsOf(entries []manifest.Plugin) []string {
@@ -184,7 +182,7 @@ func versionsOf(entries []manifest.Plugin) []string {
 // installed, which versions are.
 func notInstalledError(m *manifest.Manifest, binDir, name, version string) error {
 	if version != "" {
-		if have := installedVersions(m, name); len(have) > 0 {
+		if have := m.Versions(name); len(have) > 0 {
 			return fmt.Errorf("%s@%s is not installed in %s; installed versions: %s",
 				name, version, binDir, strings.Join(versionsOf(have), ", "))
 		}
@@ -193,31 +191,44 @@ func notInstalledError(m *manifest.Manifest, binDir, name, version string) error
 	return fmt.Errorf("%s is not installed in %s", name, binDir)
 }
 
-// binaryPathWithin resolves a manifest binaryPath against binDir and rejects
-// anything that lands outside it (an absolute path, or one using "..").
-func binaryPathWithin(binDir, binaryPath string) (string, error) {
-	if filepath.IsAbs(binaryPath) {
-		return "", fmt.Errorf("binary path %q is absolute; expected a path inside %s", binaryPath, binDir)
+// deletablePath checks a manifest binaryPath before anything changes: it
+// must name a path inside binDir (pathInBinariesDir), and, looked up through
+// root, must not cross a symlink that leads out of binDir. A binary that is
+// already gone is fine; uninstall then only drops the manifest entry. It
+// returns the path relative to binDir.
+func deletablePath(root *os.Root, binDir, binaryPath string) (string, error) {
+	rel, err := pathInBinariesDir(binDir, binaryPath)
+	if err != nil {
+		return "", err
 	}
-	root := filepath.Clean(binDir)
-	full := filepath.Join(root, binaryPath)
-	if !strings.HasPrefix(full, root+string(filepath.Separator)) {
-		return "", fmt.Errorf("binary path %q escapes %s", binaryPath, binDir)
+	if root == nil {
+		return rel, nil
 	}
-	return full, nil
+	if _, err := root.Lstat(rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", fmt.Errorf("binary path %q does not stay inside %s: %w", binaryPath, binDir, err)
+	}
+	return rel, nil
 }
 
-// removeBinary deletes path, treating an already-missing file as removed,
-// then deletes any directories it leaves empty, up to but excluding binDir.
-func removeBinary(binDir, path string) error {
-	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("deleting %s: %w", path, err)
+// removeBinary deletes rel inside root, treating an already-missing file as
+// removed, then deletes the directories it leaves empty, up to but excluding
+// the root. Going through root keeps every delete inside the binaries
+// directory: a parent that is a symlink out of it makes Remove fail instead of
+// following it. The cleanup stops at the first directory that is not a plain
+// directory, so it never deletes a symlink that other plugins are reached
+// through.
+func removeBinary(root *os.Root, rel string) error {
+	if err := root.Remove(rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
-	root := filepath.Clean(binDir)
-	for dir := filepath.Dir(path); dir != root && strings.HasPrefix(dir, root+string(filepath.Separator)); dir = filepath.Dir(dir) {
-		// os.Remove only removes an empty directory; stop at the first that
+	for dir := filepath.Dir(rel); dir != "."; dir = filepath.Dir(dir) {
+		info, err := root.Lstat(dir)
+		if err != nil || !info.IsDir() {
+			break
+		}
+		// Remove only removes an empty directory; stop at the first that
 		// still holds something (another version, or a sibling plugin).
-		if err := os.Remove(dir); err != nil {
+		if err := root.Remove(dir); err != nil {
 			break
 		}
 	}
@@ -225,18 +236,14 @@ func removeBinary(binDir, path string) error {
 }
 
 // binaryNote describes what happens to a removal's binary, for the output.
-func binaryNote(binDir string, r removal) string {
+func binaryNote(r removal) string {
 	if r.binary == "" {
 		if r.entry.BinaryPath == "" {
 			return ""
 		}
 		return " (binary kept: another installed entry uses it)"
 	}
-	rel, err := filepath.Rel(binDir, r.binary)
-	if err != nil {
-		rel = r.binary
-	}
-	return " (" + rel + ")"
+	return " (" + r.binary + ")"
 }
 
 // droppedPin returns the signer identity recorded on the removed entries, or

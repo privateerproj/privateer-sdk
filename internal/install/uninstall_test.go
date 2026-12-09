@@ -355,14 +355,131 @@ func TestParseUninstallArg(t *testing.T) {
 	}
 }
 
-func TestBinaryPathWithin(t *testing.T) {
+func TestPathInBinariesDir(t *testing.T) {
 	root := t.TempDir()
-	if got, err := binaryPathWithin(root, filepath.Join("a", "b")); err != nil || got != filepath.Join(root, "a", "b") {
-		t.Errorf("got %q, %v", got, err)
-	}
-	for _, bad := range []string{"..", filepath.Join("a", "..", ".."), filepath.Join(root, "x"), "."} {
-		if _, err := binaryPathWithin(root, bad); err == nil {
-			t.Errorf("binaryPathWithin(%q): expected an error", bad)
+	for in, want := range map[string]string{
+		filepath.Join("a", "b"):            filepath.Join("a", "b"),
+		filepath.Join("a", ".", "b"):       filepath.Join("a", "b"),
+		filepath.Join("a", "x", "..", "b"): filepath.Join("a", "b"),
+	} {
+		if got, err := pathInBinariesDir(root, in); err != nil || got != want {
+			t.Errorf("pathInBinariesDir(%q) = %q, %v; want %q", in, got, err, want)
 		}
+	}
+	for _, bad := range []string{"", ".", "..", filepath.Join("a", "..", ".."), filepath.Join(root, "x")} {
+		if _, err := pathInBinariesDir(root, bad); err == nil {
+			t.Errorf("pathInBinariesDir(%q): expected an error", bad)
+		}
+	}
+}
+
+// symlinkOrSkip creates link pointing at target, skipping the test where the
+// platform or user cannot create symlinks.
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("cannot create symlinks here: %v", err)
+	}
+}
+
+// A directory inside binaries-path that is a symlink to somewhere else must
+// not let uninstall delete files there. The path passes the lexical check, so
+// the refusal comes from resolving it inside the binaries directory.
+func TestUninstall_RefusesSymlinkedDirLeavingBinariesDir(t *testing.T) {
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "scanner", "1.0.0", "scanner")
+	writeTestFile(t, victim, "not ours")
+	neighbour := filepath.Join(outside, "other", "keep")
+	writeTestFile(t, neighbour, "not ours either")
+
+	entry := grcEntry("acme/scanner", "1.0.0")
+	binDir := setupInstalled(t, []manifest.Plugin{entry}, entry.BinaryPath)
+	symlinkOrSkip(t, outside, filepath.Join(binDir, "acme"))
+
+	for _, opts := range []UninstallOptions{{DryRun: true}, {}} {
+		err := Uninstall(&bytes.Buffer{}, "acme/scanner", opts)
+		if err == nil || !strings.Contains(err.Error(), "refusing to uninstall") {
+			t.Fatalf("dry-run=%v: expected a refusal, got %v", opts.DryRun, err)
+		}
+	}
+	if got := installedKeys(t, binDir); len(got) != 1 {
+		t.Errorf("expected the manifest to be unchanged, got %v", got)
+	}
+	for _, path := range []string{victim, neighbour, filepath.Join(binDir, "acme")} {
+		if _, err := os.Lstat(path); err != nil {
+			t.Errorf("%s should still exist: %v", path, err)
+		}
+	}
+}
+
+// A binary that is itself a symlink to a file outside binaries-path is
+// unlinked; the file it points at is left alone.
+func TestUninstall_SymlinkedBinaryRemovesOnlyTheLink(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "real-scanner")
+	writeTestFile(t, target, "not ours")
+
+	entry := grcEntry("acme/scanner", "1.0.0")
+	binDir := setupInstalled(t, []manifest.Plugin{entry}, entry.BinaryPath)
+	link := filepath.Join(binDir, entry.BinaryPath)
+	symlinkOrSkip(t, target, link)
+
+	if err := Uninstall(&bytes.Buffer{}, "acme/scanner", UninstallOptions{}); err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Errorf("expected the link removed, got %v", err)
+	}
+	if !exists(target) {
+		t.Error("the link target outside the binaries directory was deleted")
+	}
+}
+
+// A symlinked directory that stays inside binaries-path (a relative link) is
+// followed for the delete, but the empty-directory cleanup stops at it:
+// removing the link would cut off the other plugins reached through it.
+func TestUninstall_CleanupKeepsSymlinkedDir(t *testing.T) {
+	entry := grcEntry("acme/scanner", "1.0.0")
+	other := grcEntry("acme/other", "2.0.0")
+	binDir := setupInstalled(t, []manifest.Plugin{entry, other}, entry.BinaryPath, other.BinaryPath)
+	store := filepath.Join(binDir, "store", "acme")
+	writeTestFile(t, filepath.Join(store, "scanner", "1.0.0", "scanner"), "#!/bin/sh\n")
+	writeTestFile(t, filepath.Join(store, "other", "2.0.0", "scanner"), "#!/bin/sh\n")
+	// Relative, as os.Root treats any absolute link target as leaving it.
+	link := filepath.Join(binDir, "acme")
+	symlinkOrSkip(t, filepath.Join("store", "acme"), link)
+
+	if err := Uninstall(&bytes.Buffer{}, "acme/scanner", UninstallOptions{}); err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if exists(filepath.Join(store, "scanner")) {
+		t.Error("expected the emptied plugin directory behind the link to be removed")
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected the symlinked directory kept, got %v, %v", info, err)
+	}
+	if !exists(filepath.Join(binDir, other.BinaryPath)) {
+		t.Error("the other plugin is no longer reachable through the link")
+	}
+}
+
+// Versions in messages follow semver, not string order.
+func TestUninstall_ListsVersionsInSemverOrder(t *testing.T) {
+	setupInstalled(t, []manifest.Plugin{
+		grcEntry("acme/scanner", "1.10.0"),
+		grcEntry("acme/scanner", "1.9.0"),
+		grcEntry("acme/scanner", "1.2.0"),
+	})
+	const want = "1.2.0, 1.9.0, 1.10.0"
+
+	err := Uninstall(&bytes.Buffer{}, "acme/scanner", UninstallOptions{})
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("expected %q in the --all hint, got %v", want, err)
+	}
+	err = Uninstall(&bytes.Buffer{}, "acme/scanner@3.0.0", UninstallOptions{})
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("expected %q in the not-installed error, got %v", want, err)
 	}
 }

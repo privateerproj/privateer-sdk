@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -238,6 +239,20 @@ func (m *Manifest) Latest(name string) *Plugin {
 		}
 	}
 	return best
+}
+
+// Versions returns every installed entry for name, oldest first, ordered by
+// CompareVersions so 1.10.0 sorts after 1.9.0. The result is empty when none
+// is installed.
+func (m *Manifest) Versions(name string) []Plugin {
+	var out []Plugin
+	for _, p := range m.Plugins {
+		if p.Name == name {
+			out = append(out, p)
+		}
+	}
+	slices.SortFunc(out, func(a, b Plugin) int { return CompareVersions(a.Version, b.Version) })
+	return out
 }
 
 // FindByBinary returns every entry whose binary entrypoint (the basename of its
