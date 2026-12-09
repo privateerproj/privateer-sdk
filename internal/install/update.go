@@ -63,7 +63,9 @@ type UpdateResult struct {
 	// empty when there is nothing newer to install.
 	To     string `json:"to,omitempty"`
 	Status string `json:"status"`
-	// Reason explains a skipped, identity-changed or failed status.
+	// Reason explains a skipped, identity-changed or failed status. A failed
+	// reason can carry text from the hub or the install, so the text report
+	// prints it quoted, as outdated prints a lookup error.
 	Reason string `json:"reason,omitempty"`
 	// Pruned lists the old versions --prune removed, or would remove with
 	// --dry-run.
@@ -323,7 +325,7 @@ func writeUpdateResult(w io.Writer, r UpdateResult) {
 	case UpdateStatusIdentityChanged:
 		_, _ = fmt.Fprintf(w, "Not updating %s %s: %s\n", r.Name, r.From, r.Reason)
 	case UpdateStatusFailed:
-		_, _ = fmt.Fprintf(w, "Failed to update %s %s: %s\n", r.Name, r.From, r.Reason)
+		_, _ = fmt.Fprintf(w, "Failed to update %s %s: %s\n", r.Name, r.From, hubText(r.Reason))
 	}
 	prunedVerb := "Pruned"
 	if r.Status == UpdateStatusWouldUpdate {

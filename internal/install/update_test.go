@@ -562,3 +562,28 @@ func TestUpdate_PruneRequiresTheNewVersionRecorded(t *testing.T) {
 		}
 	}
 }
+
+// A failed reason can carry hub or install text, so the text report quotes
+// it, as TestOutdated_HubTextIsEscaped does for outdated.
+func TestUpdate_HubTextIsEscaped(t *testing.T) {
+	_, hub, inst := updateFixture(t, grcEntry("acme/down", "1.0.0"), grcEntry("acme/broken", "1.0.0"))
+	hub.errs = map[string]error{"acme/down": errors.New("bad gateway \x1b]0;pwned\x07")}
+	hub.details["acme/broken"] = hubRecord("acme/broken", testPin, "1.1.0", "1.0.0")
+	inst.fail = map[string]error{"acme/broken@1.1.0": errors.New("pulling index: \x1b[2Jdenied")}
+
+	out, err := runUpdate(t, hub, inst, UpdateOptions{})
+	if !errors.Is(err, ErrUpdateFailed) {
+		t.Fatalf("expected ErrUpdateFailed, got %v", err)
+	}
+	if strings.ContainsAny(out, "\x1b\x07") {
+		t.Errorf("control characters reached the output:\n%q", out)
+	}
+	for _, want := range []string{
+		`Failed to update acme/down 1.0.0: "could not check grc.store: bad gateway \x1b]0;pwned\a"`,
+		`Failed to update acme/broken 1.0.0: "pulling index: \x1b[2Jdenied"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %s in:\n%s", want, out)
+		}
+	}
+}
