@@ -77,6 +77,12 @@ func SetListCmdFlags(cmd *cobra.Command) {
 	command.SetListCmdFlags(cmd) //nolint:staticcheck // intentional forwarding during migration
 }
 
+// GetSearchCmd returns the `pvtr search` command, which finds plugins
+// published on grc.store by name.
+func GetSearchCmd(writerFn func() Writer) *cobra.Command {
+	return searchCmd(writerFn)
+}
+
 // GetPublishCmd returns the `pvtr publish` command. Its implementation has
 // already been relocated into this package (see publish.go).
 func GetPublishCmd(writerFn func() Writer) *cobra.Command {
