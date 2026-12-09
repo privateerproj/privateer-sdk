@@ -121,10 +121,12 @@ func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput
 }
 
 // warnOnce logs msg the first time this manager sees it, so a plugin that
-// calls Apply in every step gets one line, not one per step. It goes to the
-// run's logger when that logs warnings, so it follows --loglevel, the log
-// file and JSON logging. Otherwise, as at the default Error level or before
-// Mobilize attaches the logger, it goes to stderr.
+// calls Apply in every step gets one line, not one per step. Once Mobilize
+// attaches the run's logger, the line goes there, so it follows the log file
+// and JSON logging: at Warn when that logger logs warnings, and otherwise at
+// Error, so it still shows at the default level and only --loglevel off
+// silences it. Before Mobilize attaches a logger, as from Allow in main or a
+// standalone manager, it goes to stderr.
 func (cm *ChangeManager) warnOnce(msg string, args ...any) {
 	if cm.warned[msg] {
 		return
@@ -133,11 +135,14 @@ func (cm *ChangeManager) warnOnce(msg string, args ...any) {
 		cm.warned = map[string]bool{}
 	}
 	cm.warned[msg] = true
-	if cm.logger != nil && cm.logger.IsWarn() {
+	switch {
+	case cm.logger == nil:
+		stderrLogger().Warn(msg, args...)
+	case cm.logger.IsWarn():
 		cm.logger.Warn(msg, args...)
-		return
+	default:
+		cm.logger.Error(msg, args...)
 	}
-	stderrLogger().Warn(msg, args...)
 }
 
 // stderrLogger returns a Warn level logger on the os.Stderr in place at call

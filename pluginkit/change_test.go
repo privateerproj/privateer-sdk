@@ -284,17 +284,18 @@ func TestChangeManager_WarnsOnStderr(t *testing.T) {
 	}
 }
 
-// TestChangeManager_WarnsThroughRunLogger checks that a warning goes to the
-// run's logger, and not to stderr, when that logger logs warnings, and to
-// stderr when it filters them out.
+// TestChangeManager_WarnsThroughRunLogger checks that once the run's logger
+// is attached, a warning goes there and not to stderr: at Warn when the logger
+// logs warnings, at Error when it does not, and nowhere when logging is off.
 func TestChangeManager_WarnsThroughRunLogger(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		level      hclog.Level
-		wantLogger bool
+		name   string
+		level  hclog.Level
+		prefix string
 	}{
-		{"run logger at warn", hclog.Warn, true},
-		{"run logger at the default error level", hclog.Error, false},
+		{"run logger at warn", hclog.Warn, "[WARN]"},
+		{"run logger at the default error level", hclog.Error, "[ERROR]"},
+		{"run logger off", hclog.Off, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf strings.Builder
@@ -304,13 +305,18 @@ func TestChangeManager_WarnsThroughRunLogger(t *testing.T) {
 				cm.Apply("c", "target", nil)
 				cm.Apply("c", "target", nil)
 			})
-			inLogger := strings.Count(buf.String(), "change refused")
-			onStderr := strings.Count(stderr, "change refused")
-			if tc.wantLogger && (inLogger != 1 || onStderr != 0) {
-				t.Errorf("run logger has %d lines, stderr %d; want 1 and 0", inLogger, onStderr)
+			if stderr != "" {
+				t.Errorf("a manager with a run logger wrote to stderr:\n%s", stderr)
 			}
-			if !tc.wantLogger && (inLogger != 0 || onStderr != 1) {
-				t.Errorf("run logger has %d lines, stderr %d; want 0 and 1", inLogger, onStderr)
+			lines := strings.Count(buf.String(), "change refused")
+			if tc.prefix == "" {
+				if lines != 0 {
+					t.Errorf("logging is off but the run log has %d lines:\n%s", lines, buf.String())
+				}
+				return
+			}
+			if lines != 1 || !strings.Contains(buf.String(), tc.prefix) {
+				t.Errorf("run log has %d refusal lines, want 1 at %s:\n%s", lines, tc.prefix, buf.String())
 			}
 		})
 	}
