@@ -7,7 +7,11 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
 	hclog "github.com/hashicorp/go-hclog"
 	"github.com/spf13/viper"
 )
@@ -250,6 +254,110 @@ func TestGeneratePlugin_BadUsage(t *testing.T) {
 			}
 		})
 	}
+}
+
+// newFixtureTemplatesRepo creates a tiny local git repo with two commits and
+// one tag, so setupTemplatesDir can be tested against a real git history
+// without touching the network. Returns the repo's file:// URL and the
+// hashes/tag created, oldest first.
+func newFixtureTemplatesRepo(t *testing.T) (repoURL string, firstCommit string, secondCommit string, tagName string) {
+	t.Helper()
+	dir := t.TempDir()
+
+	repo, err := git.PlainInit(dir, false)
+	if err != nil {
+		t.Fatalf("PlainInit: %v", err)
+	}
+	wt, err := repo.Worktree()
+	if err != nil {
+		t.Fatalf("Worktree: %v", err)
+	}
+	sig := &object.Signature{Name: "fixture", Email: "fixture@example.com", When: time.Now()}
+
+	writeAndCommit := func(filename, content, msg string) string {
+		path := filepath.Join(dir, filename)
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if _, err := wt.Add(filename); err != nil {
+			t.Fatalf("Add: %v", err)
+		}
+		hash, err := wt.Commit(msg, &git.CommitOptions{Author: sig})
+		if err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		return hash.String()
+	}
+
+	firstCommit = writeAndCommit("main.go.tmpl", "package {{.ServiceName}}\n", "first")
+	secondCommit = writeAndCommit("main.go.tmpl", "package {{.ServiceName}} // v2\n", "second")
+
+	tagName = "v0.1.0"
+	if _, err := repo.CreateTag(tagName, plumbing.NewHash(firstCommit), nil); err != nil {
+		t.Fatalf("CreateTag: %v", err)
+	}
+
+	return "file://" + filepath.ToSlash(dir), firstCommit, secondCommit, tagName
+}
+
+func withFixtureTemplatesRepo(t *testing.T, url string) {
+	t.Helper()
+	original := defaultTemplatesRepo
+	defaultTemplatesRepo = url
+	t.Cleanup(func() { defaultTemplatesRepo = original })
+}
+
+func TestSetupTemplatesDir(t *testing.T) {
+	repoURL, firstCommit, secondCommit, tagName := newFixtureTemplatesRepo(t)
+	withFixtureTemplatesRepo(t, repoURL)
+
+	t.Run("no ref uses the default branch HEAD", func(t *testing.T) {
+		dest := filepath.Join(t.TempDir(), "templates")
+		got, err := setupTemplatesDir(dest, "", hclog.NewNullLogger())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != secondCommit {
+			t.Errorf("expected HEAD commit %s, got %s", secondCommit, got)
+		}
+	})
+
+	t.Run("ref pins to a tag", func(t *testing.T) {
+		dest := filepath.Join(t.TempDir(), "templates")
+		got, err := setupTemplatesDir(dest, tagName, hclog.NewNullLogger())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != firstCommit {
+			t.Errorf("expected tagged commit %s, got %s", firstCommit, got)
+		}
+		content, err := os.ReadFile(filepath.Join(dest, "main.go.tmpl"))
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		if strings.Contains(string(content), "v2") {
+			t.Errorf("checked-out file content is from the later commit, not the pinned tag: %s", content)
+		}
+	})
+
+	t.Run("ref pins to a commit SHA", func(t *testing.T) {
+		dest := filepath.Join(t.TempDir(), "templates")
+		got, err := setupTemplatesDir(dest, firstCommit, hclog.NewNullLogger())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != firstCommit {
+			t.Errorf("expected pinned commit %s, got %s", firstCommit, got)
+		}
+	})
+
+	t.Run("unresolvable ref errors", func(t *testing.T) {
+		dest := filepath.Join(t.TempDir(), "templates")
+		_, err := setupTemplatesDir(dest, "no-such-ref", hclog.NewNullLogger())
+		if err == nil {
+			t.Fatal("expected an error for an unresolvable ref, got nil")
+		}
+	})
 }
 
 func TestUpdateGeneratedPluginDependencies(t *testing.T) {
