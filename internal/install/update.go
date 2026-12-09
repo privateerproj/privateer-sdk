@@ -1,6 +1,7 @@
 package install
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -83,6 +84,12 @@ type UpdateResult struct {
 	// ConfigPins lists the targets whose config pins a version older than To.
 	// pvtr run keeps using the pinned version until the config changes.
 	ConfigPins []ConfigPin `json:"configPins,omitempty"`
+	// Warnings holds the warnings install printed for this plugin, such as a
+	// release with no recorded index digest or a hub identity that differs
+	// from the local pin, without their "Warning: " prefix. It is filled with
+	// --json, where install's progress is not printed; the text report shows
+	// them as install prints them.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // ConfigPin is a target in the active config that pins a plugin version with
@@ -152,16 +159,22 @@ func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) err
 	}
 
 	// Install progress goes to w for the text report. JSON output must stay
-	// parseable, so progress is dropped there; the result says what happened.
+	// parseable, so progress is captured there instead, and install's
+	// warnings are kept on the result.
+	var captured bytes.Buffer
 	progress := w
 	if opts.JSON {
-		progress = io.Discard
+		progress = &captured
 	}
 
 	pins := configPins()
 	results := make([]UpdateResult, 0, len(names))
 	for _, name := range names {
+		captured.Reset()
 		r := updateOne(ctx, progress, u, m.Latest(name), opts)
+		if opts.JSON {
+			r.Warnings = installWarnings(captured.String())
+		}
 		if r.Status == UpdateStatusUpdated || r.Status == UpdateStatusWouldUpdate {
 			r.ConfigPins = olderPins(pins[name], r.To)
 			if opts.Prune {
@@ -272,6 +285,18 @@ func activeConfigError() error {
 	v := viper.New()
 	v.SetConfigFile(path)
 	return v.ReadInConfig()
+}
+
+// installWarnings returns the "Warning: " lines of install's progress output,
+// without the prefix.
+func installWarnings(progress string) []string {
+	var out []string
+	for _, line := range strings.Split(progress, "\n") {
+		if w, ok := strings.CutPrefix(line, "Warning: "); ok {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 // configPins returns, for each plugin, the targets in the active config that

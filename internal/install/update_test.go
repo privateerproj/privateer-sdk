@@ -32,12 +32,18 @@ type fakeInstaller struct {
 	// recordAs makes the install of an arg land under another plugin name,
 	// as an install that records a different entry would.
 	recordAs map[string]string
+	// warn makes the install of an arg print these warnings, as FromStore
+	// prints them.
+	warn map[string][]string
 }
 
 func (f *fakeInstaller) install(_ context.Context, w io.Writer, arg string) error {
 	f.calls = append(f.calls, arg)
 	if err := f.fail[arg]; err != nil {
 		return err
+	}
+	for _, msg := range f.warn[arg] {
+		_, _ = fmt.Fprintf(w, "Warning: %s\n", msg)
 	}
 	coord, version, _ := strings.Cut(arg, "@")
 	if name, ok := f.recordAs[arg]; ok {
@@ -680,4 +686,35 @@ func writeTestConfig(t *testing.T, dir, name, content string) string {
 		t.Fatalf("write config: %v", err)
 	}
 	return path
+}
+
+// With --json, install's progress is not printed, but its security warnings
+// are kept on each result, and only on the plugin that raised them.
+func TestUpdate_JSONKeepsInstallWarnings(t *testing.T) {
+	_, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"), grcEntry("acme/quiet", "1.0.0"))
+	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.0.0")
+	hub.details["acme/quiet"] = hubRecord("acme/quiet", testPin, "1.1.0", "1.0.0")
+	noDigest := "hub recorded no index digest for acme/scanner:1.2.0; skipping registry-divergence cross-check"
+	inst.warn = map[string][]string{"acme/scanner@1.2.0": {noDigest}}
+
+	results, err := runUpdateJSON(t, hub, inst, UpdateOptions{})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	got := resultsByName(results)
+	if w := got["acme/scanner"].Warnings; !reflect.DeepEqual(w, []string{noDigest}) {
+		t.Errorf("acme/scanner warnings = %q", w)
+	}
+	if w := got["acme/quiet"].Warnings; len(w) != 0 {
+		t.Errorf("acme/quiet carries another plugin's warnings: %q", w)
+	}
+
+	// The text report prints the warning as install does.
+	_, hub, inst = updateFixture(t, grcEntry("acme/scanner", "1.0.0"))
+	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.0.0")
+	inst.warn = map[string][]string{"acme/scanner@1.2.0": {noDigest}}
+	out, _ := runUpdate(t, hub, inst, UpdateOptions{})
+	if strings.Count(out, "Warning: "+noDigest) != 1 {
+		t.Errorf("expected install's warning once in the text report:\n%s", out)
+	}
 }
