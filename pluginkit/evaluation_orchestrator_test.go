@@ -1651,10 +1651,11 @@ func TestMobilize_ChangeManager(t *testing.T) {
 		err error
 		log string
 	}
-	run := func(t *testing.T, invasive bool, revertErr error, catalogs ...string) result {
+	// runWith runs one or more catalogs whose step applies the "push" change
+	// through cm, which the plugin registered with AddChangeManager.
+	runWith := func(t *testing.T, cm *ChangeManager, invasive bool, revertErr error, catalogs ...string) result {
 		t.Helper()
 		var c counts
-		cm := &ChangeManager{}
 		change := Change{Description: "push a test commit"}
 		change.AddFunctions(
 			func(any) (any, error) { c.applied++; return "commit", nil },
@@ -1686,6 +1687,10 @@ func TestMobilize_ChangeManager(t *testing.T) {
 			t.Errorf("a registered manager wrote to stderr:\n%s", stderr)
 		}
 		return result{o, cm, c, err, runLog.String()}
+	}
+	run := func(t *testing.T, invasive bool, revertErr error, catalogs ...string) result {
+		t.Helper()
+		return runWith(t, &ChangeManager{}, invasive, revertErr, catalogs...)
 	}
 
 	t.Run("invasive off refuses the change", func(t *testing.T) {
@@ -1736,6 +1741,29 @@ func TestMobilize_ChangeManager(t *testing.T) {
 		}
 	})
 
+	t.Run("the deprecated Allow still applies changes with invasive off", func(t *testing.T) {
+		cm := &ChangeManager{}
+		captureStderr(t, cm.Allow)
+		r := runWith(t, cm, false, nil, "cat-a")
+		if r.err != nil {
+			t.Fatalf("unexpected error: %v", r.err)
+		}
+		// As on main: Allow permits the change, and the SDK, which was not
+		// given the manager for an invasive run, does not revert it.
+		if r.c.applied != 1 || r.c.reverted != 0 {
+			t.Errorf("applied=%d reverted=%d, want 1 and 0", r.c.applied, r.c.reverted)
+		}
+		if got := r.o.Evaluation_Suites[0].Result; got != gemara.Passed {
+			t.Errorf("suite result = %v, want Passed", got)
+		}
+		if !strings.Contains(r.log, "ChangeManager.Allow lets this plugin apply changes although invasive is off") {
+			t.Errorf("no deprecation warning in the run log:\n%s", r.log)
+		}
+		if strings.Count(r.log, "deprecated") != 1 {
+			t.Errorf("want one deprecation line in the run log:\n%s", r.log)
+		}
+	})
+
 	t.Run("a registered manager that called Allow warns when invasive is off", func(t *testing.T) {
 		cm := &ChangeManager{}
 		captureStderr(t, cm.Allow)
@@ -1754,10 +1782,10 @@ func TestMobilize_ChangeManager(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if strings.Contains(out, "ChangeManager.Allow no longer permits changes") {
+		if strings.Contains(out, "ChangeManager.Allow lets this plugin apply changes although invasive is off") {
 			t.Errorf("warning went to stderr, want the run logger:\n%s", out)
 		}
-		if !strings.Contains(runLog.String(), "[ERROR]") || !strings.Contains(runLog.String(), "ChangeManager.Allow no longer permits changes") {
+		if !strings.Contains(runLog.String(), "[ERROR]") || !strings.Contains(runLog.String(), "ChangeManager.Allow lets this plugin apply changes although invasive is off") {
 			t.Errorf("no warning for Allow in the run log at the default level:\n%s", runLog.String())
 		}
 	})
@@ -1779,10 +1807,10 @@ func TestMobilize_ChangeManager(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if strings.Contains(out, "ChangeManager.Allow no longer permits changes") {
+		if strings.Contains(out, "ChangeManager.Allow lets this plugin apply changes although invasive is off") {
 			t.Errorf("warning went to stderr, want the run logger:\n%s", out)
 		}
-		if !strings.Contains(runLog.String(), "ChangeManager.Allow no longer permits changes") {
+		if !strings.Contains(runLog.String(), "ChangeManager.Allow lets this plugin apply changes although invasive is off") {
 			t.Errorf("no warning for Allow in the run log:\n%s", runLog.String())
 		}
 	})

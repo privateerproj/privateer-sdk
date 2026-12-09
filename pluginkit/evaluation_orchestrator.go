@@ -466,7 +466,7 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	if v.changeManager != nil {
 		v.changeManager.logger = v.config.Logger
 		if v.changeManager.Allowed && !v.config.Invasive {
-			v.changeManager.warnOnce("ChangeManager.Allow no longer permits changes; set invasive to apply them")
+			v.changeManager.warnOnce("ChangeManager.Allow lets this plugin apply changes although invasive is off; Allow is deprecated: register the change manager with EvaluationOrchestrator.AddChangeManager and set invasive")
 		}
 	}
 

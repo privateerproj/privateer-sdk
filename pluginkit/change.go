@@ -18,10 +18,12 @@ type RevertFunc func(interface{}) error
 type ChangeManager struct {
 	// Changes is a map of change names to Change objects, so that multiple changes can be tracked and reused.
 	Changes map[string]*Change `yaml:"changes"`
-	// Allowed was the gate Apply checked.
+	// Allowed lets Apply run changes, as Allow does.
 	//
-	// Deprecated: Apply no longer reads Allowed, and plugin code can still set
-	// it, so it does not say whether Apply will run. Use Permitted.
+	// Deprecated: Allowed permits changes even when the run has invasive
+	// off, and a future major release will stop it from permitting them.
+	// Register the change manager with EvaluationOrchestrator.AddChangeManager
+	// and set invasive instead. Permitted reports whether Apply will run.
 	Allowed bool `yaml:"allowed,omitempty"`
 	// permitted is the gate Apply checks. Only the SDK sets it, when invasive
 	// is on. It guards against accidental changes and is not a security
@@ -58,22 +60,26 @@ type Change struct {
 	CorruptedState bool `yaml:"bad-state,omitempty"`
 }
 
-// Allow marks the change manager as allowed.
+// allowDeprecated is logged, once per change manager, when Allow is called
+// or when Apply runs a change only because Allowed is set.
+const allowDeprecated = "ChangeManager.Allow and Allowed are deprecated and will stop permitting changes in a future major release; register the change manager with EvaluationOrchestrator.AddChangeManager and set invasive"
+
+// Allow marks changes as allowed to be applied.
 //
-// Deprecated: Allow no longer permits changes, because it let a plugin apply
-// changes with invasive turned off. Register the change manager with
-// EvaluationOrchestrator.AddChangeManager instead; the SDK permits it when the
-// run sets invasive.
+// Deprecated: Allow permits changes even when the run has invasive off, and
+// a future major release will stop it from permitting them. Register the
+// change manager with EvaluationOrchestrator.AddChangeManager instead; the
+// SDK permits it when the run sets invasive.
 func (cm *ChangeManager) Allow() {
 	cm.Allowed = true
-	cm.warnOnce("ChangeManager.Allow is deprecated and no longer permits changes; register the change manager with EvaluationOrchestrator.AddChangeManager and set invasive")
+	cm.warnOnce(allowDeprecated)
 }
 
 // Permitted reports whether Apply may run changes now: the SDK permitted
-// this change manager for an invasive run, and the target state is not
-// corrupted.
+// this change manager for an invasive run, or the deprecated Allow or
+// Allowed did, and the target state is not corrupted.
 func (cm *ChangeManager) Permitted() bool {
-	return cm.permitted && !cm.CorruptedState
+	return (cm.permitted || cm.Allowed) && !cm.CorruptedState
 }
 
 // permit lets Apply run changes. The SDK calls it only when invasive is on.
@@ -98,12 +104,16 @@ func (c *Change) AddFunctions(applyFunc ApplyFunc, revertFunc RevertFunc) {
 
 // Apply executes the prepared function for the change.
 // It will not apply the change unless the SDK permitted this change manager
-// for an invasive run, or if it has already been applied and not reverted.
-// It refuses every change once the target state may be corrupted.
+// for an invasive run or the deprecated Allow or Allowed did, or if it has
+// already been applied and not reverted. It refuses every change once the
+// target state may be corrupted.
 func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput any) (success bool, target any) {
 	if !cm.permitted {
-		cm.warnOnce("change refused: the change manager is not registered with AddChangeManager, invasive is off, or Apply ran before Mobilize attached it (for example from a loader); later refusals are not logged", "change", changeName)
-		return false, nil
+		if !cm.Allowed {
+			cm.warnOnce("change refused: the change manager is not registered with AddChangeManager, invasive is off, or Apply ran before Mobilize attached it (for example from a loader); later refusals are not logged", "change", changeName)
+			return false, nil
+		}
+		cm.warnOnce(allowDeprecated)
 	}
 	if cm.CorruptedState {
 		cm.warnOnce("change refused: target state may be corrupted; later refusals are not logged", "change", changeName)

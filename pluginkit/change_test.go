@@ -216,23 +216,49 @@ func TestChangeManager_Allow(t *testing.T) {
 		t.Error("ChangeManager should be allowed after calling Allow()")
 	}
 
-	// Allow is deprecated and does not permit changes: only the SDK does,
-	// for an invasive run.
-	change := pendingChange()
-	cm.AddChange("c", change)
-	if ok, _ := cm.Apply("c", "target", nil); ok {
-		t.Error("Apply succeeded after Allow(); only the SDK may permit changes")
-	}
-	if cm.Permitted() {
-		t.Error("Permitted() is true after Allow(); only the SDK may permit changes")
-	}
-	cm.permit()
+	// Allow is deprecated but still permits changes, as it always has.
+	cm.AddChange("c", pendingChange())
 	if !cm.Permitted() {
-		t.Error("Permitted() is false after the SDK permitted the manager")
+		t.Error("Permitted() is false after Allow()")
+	}
+	if ok, _ := cm.Apply("c", "target", nil); !ok {
+		t.Error("Apply failed after Allow(); the deprecated Allow must still permit changes")
 	}
 	cm.CorruptedState = true
 	if cm.Permitted() {
 		t.Error("Permitted() is true while Apply refuses every change for corruption")
+	}
+	if ok, _ := cm.Apply("c", "target", nil); ok {
+		t.Error("Apply ran a change on a corrupted target")
+	}
+}
+
+func TestChangeManager_Permitted(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		permitted bool
+		allowed   bool
+		corrupted bool
+		want      bool
+	}{
+		{"neither", false, false, false, false},
+		{"the SDK permitted it", true, false, false, true},
+		{"the deprecated Allowed", false, true, false, true},
+		{"permitted but corrupted", true, false, true, false},
+		{"allowed but corrupted", false, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cm := &ChangeManager{permitted: tc.permitted, Allowed: tc.allowed, CorruptedState: tc.corrupted}
+			cm.AddChange("c", pendingChange())
+			if got := cm.Permitted(); got != tc.want {
+				t.Errorf("Permitted() = %v, want %v", got, tc.want)
+			}
+			var ok bool
+			captureStderr(t, func() { ok, _ = cm.Apply("c", "target", nil) })
+			if ok != tc.want {
+				t.Errorf("Apply succeeded = %v, but Permitted() = %v", ok, tc.want)
+			}
+		})
 	}
 }
 
@@ -256,31 +282,58 @@ func captureStderr(t *testing.T, fn func()) string {
 }
 
 // TestChangeManager_WarnsOnStderr covers a change manager the SDK never
-// attached: Allow and a refused Apply write "[WARN]" lines to the os.Stderr in
-// place at call time, each once however often it happens. Whether the user
-// sees a line written before Serve depends on the host's log level; this test
-// only checks what is written.
+// attached: the deprecated Allow and a refused Apply write "[WARN]" lines to
+// the os.Stderr in place at call time, each once per manager however often it
+// happens. Whether the user sees a line written before Serve depends on the
+// host's log level; this test only checks what is written.
 func TestChangeManager_WarnsOnStderr(t *testing.T) {
-	cm := &ChangeManager{}
-	cm.AddChange("c", pendingChange())
-	data := captureStderr(t, func() {
-		cm.Allow()
-		cm.Allow()
-		for range 3 {
-			if ok, _ := cm.Apply("c", "target", nil); ok {
-				t.Error("Apply succeeded on a change manager the SDK never permitted")
+	for _, tc := range []struct {
+		name    string
+		calls   func(t *testing.T, cm *ChangeManager)
+		applied bool
+		want    string
+	}{
+		{
+			name: "Allow, then Apply",
+			calls: func(t *testing.T, cm *ChangeManager) {
+				cm.Allow()
+				cm.Allow()
+			},
+			applied: true,
+			want:    "ChangeManager.Allow and Allowed are deprecated and will stop permitting changes in a future major release",
+		},
+		{
+			name:    "Allowed set directly",
+			calls:   func(t *testing.T, cm *ChangeManager) { cm.Allowed = true },
+			applied: true,
+			want:    "register the change manager with EvaluationOrchestrator.AddChangeManager and set invasive",
+		},
+		{
+			name:    "neither",
+			calls:   func(t *testing.T, cm *ChangeManager) {},
+			applied: false,
+			want:    "or Apply ran before Mobilize attached it (for example from a loader)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cm := &ChangeManager{}
+			cm.AddChange("c", pendingChange())
+			data := captureStderr(t, func() {
+				tc.calls(t, cm)
+				for range 3 {
+					if ok, _ := cm.Apply("c", "target", nil); ok != tc.applied {
+						t.Errorf("Apply succeeded = %v, want %v", ok, tc.applied)
+					}
+				}
+			})
+			lines := strings.Split(strings.TrimSpace(data), "\n")
+			if len(lines) != 1 {
+				t.Fatalf("stderr has %d lines, want 1:\n%s", len(lines), data)
 			}
-		}
-	})
-	lines := strings.Split(strings.TrimSpace(data), "\n")
-	wants := []string{"ChangeManager.Allow is deprecated", "or Apply ran before Mobilize attached it (for example from a loader)"}
-	if len(lines) != len(wants) {
-		t.Fatalf("stderr has %d lines, want %d:\n%s", len(lines), len(wants), data)
-	}
-	for i, want := range wants {
-		if !strings.HasPrefix(lines[i], "[WARN]") || !strings.Contains(lines[i], want) {
-			t.Errorf("line %d = %q, want a [WARN] line containing %q", i, lines[i], want)
-		}
+			if !strings.HasPrefix(lines[0], "[WARN]") || !strings.Contains(lines[0], tc.want) {
+				t.Errorf("stderr = %q, want a [WARN] line containing %q", lines[0], tc.want)
+			}
+		})
 	}
 }
 
