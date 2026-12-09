@@ -2,10 +2,9 @@ package pluginkit
 
 import (
 	"errors"
+	"os"
 	"strings"
 	"testing"
-
-	"github.com/hashicorp/go-hclog"
 )
 
 var (
@@ -236,11 +235,16 @@ func TestChangeManager_Allow(t *testing.T) {
 }
 
 // TestChangeManager_WarnsWithoutAttachedLogger covers a change manager the
-// SDK never attached: Allow and a refused Apply still log, to hclog.Default().
+// SDK never attached: Allow and a refused Apply still log, as "[WARN]" lines
+// on the os.Stderr in place at call time, which is what pvtr reads.
 func TestChangeManager_WarnsWithoutAttachedLogger(t *testing.T) {
-	var out strings.Builder
-	prev := hclog.SetDefault(hclog.New(&hclog.LoggerOptions{Output: &out, Level: hclog.Warn}))
-	t.Cleanup(func() { hclog.SetDefault(prev) })
+	stderr, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := os.Stderr
+	os.Stderr = stderr
+	t.Cleanup(func() { os.Stderr = prev })
 
 	cm := &ChangeManager{}
 	cm.AddChange("c", pendingChange())
@@ -248,9 +252,20 @@ func TestChangeManager_WarnsWithoutAttachedLogger(t *testing.T) {
 	if ok, _ := cm.Apply("c", "target", nil); ok {
 		t.Fatal("Apply succeeded on a change manager the SDK never permitted")
 	}
-	for _, want := range []string{"ChangeManager.Allow is deprecated", "change refused: invasive is off"} {
-		if !strings.Contains(out.String(), want) {
-			t.Errorf("log is missing %q:\n%s", want, out.String())
+	os.Stderr = prev
+
+	data, err := os.ReadFile(stderr.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	wants := []string{"ChangeManager.Allow is deprecated", "change refused: invasive is off"}
+	if len(lines) != len(wants) {
+		t.Fatalf("stderr has %d lines, want %d:\n%s", len(lines), len(wants), data)
+	}
+	for i, want := range wants {
+		if !strings.HasPrefix(lines[i], "[WARN]") || !strings.Contains(lines[i], want) {
+			t.Errorf("line %d = %q, want a [WARN] line containing %q", i, lines[i], want)
 		}
 	}
 }

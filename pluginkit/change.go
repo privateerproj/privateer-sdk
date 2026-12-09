@@ -3,6 +3,7 @@ package pluginkit
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/hashicorp/go-hclog"
 )
@@ -28,7 +29,7 @@ type ChangeManager struct {
 	// plugin can change the target without the manager at all.
 	permitted bool
 	// logger reports refused changes. The SDK sets it in Mobilize; until
-	// then, warnings go to hclog.Default().
+	// then, warnings go to stderr.
 	logger hclog.Logger
 	// CorruptedState is true if any change has failed to apply or revert, indicating that the system may be in a bad state.
 	CorruptedState bool `yaml:"bad-state,omitempty"`
@@ -122,13 +123,21 @@ func (cm *ChangeManager) warn(msg string, changeName string) {
 	cm.log().Warn(msg, "change", changeName)
 }
 
-// log returns the run's logger, or hclog.Default() for a change manager the
-// SDK has not attached, so a refusal is never silent.
+// log returns the run's logger. For a change manager the SDK has not
+// attached, it returns one on the current os.Stderr, so a refusal is never
+// silent. It is built at call time because go-plugin replaces os.Stderr when
+// the plugin starts serving. Lines start with the level, such as "[WARN]",
+// with no timestamp, because that prefix is how pvtr picks the level of a
+// plain stderr line; it logs any other line at debug.
 func (cm *ChangeManager) log() hclog.Logger {
 	if cm.logger != nil {
 		return cm.logger
 	}
-	return hclog.Default()
+	return hclog.New(&hclog.LoggerOptions{
+		Level:       hclog.Warn,
+		Output:      os.Stderr,
+		DisableTime: true,
+	})
 }
 
 // Revert reverts a specific change by name.
