@@ -15,8 +15,12 @@ type RevertFunc func(interface{}) error
 type ChangeManager struct {
 	// Changes is a map of change names to Change objects, so that multiple changes can be tracked and reused.
 	Changes map[string]*Change `yaml:"changes"`
-	// Allowed must be set to true before any change can be applied.
+	// Allowed reports whether this run may apply changes. The SDK sets it when
+	// it attaches the change manager to a suite with invasive enabled.
 	Allowed bool `yaml:"allowed,omitempty"`
+	// permitted is the gate Apply checks. Only the SDK sets it, so a plugin
+	// cannot permit its own changes when invasive is off.
+	permitted bool
 	// CorruptedState is true if any change has failed to apply or revert, indicating that the system may be in a bad state.
 	CorruptedState bool `yaml:"bad-state,omitempty"`
 }
@@ -43,8 +47,19 @@ type Change struct {
 	CorruptedState bool `yaml:"bad-state,omitempty"`
 }
 
-// Allow marks changes as allowed to be applied.
+// Allow marks the change manager as allowed.
+//
+// Deprecated: Allow no longer permits changes, because it let a plugin apply
+// changes with invasive turned off. Register the change manager with
+// EvaluationOrchestrator.AddChangeManager instead; the SDK permits it when the
+// run sets invasive.
 func (cm *ChangeManager) Allow() {
+	cm.Allowed = true
+}
+
+// permit lets Apply run changes. The SDK calls it only when invasive is on.
+func (cm *ChangeManager) permit() {
+	cm.permitted = true
 	cm.Allowed = true
 }
 
@@ -63,9 +78,10 @@ func (c *Change) AddFunctions(applyFunc ApplyFunc, revertFunc RevertFunc) {
 }
 
 // Apply executes the prepared function for the change.
-// It will not apply the change if it is not allowed, or if it has already been applied and not reverted.
+// It will not apply the change unless the SDK permitted this change manager
+// for an invasive run, or if it has already been applied and not reverted.
 func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput any) (success bool, target any) {
-	if !cm.Allowed {
+	if !cm.permitted {
 		return false, nil
 	}
 	change, exists := cm.Changes[changeName]
@@ -105,6 +121,10 @@ func (cm *ChangeManager) RevertAll() {
 // It will not apply the change if it has already been applied and not reverted.
 // It will also not apply the change if it is not allowed.
 func (c *Change) apply(targetName string, changeInput any) (success bool, target any) {
+	// Take the target name given here before precheck requires one.
+	if targetName != "" {
+		c.TargetName = targetName
+	}
 	err := c.precheck()
 	// Return error if precheck fails
 	if err != nil {
@@ -117,7 +137,6 @@ func (c *Change) apply(targetName string, changeInput any) (success bool, target
 		return true, c.TargetObject
 	}
 
-	c.TargetName = targetName
 	c.TargetObject, err = c.applyFunc(changeInput)
 	if err != nil {
 		c.CorruptedState = true
@@ -130,9 +149,9 @@ func (c *Change) apply(targetName string, changeInput any) (success bool, target
 }
 
 // revert reverts the change by executing the revert function.
-// It does nothing if it has not been applied.
+// It does nothing if it has not been applied, or if it is already reverted.
 func (c *Change) revert(data interface{}) {
-	if !c.Applied {
+	if !c.Applied || c.Reverted {
 		return
 	}
 	err := c.precheck()

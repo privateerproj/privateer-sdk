@@ -212,6 +212,14 @@ func TestChangeManager_Allow(t *testing.T) {
 	if !cm.Allowed {
 		t.Error("ChangeManager should be allowed after calling Allow()")
 	}
+
+	// Allow is deprecated and does not permit changes: only the SDK does,
+	// for an invasive run.
+	change := pendingChange()
+	cm.AddChange("c", change)
+	if ok, _ := cm.Apply("c", "target", nil); ok {
+		t.Error("Apply succeeded after Allow(); only the SDK may permit changes")
+	}
 }
 
 func TestChangeManager_AddChange(t *testing.T) {
@@ -279,7 +287,7 @@ func TestChangeManager_Apply(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cm := &ChangeManager{
-				Allowed: tt.allowed,
+				permitted: tt.allowed,
 				Changes: map[string]*Change{
 					"test-change": {
 						TargetName:  "test",
@@ -495,4 +503,55 @@ func TestChangeManager_RevertNonExistent(t *testing.T) {
 
 	// Should not panic when reverting non-existent change
 	cm.Revert("non-existent-change")
+}
+
+func TestChange_RevertRunsOnce(t *testing.T) {
+	reverts := 0
+	cm := &ChangeManager{}
+	change := Change{TargetName: "repo", Description: "enable branch protection"}
+	change.AddFunctions(goodApplyFunc, func(any) error { reverts++; return nil })
+	cm.AddChange("c", change)
+	cm.permit()
+
+	if ok, _ := cm.Apply("c", "repo", nil); !ok {
+		t.Fatalf("Apply failed: %v", cm.Changes["c"].Error)
+	}
+	cm.RevertAll()
+	cm.RevertAll()
+	cm.Revert("c")
+	if reverts != 1 {
+		t.Errorf("revert ran %d times, want 1", reverts)
+	}
+
+	// Applying again after a revert makes the change revertible again.
+	if ok, _ := cm.Apply("c", "repo", nil); !ok {
+		t.Fatalf("second Apply failed: %v", cm.Changes["c"].Error)
+	}
+	cm.RevertAll()
+	if reverts != 2 {
+		t.Errorf("revert ran %d times after a second apply, want 2", reverts)
+	}
+}
+
+func TestChange_ApplyTakesTargetName(t *testing.T) {
+	cm := &ChangeManager{}
+	change := Change{Description: "rotate key"}
+	change.AddFunctions(goodApplyFunc, goodRevertFunc)
+	cm.AddChange("rotate", change)
+	cm.permit()
+
+	if ok, _ := cm.Apply("rotate", "repo", nil); !ok {
+		t.Fatalf("Apply with a target name failed: %v", cm.Changes["rotate"].Error)
+	}
+	if got := cm.Changes["rotate"].TargetName; got != "repo" {
+		t.Errorf("TargetName = %q, want repo", got)
+	}
+
+	// With no target name anywhere, precheck still rejects the change.
+	bare := Change{Description: "no target"}
+	bare.AddFunctions(goodApplyFunc, goodRevertFunc)
+	cm.AddChange("bare", bare)
+	if ok, _ := cm.Apply("bare", "", nil); ok {
+		t.Error("Apply succeeded with no target name")
+	}
 }

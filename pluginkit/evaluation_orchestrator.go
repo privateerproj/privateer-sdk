@@ -63,6 +63,7 @@ type EvaluationOrchestrator struct {
 	requiredVars       []string
 	config             *config.Config
 	loader             DataLoader
+	changeManager      *ChangeManager
 	targetBuilder      TargetBuilder
 	benchmark          *BenchmarkReport
 	// sarifConverter replaces SARIF conversion in tests. We can't force a
@@ -90,6 +91,15 @@ type TargetBuilder func(*config.Config) gemara.Resource
 // this shared payload.
 func (v *EvaluationOrchestrator) AddLoader(loader DataLoader) {
 	v.loader = loader
+}
+
+// AddChangeManager registers the changes this plugin's steps may apply to the
+// target. Mobilize attaches it to every suite it runs, and only when the run
+// sets invasive: otherwise Apply refuses every change. Changes applied during a
+// suite are reverted when the suite ends, and a failed revert marks the suite
+// corrupted. Steps reach the change manager through the plugin's own reference.
+func (v *EvaluationOrchestrator) AddChangeManager(cm *ChangeManager) {
+	v.changeManager = cm
 }
 
 // AddTargetBuilder sets the function that identifies the evaluated resource
@@ -469,6 +479,9 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 			continue
 		}
 		ran[suite] = true
+		if v.changeManager != nil {
+			suite.AddChangeManager(v.changeManager)
+		}
 		err := suite.Evaluate(v.ServiceName)
 		if err != nil {
 			v.config.Logger.Error(err.Error())
