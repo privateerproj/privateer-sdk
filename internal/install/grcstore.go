@@ -142,10 +142,9 @@ func pullVerifyInstall(ctx context.Context, w io.Writer, hub *oci.Client, detail
 		return fmt.Errorf("invalid plugin version %q from verified config", verified.Version)
 	}
 
-	relPath := filepath.Join(coordinate, verified.Version, binaryName)
-	dest := filepath.Join(destDir, relPath)
-	if !strings.HasPrefix(filepath.Clean(dest)+string(filepath.Separator), filepath.Clean(destDir)+string(filepath.Separator)) {
-		return fmt.Errorf("resolved install path %q escapes binaries directory %q", dest, destDir)
+	relPath, err := pathInBinariesDir(destDir, filepath.Join(coordinate, verified.Version, binaryName))
+	if err != nil {
+		return fmt.Errorf("resolved install path: %w", err)
 	}
 
 	// The signed config says which catalogs the plugin evaluates; cache them so

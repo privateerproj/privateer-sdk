@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -232,12 +233,26 @@ func (m *Manifest) Latest(name string) *Plugin {
 		if p.Name != name {
 			continue
 		}
-		if best == nil || compareVersions(p.Version, best.Version) > 0 {
+		if best == nil || CompareVersions(p.Version, best.Version) > 0 {
 			entry := p
 			best = &entry
 		}
 	}
 	return best
+}
+
+// Versions returns every installed entry for name, oldest first, ordered by
+// CompareVersions so 1.10.0 sorts after 1.9.0. The result is empty when none
+// is installed.
+func (m *Manifest) Versions(name string) []Plugin {
+	var out []Plugin
+	for _, p := range m.Plugins {
+		if p.Name == name {
+			out = append(out, p)
+		}
+	}
+	slices.SortFunc(out, func(a, b Plugin) int { return CompareVersions(a.Version, b.Version) })
+	return out
 }
 
 // FindByBinary returns every entry whose binary entrypoint (the basename of its
@@ -254,9 +269,10 @@ func (m *Manifest) FindByBinary(entrypoint string) []Plugin {
 	return out
 }
 
-// compareVersions orders two manifest version strings, preferring semver and
-// falling back to lexical order for non-semver values.
-func compareVersions(a, b string) int {
+// CompareVersions orders two version strings, with or without a leading "v",
+// preferring semver and falling back to lexical order for non-semver values.
+// It is the one version ordering used for installed plugins.
+func CompareVersions(a, b string) int {
 	av, bv := semverize(a), semverize(b)
 	if semver.IsValid(av) && semver.IsValid(bv) {
 		return semver.Compare(av, bv)
