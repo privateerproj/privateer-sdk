@@ -7,20 +7,12 @@ import (
 	"fmt"
 	"io"
 	"sort"
-	"strconv"
 	"strings"
-
-	"golang.org/x/mod/semver"
 
 	"github.com/privateerproj/privateer-sdk/config"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 	"github.com/privateerproj/privateer-sdk/internal/oci"
 )
-
-// pluginDetailLookup is the hub lookup Info needs; *oci.Client is one.
-type pluginDetailLookup interface {
-	GetPluginDetails(ctx context.Context, namespace, pluginID string) (*oci.PluginDetail, error)
-}
 
 // InfoOptions controls Info.
 type InfoOptions struct {
@@ -95,7 +87,7 @@ func Info(ctx context.Context, w io.Writer, arg string, opts InfoOptions) error 
 	return info(ctx, w, oci.NewClient(), oci.HubURL(), arg, opts)
 }
 
-func info(ctx context.Context, w io.Writer, hub pluginDetailLookup, hubURL, arg string, opts InfoOptions) error {
+func info(ctx context.Context, w io.Writer, hub pluginDetailSource, hubURL, arg string, opts InfoOptions) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -158,19 +150,19 @@ func buildPluginInfo(coordinate, hubURL string, detail *oci.PluginDetail, m *man
 			report.OtherInstalls = append(report.OtherInstalls, p.Name+"@"+p.Version)
 		}
 	}
-	sort.Slice(installed, func(i, j int) bool { return compareReleaseVersions(installed[i].Version, installed[j].Version) > 0 })
+	sort.Slice(installed, func(i, j int) bool { return manifest.CompareVersions(installed[i].Version, installed[j].Version) > 0 })
 	sort.Strings(report.OtherInstalls)
 
 	if detail != nil {
 		// Hub versions are printed, and the latest one into a command the
 		// user is told to run, so a record whose versions are not semver is
 		// refused rather than shown. The hub URL is configurable.
-		if detail.LatestVersion != "" && !validReleaseVersion(detail.LatestVersion) {
-			return report, fmt.Errorf("grc.store returned a latest version for %s that is not valid semver: %s", coordinate, strconv.Quote(detail.LatestVersion))
+		if detail.LatestVersion != "" && !isSemver(detail.LatestVersion) {
+			return report, fmt.Errorf("grc.store returned a latest version for %s that is not valid semver: %s", coordinate, hubText(detail.LatestVersion))
 		}
 		for _, r := range detail.Releases {
-			if !validReleaseVersion(r.Version) {
-				return report, fmt.Errorf("grc.store returned a release of %s that is not valid semver: %s", coordinate, strconv.Quote(r.Version))
+			if !isSemver(r.Version) {
+				return report, fmt.Errorf("grc.store returned a release of %s that is not valid semver: %s", coordinate, hubText(r.Version))
 			}
 		}
 		report.Published = true
@@ -185,7 +177,7 @@ func buildPluginInfo(coordinate, hubURL string, detail *oci.PluginDetail, m *man
 			})
 		}
 		sort.SliceStable(report.Releases, func(i, j int) bool {
-			return compareReleaseVersions(report.Releases[i].Version, report.Releases[j].Version) > 0
+			return manifest.CompareVersions(report.Releases[i].Version, report.Releases[j].Version) > 0
 		})
 	}
 
@@ -193,7 +185,7 @@ func buildPluginInfo(coordinate, hubURL string, detail *oci.PluginDetail, m *man
 		report.Installed = append(report.Installed, InfoInstall{
 			Version:   p.Version,
 			Signed:    p.Signed(),
-			Published: detail == nil || len(detail.Releases) == 0 || hasPublishedVersion(detail, p.Version),
+			Published: detail == nil || len(detail.Releases) == 0 || hasRelease(detail, p.Version),
 		})
 	}
 
@@ -216,7 +208,7 @@ func buildPluginInfo(coordinate, hubURL string, detail *oci.PluginDetail, m *man
 	}
 
 	report.UpdateAvailable = len(installed) > 0 && report.LatestVersion != "" &&
-		compareReleaseVersions(report.LatestVersion, installed[0].Version) > 0
+		manifest.CompareVersions(report.LatestVersion, installed[0].Version) > 0
 	return report, nil
 }
 
@@ -227,32 +219,6 @@ func hasInstalledVersion(installed []manifest.Plugin, version string) bool {
 		}
 	}
 	return false
-}
-
-func hasPublishedVersion(detail *oci.PluginDetail, version string) bool {
-	for _, r := range detail.Releases {
-		if normalizeVersion(r.Version) == normalizeVersion(version) {
-			return true
-		}
-	}
-	return false
-}
-
-// validReleaseVersion reports whether v is semver, with or without a leading
-// "v". Semver allows only [0-9A-Za-z.+-], so a valid version is safe to print
-// in a shell command.
-func validReleaseVersion(v string) bool {
-	return semver.IsValid("v" + normalizeVersion(v))
-}
-
-// compareReleaseVersions orders versions as semver when both are, and as
-// strings otherwise, like the manifest's own ordering.
-func compareReleaseVersions(a, b string) int {
-	va, vb := "v"+normalizeVersion(a), "v"+normalizeVersion(b)
-	if semver.IsValid(va) && semver.IsValid(vb) {
-		return semver.Compare(va, vb)
-	}
-	return strings.Compare(a, b)
 }
 
 // writePluginInfo prints the report as text. Values from the hub other than
@@ -271,7 +237,7 @@ func writePluginInfo(w io.Writer, r PluginInfo) {
 		_, _ = fmt.Fprintf(w, "Latest:    %s\n", latest)
 		signer := "(none declared)"
 		if r.SignerIdentity != "" {
-			signer = strconv.Quote(r.SignerIdentity)
+			signer = hubText(r.SignerIdentity)
 		}
 		_, _ = fmt.Fprintf(w, "Signer:    %s\n", signer)
 	}
@@ -315,12 +281,12 @@ func writePluginInfo(w io.Writer, r PluginInfo) {
 func identityText(r PluginInfo) string {
 	switch r.Identity {
 	case IdentityMatch:
-		return strconv.Quote(r.PinnedIdentity) + " (matches the hub)"
+		return hubText(r.PinnedIdentity) + " (matches the hub)"
 	case IdentityChanged:
-		return strconv.Quote(r.PinnedIdentity) + "; the hub now declares " + strconv.Quote(r.SignerIdentity) +
+		return hubText(r.PinnedIdentity) + "; the hub now declares " + hubText(r.SignerIdentity) +
 			". Install will enforce your pinned identity, so verify the rotation with the publisher before re-pinning"
 	case IdentityHubUndeclared:
-		return strconv.Quote(r.PinnedIdentity) + " (the hub declares no identity to compare with)"
+		return hubText(r.PinnedIdentity) + " (the hub declares no identity to compare with)"
 	default:
 		return "none (installed without a signer pin)"
 	}

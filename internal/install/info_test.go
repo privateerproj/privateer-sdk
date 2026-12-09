@@ -83,7 +83,7 @@ func setupInfoManifest(t *testing.T, entries ...manifest.Plugin) {
 }
 
 // runInfoJSON runs info with --json and returns the decoded report.
-func runInfoJSON(t *testing.T, hub pluginDetailLookup, arg string) (PluginInfo, error) {
+func runInfoJSON(t *testing.T, hub pluginDetailSource, arg string) (PluginInfo, error) {
 	t.Helper()
 	var buf bytes.Buffer
 	err := info(context.Background(), &buf, hub, infoHub, arg, InfoOptions{JSON: true})
@@ -98,7 +98,7 @@ func runInfoJSON(t *testing.T, hub pluginDetailLookup, arg string) (PluginInfo, 
 
 // runInfoText runs info and returns the text output aligned as the harness
 // writer would align it.
-func runInfoText(t *testing.T, hub pluginDetailLookup, arg string) (string, error) {
+func runInfoText(t *testing.T, hub pluginDetailSource, arg string) (string, error) {
 	t.Helper()
 	var buf bytes.Buffer
 	tw := tabwriter.NewWriter(&buf, 1, 1, 2, ' ', 0)
@@ -412,21 +412,5 @@ func TestInfo_AgainstHubAPI(t *testing.T) {
 
 	if err := Info(context.Background(), &bytes.Buffer{}, "acme/missing", InfoOptions{}); !errors.Is(err, ErrNotPublished) {
 		t.Errorf("expected ErrNotPublished for a 404, got %v", err)
-	}
-}
-
-func TestCompareReleaseVersions(t *testing.T) {
-	for _, tt := range []struct {
-		a, b string
-		want int
-	}{
-		{"1.10.0", "1.9.0", 1},
-		{"v1.2.0", "1.2.0", 0},
-		{"1.0.0-rc.1", "1.0.0", -1},
-		{"nightly", "local", 1},
-	} {
-		if got := compareReleaseVersions(tt.a, tt.b); got != tt.want {
-			t.Errorf("compareReleaseVersions(%q, %q) = %d, want %d", tt.a, tt.b, got, tt.want)
-		}
 	}
 }
