@@ -50,8 +50,8 @@ func runSearchCmd(t *testing.T, args ...string) (*searchBufWriter, error) {
 }
 
 func TestGetSearchCmd_Shape(t *testing.T) {
-	if strings.Contains(GetSearchCmd(func() Writer { return nil }).Long, "pvtr info") {
-		t.Error("the help points at pvtr info, which lands separately (#426)")
+	if !strings.Contains(GetSearchCmd(func() Writer { return nil }).Long, "pvtr info <plugin>") {
+		t.Error("expected the help to point at pvtr info")
 	}
 	cmd := GetSearchCmd(func() Writer { return &searchBufWriter{} })
 	if !strings.HasPrefix(cmd.Use, "search") || !cmd.SilenceUsage {

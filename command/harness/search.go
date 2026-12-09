@@ -19,7 +19,7 @@ func searchCmd(writerFn func() Writer) *cobra.Command {
 			"versions you have installed. Exact and prefix matches on the plugin id are listed first. " +
 			"With no terms, every published plugin is listed.\n\n" +
 			"Presence on grc.store is discovery, not curation: install still verifies each plugin's " +
-			"signature.",
+			"signature. Use pvtr info <plugin> to see a plugin's releases and signer before installing.",
 		Example: "  pvtr search github\n" +
 			"  pvtr search openssf repo\n" +
 			"  pvtr search --signed --json",

@@ -221,7 +221,7 @@ func writeSearchResults(w io.Writer, results []SearchResult, scan searchScan, te
 		}
 		_, _ = fmt.Fprintln(w)
 		_, _ = fmt.Fprintf(w, "%d of %d %s on %s%s.\n", len(results), scan.Listed, what, hubURL, query)
-		_, _ = fmt.Fprintln(w, "Install one with: pvtr install <plugin>")
+		_, _ = fmt.Fprintln(w, "Install one with: pvtr install <plugin>. See its releases and signer with: pvtr info <plugin>.")
 	}
 	if scan.BadVersions > 0 {
 		_, _ = fmt.Fprintf(w, "%d matching plugins have a latest version that is not valid semver; it is not shown.\n", scan.BadVersions)
