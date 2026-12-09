@@ -101,6 +101,12 @@ func GetLogoutCmd(writerFn func() Writer) *cobra.Command {
 	return logoutCmd(writerFn)
 }
 
+// GetInfoCmd returns the `pvtr info` command, which shows a plugin's
+// grc.store record next to what is installed locally.
+func GetInfoCmd(writerFn func() Writer) *cobra.Command {
+	return infoCmd(writerFn)
+}
+
 // GetBenchmarkCmd returns the `pvtr benchmark` command.
 func GetBenchmarkCmd(writerFn func() Writer) *cobra.Command {
 	return benchmarkCmd(writerFn)

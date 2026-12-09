@@ -103,7 +103,7 @@ func pullVerifyInstall(ctx context.Context, w io.Writer, hub *oci.Client, detail
 	// (the publisher may have legitimately rotated identity and updated the hub)
 	// but still enforce the local pin — the user must explicitly uninstall to
 	// accept a new identity.
-	pin, warn := pinnedIdentityFor(m.Find(coordinate), detail.SignerIdentity)
+	pin, warn := pinnedIdentityFor(pinEntry(m, coordinate), detail.SignerIdentity)
 	if warn != "" {
 		_, _ = fmt.Fprintf(w, "Warning: %s\n", warn)
 	}
@@ -237,6 +237,13 @@ func fetchIndex(ctx context.Context, w io.Writer, hub *oci.Client, release *oci.
 		err = fmt.Errorf("pulling index: %w", err)
 	}
 	return
+}
+
+// pinEntry returns the manifest entry whose signer identity install enforces
+// for coordinate: the newest installed entry with that name, whatever its
+// source. info reads the pin through it too, so the two cannot disagree.
+func pinEntry(m *manifest.Manifest, coordinate string) *manifest.Plugin {
+	return m.Find(coordinate)
 }
 
 // pinnedIdentityFor determines the effective PinnedIdentity to enforce and
