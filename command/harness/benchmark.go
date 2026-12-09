@@ -118,6 +118,20 @@ func benchmarkRunError(exitCode int) error {
 	return nil
 }
 
+// settleBenchmarkStart returns the exit code to judge the benchmark by, the
+// same way pvtr run judges a plugin: an unknown code, or TestPass with a start
+// error, becomes InternalError, so benchmarkRunError fails the run. The start
+// error is logged, because a report on disk would otherwise hide it.
+func settleBenchmarkStart(logger hclog.Logger, code int, startErr error) int {
+	if !shared.IsExitCode(code) {
+		logger.Error(fmt.Sprintf("plugin returned unknown exit code %d, treating it as InternalError", code))
+	}
+	if startErr != nil {
+		logger.Error(fmt.Sprintf("plugin run returned an error: %v", startErr))
+	}
+	return shared.NormalizeExitCode(code, startErr)
+}
+
 // resolvePluginBinary validates the path and returns it absolute, so exec never
 // does a $PATH lookup for a bare name.
 func resolvePluginBinary(arg string) (string, error) {
@@ -209,6 +223,7 @@ func runBenchmark(binPath, service, writeDir string, payloadOnly bool) (*plugink
 	plugin := rawPlugin.(shared.Pluginer)
 	exitCode, startErr := plugin.Start()
 	wallClock := time.Since(wallStart)
+	exitCode = settleBenchmarkStart(logger, exitCode, startErr)
 
 	data, readErr := os.ReadFile(reportPath)
 	report, err := parseBenchmarkReport(data, readErr, startErr, reportPath)
