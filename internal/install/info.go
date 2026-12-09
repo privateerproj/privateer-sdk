@@ -35,7 +35,12 @@ type PluginInfo struct {
 	SignerIdentity string         `json:"signerIdentity,omitempty"`
 	Releases       []InfoRelease  `json:"releases"`
 	Installed      []InfoInstall  `json:"installed"`
+	// PinnedIdentity is the signer identity pvtr install enforces for the
+	// coordinate, and PinnedFrom the installed entry ("name@version") it comes
+	// from. Install takes the pin from the newest entry with the coordinate's
+	// name, which can be one of OtherInstalls.
 	PinnedIdentity string         `json:"pinnedIdentity,omitempty"`
+	PinnedFrom     string         `json:"pinnedFrom,omitempty"`
 	Identity       IdentityStatus `json:"identity"`
 	// UpdateAvailable is true when the hub's latest version is newer than the
 	// newest installed one.
@@ -187,22 +192,23 @@ func buildPluginInfo(coordinate, hubURL string, detail *oci.PluginDetail, m *man
 		})
 	}
 
+	// Read the pin the way install does, so info never reports a pin that
+	// install would not enforce, or misses one it would.
+	if pin := pinEntry(m, coordinate); pin != nil && pin.SignerIdentity != "" {
+		report.PinnedIdentity = pin.SignerIdentity
+		report.PinnedFrom = pin.Name + "@" + pin.Version
+	}
 	switch {
-	case len(installed) == 0:
+	case report.PinnedIdentity == "" && len(installed) == 0:
 		report.Identity = IdentityNotInstalled
+	case report.PinnedIdentity == "":
+		report.Identity = IdentityNotPinned
+	case report.SignerIdentity == "":
+		report.Identity = IdentityHubUndeclared
+	case report.PinnedIdentity == report.SignerIdentity:
+		report.Identity = IdentityMatch
 	default:
-		// The newest installed entry carries the pin install enforces.
-		report.PinnedIdentity = installed[0].SignerIdentity
-		switch {
-		case report.PinnedIdentity == "":
-			report.Identity = IdentityNotPinned
-		case report.SignerIdentity == "":
-			report.Identity = IdentityHubUndeclared
-		case report.PinnedIdentity == report.SignerIdentity:
-			report.Identity = IdentityMatch
-		default:
-			report.Identity = IdentityChanged
-		}
+		report.Identity = IdentityChanged
 	}
 
 	report.UpdateAvailable = len(installed) > 0 && report.LatestVersion != "" &&
@@ -255,13 +261,20 @@ func writePluginInfo(w io.Writer, r PluginInfo) {
 	_, _ = fmt.Fprintln(w)
 	if len(r.Installed) == 0 {
 		_, _ = fmt.Fprintf(w, "Not installed. Install it with: pvtr install %s\n", r.Coordinate)
+		if r.PinnedIdentity != "" {
+			_, _ = fmt.Fprintf(w, "Pinned:    %s, from %s\n", identityText(r), r.PinnedFrom)
+		}
 	} else {
 		versions := make([]string, 0, len(r.Installed))
 		for _, in := range r.Installed {
 			versions = append(versions, in.Version)
 		}
 		_, _ = fmt.Fprintf(w, "Installed: %s\n", strings.Join(versions, ", "))
-		_, _ = fmt.Fprintf(w, "Pinned:    %s\n", identityText(r))
+		pinned := identityText(r)
+		if r.PinnedIdentity != "" && r.PinnedFrom != r.Coordinate+"@"+r.Installed[0].Version {
+			pinned += ", from " + r.PinnedFrom
+		}
+		_, _ = fmt.Fprintf(w, "Pinned:    %s\n", pinned)
 		if r.UpdateAvailable {
 			_, _ = fmt.Fprintf(w, "Update available: pvtr install %s@%s\n", r.Coordinate, r.LatestVersion)
 		}

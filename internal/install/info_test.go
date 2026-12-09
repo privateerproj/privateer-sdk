@@ -306,6 +306,52 @@ func TestInfo_OtherInstallsWithSameName(t *testing.T) {
 	}
 }
 
+func TestInfo_PinComesFromInstallsLookup(t *testing.T) {
+	// A newer same-name install that did not come from grc.store carries the
+	// pin install enforces (install reads it by name), so info must report
+	// that pin and where it comes from, not the hub install's.
+	const other = "keyless:other"
+	setupInfoManifest(t, infoEntry("1.0.0", infoPin),
+		manifest.Plugin{Name: infoCoord, Version: "3.0.0", BinaryPath: "scanner", SignerIdentity: other})
+	hub := &infoHubStub{detail: infoDetail(infoPin, "1.0.0")}
+
+	m, err := manifest.Load(viper.GetString("binaries-path"))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	report, err := runInfoJSON(t, hub, infoCoord)
+	if err != nil {
+		t.Fatalf("info: %v", err)
+	}
+	if want := pinEntry(m, infoCoord); want == nil || report.PinnedIdentity != want.SignerIdentity {
+		t.Fatalf("info pin %q differs from install's %+v", report.PinnedIdentity, want)
+	}
+	if report.PinnedFrom != infoCoord+"@3.0.0" || report.Identity != IdentityChanged {
+		t.Errorf("unexpected pin report: from=%q identity=%q", report.PinnedFrom, report.Identity)
+	}
+	out, _ := runInfoText(t, hub, infoCoord)
+	if !strings.Contains(out, `Pinned:    "keyless:other"; the hub now declares`) || !strings.Contains(out, ", from acme/scanner@3.0.0") {
+		t.Errorf("expected the pin and its source, got:\n%s", out)
+	}
+}
+
+func TestInfo_PinFromOtherInstallOnly(t *testing.T) {
+	setupInfoManifest(t, manifest.Plugin{Name: infoCoord, Version: "0.5.0", BinaryPath: "scanner", SignerIdentity: infoPin})
+	hub := &infoHubStub{detail: infoDetail(infoPin, "1.0.0")}
+
+	report, err := runInfoJSON(t, hub, infoCoord)
+	if err != nil {
+		t.Fatalf("info: %v", err)
+	}
+	if len(report.Installed) != 0 || report.PinnedIdentity != infoPin || report.Identity != IdentityMatch {
+		t.Errorf("expected the other install's pin to be reported: %+v", report)
+	}
+	out, _ := runInfoText(t, hub, infoCoord)
+	if !strings.Contains(out, "Not installed.") || !strings.Contains(out, "(matches the hub), from acme/scanner@0.5.0") {
+		t.Errorf("unexpected output:\n%s", out)
+	}
+}
+
 func TestInfo_RejectsHubDataThatIsNotSemver(t *testing.T) {
 	setupInfoManifest(t, infoEntry("1.0.0", infoPin))
 	for name, detail := range map[string]*oci.PluginDetail{
