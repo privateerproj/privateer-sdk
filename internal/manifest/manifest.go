@@ -232,7 +232,7 @@ func (m *Manifest) Latest(name string) *Plugin {
 		if p.Name != name {
 			continue
 		}
-		if best == nil || compareVersions(p.Version, best.Version) > 0 {
+		if best == nil || CompareVersions(p.Version, best.Version) > 0 {
 			entry := p
 			best = &entry
 		}
@@ -254,9 +254,10 @@ func (m *Manifest) FindByBinary(entrypoint string) []Plugin {
 	return out
 }
 
-// compareVersions orders two manifest version strings, preferring semver and
-// falling back to lexical order for non-semver values.
-func compareVersions(a, b string) int {
+// CompareVersions orders two version strings, with or without a leading "v",
+// preferring semver and falling back to lexical order for non-semver values.
+// It is the one version ordering used for installed plugins.
+func CompareVersions(a, b string) int {
 	av, bv := semverize(a), semverize(b)
 	if semver.IsValid(av) && semver.IsValid(bv) {
 		return semver.Compare(av, bv)
