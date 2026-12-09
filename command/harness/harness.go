@@ -112,6 +112,12 @@ func GetOutdatedCmd(writerFn func() Writer) *cobra.Command {
 	return outdatedCmd(writerFn)
 }
 
+// GetUpdateCmd returns the `pvtr update` command, which installs the newest
+// grc.store release of installed plugins.
+func GetUpdateCmd(writerFn func() Writer) *cobra.Command {
+	return updateCmd(writerFn)
+}
+
 // GeneratePlugin forwards to command.GeneratePlugin.
 func GeneratePlugin(logger hclog.Logger) (exitCode int) {
 	return command.GeneratePlugin(logger) //nolint:staticcheck // intentional forwarding during migration
