@@ -299,22 +299,18 @@ func runOne(logger hclog.Logger, num int, pluginPkg *PluginPkg) (code int, fatal
 }
 
 // settleStart records what a plugin's Start returned on pluginPkg and returns
-// the exit code to merge. The plugin controls both values, so neither is taken
-// at face value: a code outside the canonical set becomes InternalError, and so
-// does TestPass paired with an error. Only TestPass with no error is a success.
+// the exit code to merge, normalized by shared.NormalizeExitCode. Only TestPass
+// with no error is a success.
 func settleStart(logger hclog.Logger, pluginPkg *PluginPkg, code int, startErr error) int {
 	serviceName := pluginPkg.ServiceTarget
 	if !shared.IsExitCode(code) {
 		logger.Error(fmt.Sprintf("plugin %s returned unknown exit code %d, treating it as InternalError", serviceName, code))
-		code = InternalError
 	}
 	if startErr != nil {
 		pluginPkg.Error = fmt.Errorf("plugin %s: %v", serviceName, startErr)
-		if code == TestPass {
-			code = InternalError
-		}
 	}
-	pluginPkg.Successful = code == TestPass && startErr == nil
+	code = shared.NormalizeExitCode(code, startErr)
+	pluginPkg.Successful = code == TestPass
 	return code
 }
 
