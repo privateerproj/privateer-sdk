@@ -235,20 +235,24 @@ func TestChangeManager_Allow(t *testing.T) {
 
 func TestChangeManager_Permitted(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		permitted bool
-		allowed   bool
-		corrupted bool
-		want      bool
+		name       string
+		permitted  bool
+		allowed    bool
+		registered bool
+		corrupted  bool
+		want       bool
 	}{
-		{"neither", false, false, false, false},
-		{"the SDK permitted it", true, false, false, true},
-		{"the deprecated Allowed", false, true, false, true},
-		{"permitted but corrupted", true, false, true, false},
-		{"allowed but corrupted", false, true, true, false},
+		{"neither", false, false, false, false, false},
+		{"the SDK permitted it", true, false, false, false, true},
+		{"the deprecated Allowed", false, true, false, false, true},
+		{"permitted but corrupted", true, false, false, true, false},
+		{"allowed but corrupted", false, true, false, true, false},
+		{"registered, Allowed only", false, true, true, false, false},
+		{"registered and permitted", true, true, true, false, true},
+		{"registered, permitted but corrupted", true, false, true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cm := &ChangeManager{permitted: tc.permitted, Allowed: tc.allowed, CorruptedState: tc.corrupted}
+			cm := &ChangeManager{permitted: tc.permitted, Allowed: tc.allowed, registered: tc.registered, CorruptedState: tc.corrupted}
 			cm.AddChange("c", pendingChange())
 			if got := cm.Permitted(); got != tc.want {
 				t.Errorf("Permitted() = %v, want %v", got, tc.want)
@@ -260,6 +264,53 @@ func TestChangeManager_Permitted(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestChangeManager_RegisteredIgnoresAllow covers a change manager a plugin
+// registered with AddChangeManager and also marked with the deprecated Allow:
+// Allow must not let it apply changes outside an invasive run, for example
+// from a loader before Mobilize attaches it.
+func TestChangeManager_RegisteredIgnoresAllow(t *testing.T) {
+	for name, allow := range map[string]func(cm *ChangeManager){
+		"Allow before AddChangeManager": func(cm *ChangeManager) {
+			cm.Allow()
+			(&EvaluationOrchestrator{}).AddChangeManager(cm)
+		},
+		"Allow after AddChangeManager": func(cm *ChangeManager) {
+			(&EvaluationOrchestrator{}).AddChangeManager(cm)
+			cm.Allow()
+		},
+		"Allowed set directly": func(cm *ChangeManager) {
+			(&EvaluationOrchestrator{}).AddChangeManager(cm)
+			cm.Allowed = true
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cm := &ChangeManager{}
+			applied := 0
+			change := pendingChange()
+			change.AddFunctions(func(any) (any, error) { applied++; return nil, nil }, func(any) error { return nil })
+			cm.AddChange("c", change)
+			var ok bool
+			stderr := captureStderr(t, func() {
+				allow(cm)
+				ok, _ = cm.Apply("c", "target", nil)
+			})
+			if ok || applied != 0 || cm.Permitted() {
+				t.Errorf("a registered manager applied a change on Allow alone: ok=%v applied=%d Permitted=%v", ok, applied, cm.Permitted())
+			}
+			if !strings.Contains(stderr, "change refused") || strings.Contains(stderr, "change applied only because") {
+				t.Errorf("want the refusal, not the Allow line:\n%s", stderr)
+			}
+		})
+	}
+	t.Run("a nil manager", func(t *testing.T) {
+		o := &EvaluationOrchestrator{}
+		o.AddChangeManager(nil)
+		if o.changeManager != nil {
+			t.Errorf("changeManager = %v, want nil", o.changeManager)
+		}
+	})
 }
 
 // captureStderr runs fn with os.Stderr pointed at a temp file and returns
@@ -291,28 +342,34 @@ func TestChangeManager_WarnsOnStderr(t *testing.T) {
 		name    string
 		calls   func(t *testing.T, cm *ChangeManager)
 		applied bool
-		want    string
+		want    []string
 	}{
 		{
+			// Allow and the Apply it permits log different lines, so a plugin
+			// that calls Allow in main, before Serve, still gets one through
+			// from Apply.
 			name: "Allow, then Apply",
 			calls: func(t *testing.T, cm *ChangeManager) {
 				cm.Allow()
 				cm.Allow()
 			},
 			applied: true,
-			want:    "ChangeManager.Allow and Allowed are deprecated and will stop permitting changes in a future major release",
+			want: []string{
+				"ChangeManager.Allow and Allowed are deprecated and will stop permitting changes in a future major release",
+				"change applied only because the deprecated ChangeManager.Allow or Allowed permits it",
+			},
 		},
 		{
 			name:    "Allowed set directly",
 			calls:   func(t *testing.T, cm *ChangeManager) { cm.Allowed = true },
 			applied: true,
-			want:    "register the change manager with EvaluationOrchestrator.AddChangeManager and set invasive",
+			want:    []string{"change applied only because the deprecated ChangeManager.Allow or Allowed permits it; register the change manager with EvaluationOrchestrator.AddChangeManager and set invasive"},
 		},
 		{
 			name:    "neither",
 			calls:   func(t *testing.T, cm *ChangeManager) {},
 			applied: false,
-			want:    "or Apply ran before Mobilize attached it (for example from a loader)",
+			want:    []string{"or Apply ran before Mobilize attached it (for example from a loader)"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -327,11 +384,13 @@ func TestChangeManager_WarnsOnStderr(t *testing.T) {
 				}
 			})
 			lines := strings.Split(strings.TrimSpace(data), "\n")
-			if len(lines) != 1 {
-				t.Fatalf("stderr has %d lines, want 1:\n%s", len(lines), data)
+			if len(lines) != len(tc.want) {
+				t.Fatalf("stderr has %d lines, want %d:\n%s", len(lines), len(tc.want), data)
 			}
-			if !strings.HasPrefix(lines[0], "[WARN]") || !strings.Contains(lines[0], tc.want) {
-				t.Errorf("stderr = %q, want a [WARN] line containing %q", lines[0], tc.want)
+			for i, want := range tc.want {
+				if !strings.HasPrefix(lines[i], "[WARN]") || !strings.Contains(lines[i], want) {
+					t.Errorf("stderr line %d = %q, want a [WARN] line containing %q", i, lines[i], want)
+				}
 			}
 		})
 	}

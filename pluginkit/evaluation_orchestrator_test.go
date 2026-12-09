@@ -1741,26 +1741,41 @@ func TestMobilize_ChangeManager(t *testing.T) {
 		}
 	})
 
-	t.Run("the deprecated Allow still applies changes with invasive off", func(t *testing.T) {
+	t.Run("a registered manager that called Allow is refused with invasive off", func(t *testing.T) {
 		cm := &ChangeManager{}
 		captureStderr(t, cm.Allow)
 		r := runWith(t, cm, false, nil, "cat-a")
 		if r.err != nil {
 			t.Fatalf("unexpected error: %v", r.err)
 		}
-		// As on main: Allow permits the change, and the SDK, which was not
-		// given the manager for an invasive run, does not revert it.
-		if r.c.applied != 1 || r.c.reverted != 0 {
-			t.Errorf("applied=%d reverted=%d, want 1 and 0", r.c.applied, r.c.reverted)
+		// A change applied here would never be reverted, since the SDK does
+		// not attach the manager to a run with invasive off.
+		if r.c.applied != 0 || r.c.reverted != 0 {
+			t.Errorf("applied=%d reverted=%d, want 0 and 0", r.c.applied, r.c.reverted)
 		}
-		if got := r.o.Evaluation_Suites[0].Result; got != gemara.Passed {
-			t.Errorf("suite result = %v, want Passed", got)
+		if got := r.o.Evaluation_Suites[0].Result; got != gemara.Failed {
+			t.Errorf("suite result = %v, want Failed from the refused change", got)
 		}
-		if !strings.Contains(r.log, "ChangeManager.Allow lets this plugin apply changes although invasive is off") {
-			t.Errorf("no deprecation warning in the run log:\n%s", r.log)
+		if strings.Count(r.log, "ChangeManager.Allow or Allowed has no effect on a change manager registered with AddChangeManager") != 1 || !strings.Contains(r.log, "drop the Allow call") {
+			t.Errorf("want one line telling the plugin to drop Allow:\n%s", r.log)
 		}
-		if strings.Count(r.log, "deprecated") != 1 {
-			t.Errorf("want one deprecation line in the run log:\n%s", r.log)
+		if strings.Contains(r.log, "change applied only because") {
+			t.Errorf("the run log says Allow applied a change:\n%s", r.log)
+		}
+	})
+
+	t.Run("a registered manager that called Allow applies and reverts with invasive on", func(t *testing.T) {
+		cm := &ChangeManager{}
+		captureStderr(t, cm.Allow)
+		r := runWith(t, cm, true, nil, "cat-a")
+		if r.err != nil {
+			t.Fatalf("unexpected error: %v", r.err)
+		}
+		if r.c.applied != 1 || r.c.reverted != 1 {
+			t.Errorf("applied=%d reverted=%d, want 1 and 1", r.c.applied, r.c.reverted)
+		}
+		if strings.Contains(r.log, "has no effect") || strings.Contains(r.log, "change applied only because") {
+			t.Errorf("an invasive run warned about Allow:\n%s", r.log)
 		}
 	})
 
@@ -1782,10 +1797,10 @@ func TestMobilize_ChangeManager(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if strings.Contains(out, "ChangeManager.Allow lets this plugin apply changes although invasive is off") {
+		if strings.Contains(out, "ChangeManager.Allow or Allowed has no effect on a change manager registered with AddChangeManager") {
 			t.Errorf("warning went to stderr, want the run logger:\n%s", out)
 		}
-		if !strings.Contains(runLog.String(), "[ERROR]") || !strings.Contains(runLog.String(), "ChangeManager.Allow lets this plugin apply changes although invasive is off") {
+		if !strings.Contains(runLog.String(), "[ERROR]") || !strings.Contains(runLog.String(), "ChangeManager.Allow or Allowed has no effect on a change manager registered with AddChangeManager") {
 			t.Errorf("no warning for Allow in the run log at the default level:\n%s", runLog.String())
 		}
 	})
@@ -1807,10 +1822,10 @@ func TestMobilize_ChangeManager(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if strings.Contains(out, "ChangeManager.Allow lets this plugin apply changes although invasive is off") {
+		if strings.Contains(out, "ChangeManager.Allow or Allowed has no effect on a change manager registered with AddChangeManager") {
 			t.Errorf("warning went to stderr, want the run logger:\n%s", out)
 		}
-		if !strings.Contains(runLog.String(), "ChangeManager.Allow lets this plugin apply changes although invasive is off") {
+		if !strings.Contains(runLog.String(), "ChangeManager.Allow or Allowed has no effect on a change manager registered with AddChangeManager") {
 			t.Errorf("no warning for Allow in the run log:\n%s", runLog.String())
 		}
 	})

@@ -95,10 +95,14 @@ func (v *EvaluationOrchestrator) AddLoader(loader DataLoader) {
 
 // AddChangeManager registers the changes this plugin's steps may apply to the
 // target. Mobilize attaches it to every suite it runs, and only when the run
-// sets invasive: otherwise Apply refuses every change. Changes applied during a
-// suite are reverted when the suite ends, and a failed revert marks the suite
-// corrupted. Steps reach the change manager through the plugin's own reference.
+// sets invasive: otherwise Apply refuses every change, even after the
+// deprecated ChangeManager.Allow. Changes applied during a suite are reverted
+// when the suite ends, and a failed revert marks the suite corrupted. Steps
+// reach the change manager through the plugin's own reference.
 func (v *EvaluationOrchestrator) AddChangeManager(cm *ChangeManager) {
+	if cm != nil {
+		cm.registered = true
+	}
 	v.changeManager = cm
 }
 
@@ -469,7 +473,7 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	if v.changeManager != nil {
 		v.changeManager.logger = v.config.Logger
 		if v.changeManager.Allowed && !v.config.Invasive {
-			v.changeManager.warnOnce("ChangeManager.Allow lets this plugin apply changes although invasive is off; Allow is deprecated: register the change manager with EvaluationOrchestrator.AddChangeManager and set invasive")
+			v.changeManager.warnOnce("ChangeManager.Allow or Allowed has no effect on a change manager registered with AddChangeManager, and invasive is off, so its changes are refused; drop the Allow call or the Allowed setting")
 		}
 	}
 

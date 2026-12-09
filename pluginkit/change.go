@@ -18,18 +18,25 @@ type RevertFunc func(interface{}) error
 type ChangeManager struct {
 	// Changes is a map of change names to Change objects, so that multiple changes can be tracked and reused.
 	Changes map[string]*Change `yaml:"changes"`
-	// Allowed lets Apply run changes, as Allow does.
+	// Allowed lets Apply run changes, as Allow does, on a change manager that
+	// is not registered with EvaluationOrchestrator.AddChangeManager. A
+	// registered one ignores it.
 	//
 	// Deprecated: Allowed permits changes even when the run has invasive
 	// off, and a future major release will stop it from permitting them.
 	// Register the change manager with EvaluationOrchestrator.AddChangeManager
 	// and set invasive instead. Permitted reports whether Apply will run.
 	Allowed bool `yaml:"allowed,omitempty"`
-	// permitted is the gate Apply checks. Only the SDK sets it, when invasive
-	// is on. It guards against accidental changes and is not a security
-	// boundary: loaders get the config before the manager is attached, and a
-	// plugin can change the target without the manager at all.
+	// permitted is set by the SDK, and only when invasive is on. It is the
+	// only gate for a registered change manager; one that is not registered
+	// also runs changes when the deprecated Allowed is set. It guards against
+	// accidental changes and is not a security boundary: loaders get the
+	// config before the manager is attached, and a plugin can change the
+	// target without the manager at all.
 	permitted bool
+	// registered is set by EvaluationOrchestrator.AddChangeManager. A
+	// registered change manager ignores the deprecated Allowed.
+	registered bool
 	// logger is the run's logger. The SDK sets it in Mobilize.
 	logger hclog.Logger
 	// warned holds the warnings already logged, so each is logged once.
@@ -60,11 +67,19 @@ type Change struct {
 	CorruptedState bool `yaml:"bad-state,omitempty"`
 }
 
-// allowDeprecated is logged, once per change manager, when Allow is called
-// or when Apply runs a change only because Allowed is set.
+// allowDeprecated is logged, once per change manager, when Allow is called.
 const allowDeprecated = "ChangeManager.Allow and Allowed are deprecated and will stop permitting changes in a future major release; register the change manager with EvaluationOrchestrator.AddChangeManager and set invasive"
 
+// allowApplied is logged, once per change manager, when Apply runs a change
+// only because Allowed is set. It differs from allowDeprecated so that a
+// plugin calling Allow in main, before Serve, still gets a line out once the
+// host shows the plugin's output.
+const allowApplied = "change applied only because the deprecated ChangeManager.Allow or Allowed permits it; register the change manager with EvaluationOrchestrator.AddChangeManager and set invasive"
+
 // Allow marks changes as allowed to be applied.
+//
+// Allow has no effect on a change manager registered with
+// EvaluationOrchestrator.AddChangeManager.
 //
 // Deprecated: Allow permits changes even when the run has invasive off, and
 // a future major release will stop it from permitting them. Register the
@@ -77,9 +92,16 @@ func (cm *ChangeManager) Allow() {
 
 // Permitted reports whether Apply may run changes now: the SDK permitted
 // this change manager for an invasive run, or the deprecated Allow or
-// Allowed did, and the target state is not corrupted.
+// Allowed did on a manager that is not registered, and the target state is
+// not corrupted.
 func (cm *ChangeManager) Permitted() bool {
-	return (cm.permitted || cm.Allowed) && !cm.CorruptedState
+	return (cm.permitted || cm.allowedUnregistered()) && !cm.CorruptedState
+}
+
+// allowedUnregistered reports whether the deprecated Allowed permits
+// changes: it does only on a change manager that is not registered.
+func (cm *ChangeManager) allowedUnregistered() bool {
+	return cm.Allowed && !cm.registered
 }
 
 // permit lets Apply run changes. The SDK calls it only when invasive is on.
@@ -104,16 +126,16 @@ func (c *Change) AddFunctions(applyFunc ApplyFunc, revertFunc RevertFunc) {
 
 // Apply executes the prepared function for the change.
 // It will not apply the change unless the SDK permitted this change manager
-// for an invasive run or the deprecated Allow or Allowed did, or if it has
-// already been applied and not reverted. It refuses every change once the
-// target state may be corrupted.
+// for an invasive run, or the deprecated Allow or Allowed did on a manager
+// that is not registered, or if it has already been applied and not
+// reverted. It refuses every change once the target state may be corrupted.
 func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput any) (success bool, target any) {
 	if !cm.permitted {
-		if !cm.Allowed {
+		if !cm.allowedUnregistered() {
 			cm.warnOnce("change refused: the change manager is not registered with AddChangeManager, invasive is off, or Apply ran before Mobilize attached it (for example from a loader); later refusals are not logged", "change", changeName)
 			return false, nil
 		}
-		cm.warnOnce(allowDeprecated)
+		cm.warnOnce(allowApplied, "change", changeName)
 	}
 	if cm.CorruptedState {
 		cm.warnOnce("change refused: target state may be corrupted; later refusals are not logged", "change", changeName)
