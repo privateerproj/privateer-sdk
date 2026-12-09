@@ -331,3 +331,56 @@ func TestVerify_AgreesWithRun(t *testing.T) {
 		}
 	}
 }
+
+// Versions are ordered as semver, so 1.9.0 is listed before 1.10.0, and a
+// requested version matches with or without a leading "v".
+func TestVerify_SemverOrderAndVersionMatch(t *testing.T) {
+	setupVerifyDir(t,
+		verifyPlugin{name: "acme/scanner", version: "1.10.0", content: []byte("a")},
+		verifyPlugin{name: "acme/scanner", version: "1.9.0", content: []byte("b")},
+		verifyPlugin{name: "acme/scanner", version: "1.2.0", content: []byte("c")},
+	)
+
+	results, err := runVerifyJSON(t, VerifyOptions{})
+	if err != nil {
+		t.Fatalf("VerifyInstalledPlugins: %v", err)
+	}
+	var got []string
+	for _, r := range results {
+		got = append(got, r.Version)
+	}
+	if want := []string{"1.2.0", "1.9.0", "1.10.0"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("versions listed as %v, want %v", got, want)
+	}
+
+	results, err = runVerifyJSON(t, VerifyOptions{Plugins: []string{"acme/scanner@v1.9.0"}})
+	if err != nil || len(results) != 1 || results[0].Version != "1.9.0" {
+		t.Errorf("expected acme/scanner@v1.9.0 to match 1.9.0, got %+v, %v", results, err)
+	}
+}
+
+// verify reports a modified binary from the same check pvtr run makes, and
+// that check's error reads as it did before it carried the digests.
+func TestVerifyBinaryDigest_MismatchCarriesDigests(t *testing.T) {
+	binDir := setupVerifyDir(t, verifyPlugin{name: "acme/scanner", version: "1.0.0", content: []byte("original"), signed: true})
+	path := filepath.Join(binDir, "acme/scanner", "1.0.0", "bin")
+	if err := os.WriteFile(path, []byte("changed"), 0o755); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	entry := &manifest.Plugin{Name: "acme/scanner", Version: "1.0.0", Coordinate: "acme/scanner", BinaryDigest: manifest.DigestBytes([]byte("original"))}
+
+	err := verifyBinaryDigest(entry, path)
+	var mismatch *digestMismatchError
+	if !errors.As(err, &mismatch) || !errors.Is(err, ErrPluginVerification) {
+		t.Fatalf("expected a digest mismatch wrapping ErrPluginVerification, got %v", err)
+	}
+	if want := manifest.DigestBytes([]byte("changed")); mismatch.got != want {
+		t.Errorf("got digest %s, want %s", mismatch.got, want)
+	}
+	want := "plugin failed verification: acme/scanner@1.0.0 binary at " + path +
+		" does not match the digest recorded at install (got " + mismatch.got + ", want " + entry.BinaryDigest +
+		"); it may have been tampered with. Refusing to run: " + reinstallHint(entry) + " (autoinstall will not replace an installed plugin)"
+	if err.Error() != want {
+		t.Errorf("message changed:\n got %s\nwant %s", err, want)
+	}
+}

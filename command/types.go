@@ -130,10 +130,27 @@ func verifyBinaryDigest(entry *manifest.Plugin, binaryPath string) error {
 		return fmt.Errorf("%w: hashing %s binary: %v", ErrPluginVerification, ref, err)
 	}
 	if got != entry.BinaryDigest {
-		return fmt.Errorf("%w: %s binary at %s does not match the digest recorded at install (got %s, want %s); it may have been tampered with. Refusing to run: %s (autoinstall will not replace an installed plugin)", ErrPluginVerification, ref, binaryPath, got, entry.BinaryDigest, reinstallHint(entry))
+		return &digestMismatchError{entry: entry, binaryPath: binaryPath, got: got}
 	}
 	return nil
 }
+
+// digestMismatchError is the error verifyBinaryDigest returns when the binary
+// on disk does not match the digest recorded at install. It wraps
+// ErrPluginVerification and keeps both digests, so pvtr verify can report
+// them from the same check pvtr run makes.
+type digestMismatchError struct {
+	entry      *manifest.Plugin
+	binaryPath string
+	got        string
+}
+
+func (e *digestMismatchError) Error() string {
+	return fmt.Sprintf("%v: %s@%s binary at %s does not match the digest recorded at install (got %s, want %s); it may have been tampered with. Refusing to run: %s (autoinstall will not replace an installed plugin)",
+		ErrPluginVerification, e.entry.Name, e.entry.Version, e.binaryPath, e.got, e.entry.BinaryDigest, reinstallHint(e.entry))
+}
+
+func (e *digestMismatchError) Unwrap() error { return ErrPluginVerification }
 
 // verifyInstalledBinary runs the full check: policy, then digest.
 func verifyInstalledBinary(entry *manifest.Plugin, binaryPath string, requireSigned bool) error {

@@ -122,7 +122,8 @@ func VerifyInstalledPlugins(w io.Writer, opts VerifyOptions) error {
 }
 
 // entriesToVerify returns the manifest entries to check, sorted by name and
-// version: the requested ones, or every installed entry.
+// then by version (manifest.CompareVersions, so 1.9.0 comes before 1.10.0):
+// the requested ones, or every installed entry.
 func entriesToVerify(m *manifest.Manifest, binDir string, requested []string) ([]manifest.Plugin, error) {
 	var out []manifest.Plugin
 	if len(requested) == 0 {
@@ -136,7 +137,7 @@ func entriesToVerify(m *manifest.Manifest, binDir string, requested []string) ([
 			name, version, pinned := strings.Cut(arg, "@")
 			var matches []manifest.Plugin
 			for _, p := range m.Plugins {
-				if p.Name == name && (!pinned || sameVersion(p.Version, version)) {
+				if p.Name == name && (!pinned || manifest.CompareVersions(p.Version, version) == 0) {
 					matches = append(matches, p)
 				}
 			}
@@ -155,14 +156,9 @@ func entriesToVerify(m *manifest.Manifest, binDir string, requested []string) ([
 		if out[i].Name != out[j].Name {
 			return out[i].Name < out[j].Name
 		}
-		return out[i].Version < out[j].Version
+		return manifest.CompareVersions(out[i].Version, out[j].Version) < 0
 	})
 	return out, nil
-}
-
-// sameVersion compares versions with or without a leading "v".
-func sameVersion(a, b string) bool {
-	return strings.TrimPrefix(a, "v") == strings.TrimPrefix(b, "v")
 }
 
 // verifyEntry applies the run-time checks to one entry.
@@ -211,22 +207,21 @@ func verifyEntry(entry *manifest.Plugin, binDir string, requireSigned bool) Veri
 		r.Message = fmt.Sprintf("%s has no recorded binary digest (installed by an older pvtr), so it cannot be checked; %s to record one", ref, reinstallHint(entry))
 		return r
 	}
-	// The same comparison verifyBinaryDigest makes before pvtr run starts a
-	// plugin, kept separate here to report both digests.
-	got, err := manifest.DigestFile(r.BinaryPath)
-	if err != nil {
-		r.Status = VerifyStatusError
-		r.Message = fmt.Sprintf("cannot hash %s binary: %v", ref, err)
-		return r
-	}
-	r.ActualDigest = got
-	if got != entry.BinaryDigest {
+	// The check pvtr run makes just before it starts a plugin.
+	var mismatch *digestMismatchError
+	switch err := verifyBinaryDigest(entry, r.BinaryPath); {
+	case errors.As(err, &mismatch):
+		r.ActualDigest = mismatch.got
 		r.Status = VerifyStatusModified
 		r.Message = fmt.Sprintf("%s binary at %s does not match the digest recorded at install (got %s, want %s); it may have been tampered with. pvtr run will refuse it: %s",
-			ref, r.BinaryPath, got, entry.BinaryDigest, reinstallHint(entry))
-		return r
+			ref, r.BinaryPath, mismatch.got, entry.BinaryDigest, reinstallHint(entry))
+	case err != nil:
+		r.Status = VerifyStatusError
+		r.Message = strings.TrimPrefix(err.Error(), ErrPluginVerification.Error()+": ")
+	default:
+		r.ActualDigest = entry.BinaryDigest
+		r.Status = VerifyStatusVerified
 	}
-	r.Status = VerifyStatusVerified
 	return r
 }
 
