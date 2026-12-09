@@ -413,7 +413,15 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 
 	// Decide which suites run before loading any payload, so a loader that
 	// belongs only to an unrequested suite never runs.
+	// Report a run with nothing to evaluate before any loader can fail and
+	// hide that as a runtime error.
+	if len(v.possibleSuites) == 0 {
+		return NO_EVALUATION_SUITES("mob50")
+	}
 	planned, availableCatalogIDs := v.planSuites()
+	if len(planned) == 0 {
+		return NO_MATCHING_CATALOGS(v.config.Policy.ControlCatalogs, availableCatalogIDs, "mob60")
+	}
 
 	// Init before loadPayload so retrieval is timed; nil when off.
 	var benchmarkStart time.Time
@@ -443,9 +451,6 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	}
 
 	v.config.Logger.Trace("Mobilization beginning")
-	if len(v.possibleSuites) == 0 {
-		return NO_EVALUATION_SUITES("mob50")
-	}
 
 	for _, suite := range planned {
 		err := suite.Evaluate(v.ServiceName)
@@ -462,10 +467,6 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 		}
 		v.stampEvaluationLog(suite)
 		v.Evaluation_Suites = append(v.Evaluation_Suites, suite)
-	}
-
-	if len(v.Evaluation_Suites) == 0 {
-		return NO_MATCHING_CATALOGS(v.config.Policy.ControlCatalogs, availableCatalogIDs, "mob60")
 	}
 
 	v.config.Logger.Trace("Mobilization complete")
@@ -769,6 +770,11 @@ func loaderKey(loader DataLoader) uintptr {
 // resulting payload is reused.
 func (v *EvaluationOrchestrator) loadPayload(suites []*EvaluationSuite) (err error) {
 	cache := make(map[uintptr]any)
+	// A suite not in this run keeps no payload, including one from an earlier
+	// Mobilize, so apiCallsReported counts only what this run loaded.
+	for _, suite := range v.possibleSuites {
+		suite.payload = nil
+	}
 
 	if v.loader != nil {
 		key := loaderKey(v.loader)

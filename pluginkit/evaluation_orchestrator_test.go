@@ -1540,6 +1540,75 @@ func TestMobilize_LoadsOnlyRequestedSuites(t *testing.T) {
 	})
 }
 
+// TestMobilize_NothingToRunBeforeLoading checks that a run with nothing to
+// evaluate reports that, even when the orchestrator loader would fail.
+func TestMobilize_NothingToRunBeforeLoading(t *testing.T) {
+	failing := func(calls *int) DataLoader {
+		return func(*config.Config) (any, error) { *calls++; return nil, errors.New("token missing") }
+	}
+	cat := getTestCatalogWithID("cat-a")
+
+	t.Run("no requested catalog matches", func(t *testing.T) {
+		var calls int
+		cfg := setBasicConfig()
+		cfg.Policy.ControlCatalogs = []string{"cat-z"}
+		o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
+			{CatalogId: "cat-a", catalog: cat, source: cat, config: cfg},
+		}}
+		o.AddLoader(failing(&calls))
+		err := o.Mobilize()
+		if err == nil || !strings.Contains(err.Error(), "no requested catalogs matched") {
+			t.Fatalf("want the no-match error, got %v", err)
+		}
+		if code := ExitCodeFor(o, err); code != shared.BadUsage {
+			t.Errorf("exit code = %d, want BadUsage (%d)", code, shared.BadUsage)
+		}
+		if calls != 0 {
+			t.Errorf("orchestrator loader ran %d times", calls)
+		}
+	})
+
+	t.Run("no suites registered", func(t *testing.T) {
+		var calls int
+		cfg := setBasicConfig()
+		cfg.Policy.ControlCatalogs = []string{"cat-a"}
+		o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg}
+		o.AddLoader(failing(&calls))
+		err := o.Mobilize()
+		if !errors.Is(err, ErrDevBug) || !strings.Contains(err.Error(), "mob50") {
+			t.Fatalf("want the no-suites error, got %v", err)
+		}
+		if calls != 0 {
+			t.Errorf("orchestrator loader ran %d times", calls)
+		}
+	})
+}
+
+// TestLoadPayload_ClearsSuitesOutsideTheRun checks that a suite left out of a
+// later load drops the payload an earlier load gave it, so apiCallsReported
+// counts only this run's payloads.
+func TestLoadPayload_ClearsSuitesOutsideTheRun(t *testing.T) {
+	o := &EvaluationOrchestrator{possibleSuites: []*EvaluationSuite{
+		{CatalogId: "cat-a", loader: func(*config.Config) (any, error) { return &countingPayload{calls: 3}, nil }},
+		{CatalogId: "cat-b", loader: func(*config.Config) (any, error) { return &countingPayload{calls: 5}, nil }},
+	}}
+	if err := o.loadPayload(o.possibleSuites); err != nil {
+		t.Fatalf("first loadPayload failed: %v", err)
+	}
+	if calls, _ := o.apiCallsReported(); calls != 8 {
+		t.Fatalf("first run reported %d calls, want 8", calls)
+	}
+	if err := o.loadPayload(o.possibleSuites[:1]); err != nil {
+		t.Fatalf("second loadPayload failed: %v", err)
+	}
+	if o.possibleSuites[1].payload != nil {
+		t.Errorf("cat-b kept payload %v from the earlier load", o.possibleSuites[1].payload)
+	}
+	if calls, _ := o.apiCallsReported(); calls != 3 {
+		t.Errorf("second run reported %d calls, want 3 from cat-a only", calls)
+	}
+}
+
 // TestLoadPayload_OnlyGivenSuites checks that a suite not passed in keeps no
 // payload and its loader does not run, while the orchestrator loader still runs.
 func TestLoadPayload_OnlyGivenSuites(t *testing.T) {
