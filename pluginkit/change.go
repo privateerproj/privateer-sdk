@@ -28,9 +28,6 @@ type ChangeManager struct {
 	// boundary: loaders get the config before the manager is attached, and a
 	// plugin can change the target without the manager at all.
 	permitted bool
-	// logger reports refused changes. The SDK sets it in Mobilize; until
-	// then, warnings go to stderr.
-	logger hclog.Logger
 	// CorruptedState is true if any change has failed to apply or revert, indicating that the system may be in a bad state.
 	CorruptedState bool `yaml:"bad-state,omitempty"`
 }
@@ -101,7 +98,7 @@ func (c *Change) AddFunctions(applyFunc ApplyFunc, revertFunc RevertFunc) {
 // It refuses every change once the target state may be corrupted.
 func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput any) (success bool, target any) {
 	if !cm.permitted {
-		cm.warn("change refused: invasive is off", changeName)
+		cm.warn("change refused: the change manager is not registered with AddChangeManager, or invasive is off", changeName)
 		return false, nil
 	}
 	if cm.CorruptedState {
@@ -123,16 +120,15 @@ func (cm *ChangeManager) warn(msg string, changeName string) {
 	cm.log().Warn(msg, "change", changeName)
 }
 
-// log returns the run's logger. For a change manager the SDK has not
-// attached, it returns one on the current os.Stderr, so a refusal is never
-// silent. It is built at call time because go-plugin replaces os.Stderr when
-// the plugin starts serving. Lines start with the level, such as "[WARN]",
-// with no timestamp, because that prefix is how pvtr picks the level of a
-// plain stderr line; it logs any other line at debug.
+// log returns a Warn level logger on the os.Stderr in place at call time. It
+// does not use the run's logger, which filters at Error by default, so a
+// registered and an unregistered manager report refusals the same way. It is
+// built at call time because go-plugin replaces os.Stderr when the plugin
+// starts serving. From then on go-plugin copies these lines to the user as
+// they are. A line written before Serve, such as from Allow in main, is read
+// by the host as a plain stderr line and logged at the level in its "[WARN]"
+// prefix, so it shows only when the host's log level includes warn.
 func (cm *ChangeManager) log() hclog.Logger {
-	if cm.logger != nil {
-		return cm.logger
-	}
 	return hclog.New(&hclog.LoggerOptions{
 		Level:       hclog.Warn,
 		Output:      os.Stderr,

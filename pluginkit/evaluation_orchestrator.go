@@ -463,11 +463,8 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 
 	v.config.Logger.Trace("Mobilization beginning")
 
-	if v.changeManager != nil {
-		v.changeManager.logger = v.config.Logger
-		if v.changeManager.Allowed && !v.config.Invasive {
-			v.config.Logger.Warn("ChangeManager.Allow no longer permits changes; set invasive to apply them")
-		}
+	if v.changeManager != nil && v.changeManager.Allowed && !v.config.Invasive {
+		v.changeManager.log().Warn("ChangeManager.Allow no longer permits changes; set invasive to apply them")
 	}
 
 	// corrupted halts the run: once a revert fails, no later suite may touch

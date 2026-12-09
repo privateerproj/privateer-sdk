@@ -4,6 +4,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1666,8 +1667,8 @@ func TestMobilize_ChangeManager(t *testing.T) {
 		cfg.Write = false
 		cfg.Invasive = invasive
 		cfg.Policy.ControlCatalogs = catalogs
-		var out strings.Builder
-		cfg.Logger = hclog.New(&hclog.LoggerOptions{Output: &out, Level: hclog.Warn})
+		// The default level: change manager warnings must not depend on it.
+		cfg.Logger = hclog.New(&hclog.LoggerOptions{Output: io.Discard, Level: hclog.Error})
 		step := func(_ interface{}) (gemara.Result, string, gemara.ConfidenceLevel) {
 			if ok, _ := cm.Apply("push", "repo", nil); !ok {
 				return gemara.Failed, "change not applied", gemara.High
@@ -1680,8 +1681,9 @@ func TestMobilize_ChangeManager(t *testing.T) {
 			o.possibleSuites = append(o.possibleSuites, &EvaluationSuite{CatalogId: id, catalog: cat, source: cat, config: cfg, steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step}}})
 		}
 		o.AddChangeManager(cm)
-		err := o.Mobilize()
-		return result{o, cm, c, err, out.String()}
+		var err error
+		stderr := captureStderr(t, func() { err = o.Mobilize() })
+		return result{o, cm, c, err, stderr}
 	}
 
 	t.Run("invasive off refuses the change", func(t *testing.T) {
@@ -1695,7 +1697,7 @@ func TestMobilize_ChangeManager(t *testing.T) {
 		if got := r.o.Evaluation_Suites[0].Result; got != gemara.Failed {
 			t.Errorf("suite result = %v, want Failed from the refused change", got)
 		}
-		if !strings.Contains(r.log, "change refused: invasive is off") {
+		if !strings.Contains(r.log, "[WARN]") || !strings.Contains(r.log, "or invasive is off") {
 			t.Errorf("no warning for the refused change; log:\n%s", r.log)
 		}
 	})
@@ -1733,23 +1735,24 @@ func TestMobilize_ChangeManager(t *testing.T) {
 	})
 
 	t.Run("a registered manager that called Allow warns when invasive is off", func(t *testing.T) {
-		cm := &ChangeManager{logger: hclog.NewNullLogger()}
-		cm.Allow()
+		cm := &ChangeManager{}
+		captureStderr(t, cm.Allow)
 		cfg := setBasicConfig()
 		cfg.Write = false
 		cfg.Policy.ControlCatalogs = []string{"cat-a"}
-		var out strings.Builder
-		cfg.Logger = hclog.New(&hclog.LoggerOptions{Output: &out, Level: hclog.Warn})
+		cfg.Logger = hclog.New(&hclog.LoggerOptions{Output: io.Discard, Level: hclog.Error})
 		cat := getTestCatalogWithID("cat-a")
 		o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
 			{CatalogId: "cat-a", catalog: cat, source: cat, config: cfg, steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step_Pass}}},
 		}}
 		o.AddChangeManager(cm)
-		if err := o.Mobilize(); err != nil {
+		var err error
+		out := captureStderr(t, func() { err = o.Mobilize() })
+		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if !strings.Contains(out.String(), "ChangeManager.Allow no longer permits changes") {
-			t.Errorf("no warning for Allow in the run log:\n%s", out.String())
+		if !strings.HasPrefix(out, "[WARN]") || !strings.Contains(out, "ChangeManager.Allow no longer permits changes") {
+			t.Errorf("no [WARN] line for Allow on stderr at the default log level:\n%s", out)
 		}
 	})
 }

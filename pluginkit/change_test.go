@@ -234,32 +234,40 @@ func TestChangeManager_Allow(t *testing.T) {
 	}
 }
 
-// TestChangeManager_WarnsWithoutAttachedLogger covers a change manager the
-// SDK never attached: Allow and a refused Apply still log, as "[WARN]" lines
-// on the os.Stderr in place at call time, which is what pvtr reads.
-func TestChangeManager_WarnsWithoutAttachedLogger(t *testing.T) {
+// captureStderr runs fn with os.Stderr pointed at a temp file and returns
+// what fn wrote there.
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
 	stderr, err := os.CreateTemp(t.TempDir(), "stderr")
 	if err != nil {
 		t.Fatal(err)
 	}
 	prev := os.Stderr
 	os.Stderr = stderr
-	t.Cleanup(func() { os.Stderr = prev })
-
-	cm := &ChangeManager{}
-	cm.AddChange("c", pendingChange())
-	cm.Allow()
-	if ok, _ := cm.Apply("c", "target", nil); ok {
-		t.Fatal("Apply succeeded on a change manager the SDK never permitted")
-	}
-	os.Stderr = prev
-
+	defer func() { os.Stderr = prev }()
+	fn()
 	data, err := os.ReadFile(stderr.Name())
 	if err != nil {
 		t.Fatal(err)
 	}
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	wants := []string{"ChangeManager.Allow is deprecated", "change refused: invasive is off"}
+	return string(data)
+}
+
+// TestChangeManager_WarnsOnStderr covers a change manager the SDK never
+// attached: Allow and a refused Apply write "[WARN]" lines to the os.Stderr in
+// place at call time. Whether the user sees a line written before Serve
+// depends on the host's log level; this test only checks what is written.
+func TestChangeManager_WarnsOnStderr(t *testing.T) {
+	cm := &ChangeManager{}
+	cm.AddChange("c", pendingChange())
+	data := captureStderr(t, func() {
+		cm.Allow()
+		if ok, _ := cm.Apply("c", "target", nil); ok {
+			t.Error("Apply succeeded on a change manager the SDK never permitted")
+		}
+	})
+	lines := strings.Split(strings.TrimSpace(data), "\n")
+	wants := []string{"ChangeManager.Allow is deprecated", "not registered with AddChangeManager, or invasive is off"}
 	if len(lines) != len(wants) {
 		t.Fatalf("stderr has %d lines, want %d:\n%s", len(lines), len(wants), data)
 	}
