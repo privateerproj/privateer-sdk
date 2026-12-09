@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"text/tabwriter"
@@ -247,6 +248,98 @@ func TestVerify_BinaryPathOutsideBinariesPath(t *testing.T) {
 				t.Errorf("expected the path to be refused without hashing, got %+v", r)
 			}
 		})
+	}
+}
+
+// A binary reached through a symlink that leaves binaries-path is not
+// verified, even when its content matches the recorded digest: verify reads
+// every binary inside binaries-path.
+func TestVerify_SymlinkOutsideBinariesPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs extra privileges on Windows")
+	}
+	outside := t.TempDir()
+	content := []byte("plugin")
+	if err := os.WriteFile(filepath.Join(outside, "bin"), content, 0o755); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	cases := map[string]struct {
+		noDigest bool
+		link     func(t *testing.T, binDir string)
+	}{
+		"binary is a symlink": {link: func(t *testing.T, binDir string) {
+			linkAt(t, filepath.Join(outside, "bin"), filepath.Join(binDir, "acme/a/1.0.0/bin"))
+		}},
+		"binary is a symlink, no digest recorded": {noDigest: true, link: func(t *testing.T, binDir string) {
+			linkAt(t, filepath.Join(outside, "bin"), filepath.Join(binDir, "acme/a/1.0.0/bin"))
+		}},
+		"a parent directory is a symlink": {link: func(t *testing.T, binDir string) {
+			linkAt(t, outside, filepath.Join(binDir, "acme/a/1.0.0"))
+		}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			binDir := setupVerifyDir(t, verifyPlugin{name: "acme/a", version: "1.0.0", content: content, signed: true, skipBinary: true, noDigest: tc.noDigest})
+			tc.link(t, binDir)
+
+			results, err := runVerifyJSON(t, VerifyOptions{})
+			if !errors.Is(err, ErrVerifyFailed) {
+				t.Fatalf("expected ErrVerifyFailed for a binary outside binaries-path, got %v", err)
+			}
+			if r := results[0]; r.Status != VerifyStatusError || !strings.Contains(r.Message, "resolves outside "+binDir) {
+				t.Errorf("unexpected result: %+v", r)
+			}
+		})
+	}
+}
+
+// A symlink that stays inside binaries-path is followed, as pvtr run follows it.
+func TestVerify_SymlinkInsideBinariesPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs extra privileges on Windows")
+	}
+	content := []byte("plugin")
+	binDir := setupVerifyDir(t, verifyPlugin{name: "acme/a", version: "1.0.0", content: content, signed: true, skipBinary: true})
+	if err := os.WriteFile(filepath.Join(binDir, "real-bin"), content, 0o755); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	linkAt(t, "../../../real-bin", filepath.Join(binDir, "acme/a/1.0.0/bin"))
+
+	results, err := runVerifyJSON(t, VerifyOptions{})
+	if err != nil || results[0].Status != VerifyStatusVerified {
+		t.Fatalf("expected a symlink inside binaries-path to verify, got %v %+v", err, results)
+	}
+}
+
+func TestDigestInRootMatchesDigestFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "bin"), []byte("some plugin bytes"), 0o755); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("open root: %v", err)
+	}
+	defer func() { _ = root.Close() }()
+	got, err := digestInRoot(root, dir, "bin")
+	want, werr := manifest.DigestFile(filepath.Join(dir, "bin"))
+	if err != nil || werr != nil || got != want {
+		t.Errorf("digestInRoot = %q, %v; DigestFile = %q, %v", got, err, want, werr)
+	}
+	if _, err := digestInRoot(root, dir, "."); err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Errorf("expected a directory to be refused, got %v", err)
+	}
+}
+
+// linkAt creates the parent directories of link and a symlink there to target.
+func linkAt(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("symlink: %v", err)
 	}
 }
 

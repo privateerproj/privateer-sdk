@@ -1,6 +1,8 @@
 package command
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -95,8 +97,17 @@ func VerifyInstalledPlugins(w io.Writer, opts VerifyOptions) error {
 
 	requireSigned := config.RequireSignedPlugins()
 	results := make([]VerifyResult, 0, len(entries))
-	for i := range entries {
-		results = append(results, verifyEntry(&entries[i], binDir, requireSigned))
+	if len(entries) > 0 {
+		// Every binary is read through this root, so neither a recorded path
+		// nor a symlink can make verify check a file outside binaries-path.
+		root, err := os.OpenRoot(binDir)
+		if err != nil {
+			return fmt.Errorf("opening binaries-path: %w", err)
+		}
+		defer func() { _ = root.Close() }()
+		for i := range entries {
+			results = append(results, verifyEntry(&entries[i], binDir, root, requireSigned))
+		}
 	}
 
 	if opts.JSON {
@@ -161,8 +172,9 @@ func entriesToVerify(m *manifest.Manifest, binDir string, requested []string) ([
 	return out, nil
 }
 
-// verifyEntry applies the run-time checks to one entry.
-func verifyEntry(entry *manifest.Plugin, binDir string, requireSigned bool) VerifyResult {
+// verifyEntry applies the run-time checks to one entry, reading its binary
+// through root (binaries-path).
+func verifyEntry(entry *manifest.Plugin, binDir string, root *os.Root, requireSigned bool) VerifyResult {
 	r := VerifyResult{
 		Name:       entry.Name,
 		Version:    entry.Version,
@@ -184,7 +196,8 @@ func verifyEntry(entry *manifest.Plugin, binDir string, requireSigned bool) Veri
 	// digest. Its typed errors say which part failed.
 	var mismatch *digestMismatchError
 	var failure *binaryCheckError
-	switch err := verifyInstalledBinary(entry, r.BinaryPath, requireSigned); {
+	digest := func(string) (string, error) { return digestInRoot(root, binDir, entry.BinaryPath) }
+	switch err := checkInstalledBinary(entry, r.BinaryPath, requireSigned, digest); {
 	case errors.As(err, &mismatch):
 		r.ActualDigest = mismatch.got
 		r.Status = VerifyStatusModified
@@ -210,7 +223,7 @@ func verifyEntry(entry *manifest.Plugin, binDir string, requireSigned bool) Veri
 
 	// The run check has nothing to compare when no digest is recorded, so
 	// check the binary is there, as pvtr run does when it resolves it.
-	info, err := os.Stat(r.BinaryPath)
+	info, err := statInRoot(root, binDir, entry.BinaryPath)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		r.Status = VerifyStatusMissing
@@ -234,6 +247,44 @@ func verifyEntry(entry *manifest.Plugin, binDir string, requireSigned bool) Veri
 	r.ActualDigest = entry.BinaryDigest
 	r.Status = VerifyStatusVerified
 	return r
+}
+
+// statInRoot stats rel inside root, following symlinks only while they stay
+// inside it. When root refuses a path that exists outside it, the binary or
+// one of its parent directories is a symlink out of binaries-path, and that
+// is reported as such rather than as os.Root's bare "path escapes from
+// parent". The plain stat only words the error; it never makes a path pass.
+func statInRoot(root *os.Root, binDir, rel string) (fs.FileInfo, error) {
+	info, err := root.Stat(rel)
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		return info, err
+	}
+	if _, serr := os.Stat(filepath.Join(binDir, rel)); serr == nil {
+		return nil, fmt.Errorf("%s resolves outside %s through a symlink", filepath.Join(binDir, rel), binDir)
+	}
+	return nil, err
+}
+
+// digestInRoot hashes rel inside root, as manifest.DigestFile hashes a path,
+// refusing a directory or a binary that resolves outside binaries-path.
+func digestInRoot(root *os.Root, binDir, rel string) (string, error) {
+	info, err := statInRoot(root, binDir, rel)
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("%s is a directory", filepath.Join(binDir, rel))
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // writeVerifyTable prints the results as tab-separated columns (the harness
