@@ -1,8 +1,6 @@
 package command
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -280,8 +278,9 @@ func statInRoot(root *os.Root, binDir, rel string) (fs.FileInfo, error) {
 	return nil, err
 }
 
-// digestInRoot hashes rel inside root, as manifest.DigestFile hashes a path,
-// refusing a directory or a binary that resolves outside binaries-path.
+// digestInRoot opens rel inside root and hashes it with manifest.DigestReader,
+// the code manifest.DigestFile uses for run, refusing a directory or a binary
+// that resolves outside binaries-path.
 func digestInRoot(root *os.Root, binDir, rel string) (string, error) {
 	info, err := statInRoot(root, binDir, rel)
 	if err != nil {
@@ -295,11 +294,7 @@ func digestInRoot(root *os.Root, binDir, rel string) (string, error) {
 		return "", err
 	}
 	defer func() { _ = f.Close() }()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+	return manifest.DigestReader(f)
 }
 
 // writeVerifyTable prints the results as tab-separated columns (the harness
