@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 
@@ -62,7 +63,7 @@ func search(ctx context.Context, w io.Writer, hub pluginBrowser, hubURL string, 
 		return fmt.Errorf("listing plugins on grc.store: %w", err)
 	}
 
-	results, scan := matchPlugins(items, terms, opts.SignedOnly, installedByCoordinate(m))
+	results, scan := matchPlugins(items, terms, opts.SignedOnly, m)
 
 	if opts.JSON {
 		enc := json.NewEncoder(w)
@@ -100,28 +101,25 @@ func searchTerms(args []string) []string {
 	return terms
 }
 
-// installedByCoordinate maps each grc.store coordinate in the manifest to its
-// installed versions, newest first. Entries without a coordinate (GitHub
-// Releases or local installs) are not hub plugins and are left out.
-func installedByCoordinate(m *manifest.Manifest) map[string][]string {
-	out := make(map[string][]string)
-	for _, p := range m.Plugins {
-		if p.Coordinate != "" {
-			out[p.Coordinate] = append(out[p.Coordinate], p.Version)
-		}
+// installedVersions lists the versions installed from coordinate, newest
+// first. manifest.FromCoordinate decides what counts as installed from
+// grc.store, as it does for info, so entries without a coordinate (GitHub
+// Releases or local installs) are left out.
+func installedVersions(m *manifest.Manifest, coordinate string) []string {
+	installed := m.FromCoordinate(coordinate)
+	slices.Reverse(installed)
+	versions := make([]string, 0, len(installed))
+	for _, p := range installed {
+		versions = append(versions, p.Version)
 	}
-	for coord, versions := range out {
-		sort.Slice(versions, func(i, j int) bool { return manifest.CompareVersions(versions[i], versions[j]) > 0 })
-		out[coord] = versions
-	}
-	return out
+	return versions
 }
 
 // matchPlugins filters and ranks the hub's listing. Hub entries are
 // untrusted: one whose namespace or plugin id is not a valid coordinate
 // segment, or names a reserved namespace, is skipped rather than printed,
 // and a latest version that is not semver is dropped.
-func matchPlugins(items []oci.BrowseItem, terms []string, signedOnly bool, installed map[string][]string) ([]SearchResult, searchScan) {
+func matchPlugins(items []oci.BrowseItem, terms []string, signedOnly bool, m *manifest.Manifest) ([]SearchResult, searchScan) {
 	var scan searchScan
 	type ranked struct {
 		SearchResult
@@ -153,11 +151,7 @@ func matchPlugins(items []oci.BrowseItem, terms []string, signedOnly bool, insta
 			latest = ""
 			scan.BadVersions++
 		}
-		versions := installed[coord]
-		if versions == nil {
-			versions = []string{}
-		}
-		matches = append(matches, ranked{SearchResult{Coordinate: coord, LatestVersion: latest, Signed: it.Signed, Installed: versions}, rank})
+		matches = append(matches, ranked{SearchResult{Coordinate: coord, LatestVersion: latest, Signed: it.Signed, Installed: installedVersions(m, coord)}, rank})
 	}
 
 	sort.SliceStable(matches, func(i, j int) bool {
