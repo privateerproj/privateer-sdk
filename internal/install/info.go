@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 
@@ -141,17 +142,14 @@ func buildPluginInfo(coordinate, hubURL string, detail *oci.PluginDetail, m *man
 		Installed:  []InfoInstall{},
 	}
 
-	var installed []manifest.Plugin
-	for _, p := range m.Plugins {
-		switch {
-		case p.Coordinate == coordinate:
-			installed = append(installed, p)
-		case p.Coordinate == "" && p.Name == coordinate:
+	// Newest first.
+	installed := m.FromCoordinate(coordinate)
+	slices.Reverse(installed)
+	for _, p := range m.Versions(coordinate) {
+		if p.Coordinate == "" {
 			report.OtherInstalls = append(report.OtherInstalls, p.Name+"@"+p.Version)
 		}
 	}
-	sort.Slice(installed, func(i, j int) bool { return manifest.CompareVersions(installed[i].Version, installed[j].Version) > 0 })
-	sort.Strings(report.OtherInstalls)
 
 	if detail != nil {
 		// Hub versions are printed, and the latest one into a command the

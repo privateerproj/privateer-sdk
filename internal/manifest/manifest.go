@@ -255,6 +255,26 @@ func (m *Manifest) Versions(name string) []Plugin {
 	return out
 }
 
+// FromCoordinate returns every entry installed from the grc.store coordinate,
+// oldest first, ordered as Versions orders them. It matches the recorded
+// Coordinate, not the name, so an entry with the same name that did not come
+// from grc.store (a GitHub Releases install has no coordinate) is left out.
+// The result is empty when none is installed, and for an empty coordinate,
+// which would otherwise match every entry that has none.
+func (m *Manifest) FromCoordinate(coordinate string) []Plugin {
+	var out []Plugin
+	if coordinate == "" {
+		return out
+	}
+	for _, p := range m.Plugins {
+		if p.Coordinate == coordinate {
+			out = append(out, p)
+		}
+	}
+	slices.SortFunc(out, func(a, b Plugin) int { return CompareVersions(a.Version, b.Version) })
+	return out
+}
+
 // FindByBinary returns every entry whose binary entrypoint (the basename of its
 // BinaryPath) matches entrypoint — i.e. all installed version options that share
 // that binary name. The result is empty when none match.
