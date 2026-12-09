@@ -67,6 +67,12 @@ func GetInstallCmd(writerFn func() Writer) *cobra.Command {
 	return command.GetInstallCmd(writerFn) //nolint:staticcheck // intentional forwarding during migration
 }
 
+// GetUninstallCmd returns the `pvtr uninstall` command, which removes an
+// installed plugin's manifest entry and binary.
+func GetUninstallCmd(writerFn func() Writer) *cobra.Command {
+	return uninstallCmd(writerFn)
+}
+
 // GetListCmd forwards to command.GetListCmd.
 func GetListCmd(writerFn func() Writer) *cobra.Command {
 	return command.GetListCmd(writerFn) //nolint:staticcheck // intentional forwarding during migration
@@ -98,6 +104,12 @@ func GetLogoutCmd(writerFn func() Writer) *cobra.Command {
 // GetBenchmarkCmd returns the `pvtr benchmark` command.
 func GetBenchmarkCmd(writerFn func() Writer) *cobra.Command {
 	return benchmarkCmd(writerFn)
+}
+
+// GetOutdatedCmd returns the `pvtr outdated` command, which compares installed
+// plugins with the latest versions on grc.store.
+func GetOutdatedCmd(writerFn func() Writer) *cobra.Command {
+	return outdatedCmd(writerFn)
 }
 
 // GeneratePlugin forwards to command.GeneratePlugin.

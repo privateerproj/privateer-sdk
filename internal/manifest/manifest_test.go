@@ -274,6 +274,26 @@ func TestFind(t *testing.T) {
 }
 
 // TestLatest covers semver ordering and the non-semver lexical fallback.
+func TestVersions(t *testing.T) {
+	m := &Manifest{}
+	for _, v := range []string{"1.10.0", "1.9.0", "v1.2.0"} {
+		m.Add(Plugin{Name: "acme/scanner", Version: v})
+	}
+	m.Add(Plugin{Name: "acme/other", Version: "0.1.0"})
+
+	var got []string
+	for _, p := range m.Versions("acme/scanner") {
+		got = append(got, p.Version)
+	}
+	want := []string{"v1.2.0", "1.9.0", "1.10.0"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("Versions = %v, want %v", got, want)
+	}
+	if v := m.Versions("acme/missing"); len(v) != 0 {
+		t.Errorf("expected no versions for a missing plugin, got %v", v)
+	}
+}
+
 func TestLatest(t *testing.T) {
 	m := &Manifest{}
 	m.Add(Plugin{Name: "ossf/pvtr-scanner", Version: "1.9.0", BinaryPath: "a"})
