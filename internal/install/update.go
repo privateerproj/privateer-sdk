@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 
 	"github.com/privateerproj/privateer-sdk/config"
@@ -33,8 +34,9 @@ const (
 )
 
 // ErrUpdateFailed is returned by Update when at least one plugin could not be
-// updated: its lookup or install failed, or its signer identity changed. The
-// other plugins are still updated, and the report is written first.
+// updated: its lookup or install failed, its signer identity changed, or an
+// old version it replaced could not be pruned. The other plugins are still
+// updated, and the report is written first.
 var ErrUpdateFailed = errors.New("plugin update failed")
 
 // UpdateOptions controls Update.
@@ -42,8 +44,12 @@ type UpdateOptions struct {
 	// Plugins limits the update to these installed names; empty updates
 	// every installed plugin.
 	Plugins []string
-	// DryRun reports what would be installed without changing anything.
+	// DryRun reports what would be installed and pruned without changing
+	// anything.
 	DryRun bool
+	// Prune removes the versions an update replaced, except any version a
+	// target in the active config pins with its version key.
+	Prune bool
 	// JSON prints the results as JSON instead of text.
 	JSON bool
 }
@@ -59,11 +65,28 @@ type UpdateResult struct {
 	Status string `json:"status"`
 	// Reason explains a skipped, identity-changed or failed status.
 	Reason string `json:"reason,omitempty"`
+	// Pruned lists the old versions --prune removed, or would remove with
+	// --dry-run.
+	Pruned []string `json:"pruned,omitempty"`
+	// Kept lists the old versions --prune kept because a target pins them.
+	Kept []string `json:"kept,omitempty"`
+	// PruneErrors describes each old version that could not be removed.
+	PruneErrors []string `json:"pruneErrors,omitempty"`
+	// ConfigPins lists the targets whose config pins a version older than To.
+	// pvtr run keeps using the pinned version until the config changes.
+	ConfigPins []ConfigPin `json:"configPins,omitempty"`
+}
+
+// ConfigPin is a target in the active config that pins a plugin version with
+// its version key.
+type ConfigPin struct {
+	Target  string `json:"target"`
+	Version string `json:"version"`
 }
 
 // failed reports whether the result makes Update return ErrUpdateFailed.
 func (r UpdateResult) failed() bool {
-	return r.Status == UpdateStatusFailed || r.Status == UpdateStatusIdentityChanged
+	return r.Status == UpdateStatusFailed || r.Status == UpdateStatusIdentityChanged || len(r.PruneErrors) > 0
 }
 
 // updater holds what Update calls out to, so tests can replace the hub and
@@ -73,6 +96,8 @@ type updater struct {
 	// install installs "<coordinate>@<version>" the way `pvtr install` does,
 	// writing progress to w.
 	install func(ctx context.Context, w io.Writer, arg string) error
+	// uninstall removes "<name>@<version>" the way `pvtr uninstall` does.
+	uninstall func(w io.Writer, arg string, opts UninstallOptions) error
 }
 
 // Update installs the newest grc.store release of each installed plugin that
@@ -84,10 +109,16 @@ type updater struct {
 // install would refuse its new release, and accepting a rotated identity is
 // left to the user.
 //
+// It reads the active config for targets that pin a plugin version: pvtr run
+// keeps using a pinned version after an update, so those targets are named in
+// the report, and --prune keeps the versions they pin. --prune removes the
+// other replaced versions through Uninstall, after the new release is
+// installed.
+//
 // One plugin failing does not stop the others. Update writes a report to w
 // and returns an error wrapping ErrUpdateFailed when any plugin failed.
 func Update(ctx context.Context, w io.Writer, opts UpdateOptions) error {
-	return update(ctx, w, updater{hub: oci.NewClient(), install: FromStore}, opts)
+	return update(ctx, w, updater{hub: oci.NewClient(), install: FromStore, uninstall: Uninstall}, opts)
 }
 
 func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) error {
@@ -111,9 +142,16 @@ func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) err
 		progress = io.Discard
 	}
 
+	pins := configPins()
 	results := make([]UpdateResult, 0, len(names))
 	for _, name := range names {
 		r := updateOne(ctx, progress, u, m.Latest(name), opts)
+		if r.Status == UpdateStatusUpdated || r.Status == UpdateStatusWouldUpdate {
+			r.ConfigPins = olderPins(pins[name], r.To)
+			if opts.Prune {
+				prune(u, m, &r, pins[name], opts.DryRun)
+			}
+		}
 		if !opts.JSON {
 			writeUpdateResult(w, r)
 		}
@@ -184,6 +222,69 @@ func updateOne(ctx context.Context, w io.Writer, u updater, entry *manifest.Plug
 	return r
 }
 
+// configPins returns, for each plugin, the targets in the active config that
+// pin a version of it, sorted by target name.
+func configPins() map[string][]ConfigPin {
+	targets := make([]string, 0)
+	for target := range config.GetServices() {
+		targets = append(targets, target)
+	}
+	sort.Strings(targets)
+	pins := make(map[string][]ConfigPin)
+	for _, target := range targets {
+		plugin, version := config.GetServicePlugin(target), config.GetServiceVersion(target)
+		if plugin != "" && version != "" {
+			pins[plugin] = append(pins[plugin], ConfigPin{Target: target, Version: version})
+		}
+	}
+	return pins
+}
+
+// olderPins returns the pins for a version older than to.
+func olderPins(pins []ConfigPin, to string) []ConfigPin {
+	var out []ConfigPin
+	for _, p := range pins {
+		if manifest.CompareVersions(p.Version, to) < 0 {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// pinsVersion reports whether a target pins version.
+func pinsVersion(pins []ConfigPin, version string) bool {
+	for _, p := range pins {
+		if manifest.CompareVersions(p.Version, version) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// prune removes the versions of r's plugin that were installed before the
+// update (m is the manifest as loaded before any install), keeping the ones a
+// target pins. With dryRun it only lists them. Each removal goes through
+// Uninstall, so its manifest-first ordering and symlink-safe deletes apply.
+// Uninstall's own output is dropped; the result reports each version.
+func prune(u updater, m *manifest.Manifest, r *UpdateResult, pins []ConfigPin, dryRun bool) {
+	for _, old := range m.Versions(r.Name) {
+		switch {
+		case manifest.CompareVersions(old.Version, r.To) == 0:
+			// Already the new version; nothing to prune.
+		case pinsVersion(pins, old.Version):
+			r.Kept = append(r.Kept, old.Version)
+		case dryRun:
+			r.Pruned = append(r.Pruned, old.Version)
+		default:
+			if err := u.uninstall(io.Discard, r.Name+"@"+old.Version, UninstallOptions{}); err != nil {
+				r.PruneErrors = append(r.PruneErrors, fmt.Sprintf("%s: %v", old.Version, err))
+				continue
+			}
+			r.Pruned = append(r.Pruned, old.Version)
+		}
+	}
+}
+
 // writeUpdateResult prints one plugin's outcome as it completes, so it lands
 // next to that plugin's install progress.
 func writeUpdateResult(w io.Writer, r UpdateResult) {
@@ -200,6 +301,22 @@ func writeUpdateResult(w io.Writer, r UpdateResult) {
 		_, _ = fmt.Fprintf(w, "Not updating %s %s: %s\n", r.Name, r.From, r.Reason)
 	case UpdateStatusFailed:
 		_, _ = fmt.Fprintf(w, "Failed to update %s %s: %s\n", r.Name, r.From, r.Reason)
+	}
+	prunedVerb := "Pruned"
+	if r.Status == UpdateStatusWouldUpdate {
+		prunedVerb = "Would prune"
+	}
+	for _, v := range r.Pruned {
+		_, _ = fmt.Fprintf(w, "  %s %s %s\n", prunedVerb, r.Name, v)
+	}
+	for _, v := range r.Kept {
+		_, _ = fmt.Fprintf(w, "  Kept %s %s: a target in the config pins it\n", r.Name, v)
+	}
+	for _, e := range r.PruneErrors {
+		_, _ = fmt.Fprintf(w, "  Could not prune %s %s\n", r.Name, e)
+	}
+	for _, p := range r.ConfigPins {
+		_, _ = fmt.Fprintf(w, "  Note: target %q pins version %s, so pvtr run keeps using it; set its version to %s to use the update\n", p.Target, p.Version, r.To)
 	}
 }
 
@@ -227,6 +344,19 @@ func writeUpdateSummary(w io.Writer, results []UpdateResult, binDir string, dryR
 	add(counts[UpdateStatusUpToDate], "up to date")
 	add(counts[UpdateStatusSkipped], "skipped")
 	add(counts[UpdateStatusIdentityChanged]+counts[UpdateStatusFailed], "failed")
+	pruned := 0
+	for _, r := range results {
+		pruned += len(r.Pruned)
+	}
+	oldVersions := "old versions"
+	if pruned == 1 {
+		oldVersions = "old version"
+	}
+	if dryRun {
+		add(pruned, oldVersions+" to prune")
+	} else {
+		add(pruned, oldVersions+" pruned")
+	}
 	suffix := "."
 	if dryRun {
 		suffix = " (dry run, nothing changed)."

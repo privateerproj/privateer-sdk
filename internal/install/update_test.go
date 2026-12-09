@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -59,7 +60,7 @@ func updateFixture(t *testing.T, entries ...manifest.Plugin) (string, *stubHub, 
 func runUpdate(t *testing.T, hub *stubHub, inst *fakeInstaller, opts UpdateOptions) (string, error) {
 	t.Helper()
 	var buf bytes.Buffer
-	err := update(context.Background(), &buf, updater{hub: hub, install: inst.install}, opts)
+	err := update(context.Background(), &buf, updater{hub: hub, install: inst.install, uninstall: Uninstall}, opts)
 	return buf.String(), err
 }
 
@@ -282,7 +283,7 @@ func TestUpdate_JSONHasNoProgressText(t *testing.T) {
 		t.Fatalf("not JSON: %v\n%s", err, out)
 	}
 	want := UpdateResult{Name: "acme/scanner", From: "1.0.0", To: "1.2.0", Status: UpdateStatusUpdated}
-	if len(results) != 1 || results[0] != want {
+	if len(results) != 1 || !reflect.DeepEqual(results[0], want) {
 		t.Errorf("got %+v, want %+v", results, want)
 	}
 }
@@ -338,5 +339,184 @@ func TestUpdate_AgainstHubAPI(t *testing.T) {
 	}
 	if !errors.Is(err, ErrUpdateFailed) {
 		t.Errorf("expected ErrUpdateFailed, got %v", err)
+	}
+}
+
+// setTargets loads targets into the config the way a config file does:
+// name -> {plugin, version}.
+func setTargets(targets map[string][2]string) {
+	m := make(map[string]any, len(targets))
+	for name, pv := range targets {
+		target := map[string]any{"plugin": pv[0]}
+		if pv[1] != "" {
+			target["version"] = pv[1]
+		}
+		m[name] = target
+	}
+	viper.Set("targets", m)
+}
+
+func TestUpdate_PruneRemovesReplacedVersions(t *testing.T) {
+	binDir, hub, inst := updateFixture(t,
+		grcEntry("acme/scanner", "1.0.0"),
+		grcEntry("acme/scanner", "1.1.0"),
+		grcEntry("acme/other", "3.0.0"),
+	)
+	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.1.0", "1.0.0")
+	hub.details["acme/other"] = hubRecord("acme/other", testPin, "3.0.0")
+
+	out, err := runUpdate(t, hub, inst, UpdateOptions{Prune: true})
+	if err != nil {
+		t.Fatalf("Update: %v\n%s", err, out)
+	}
+	if got := strings.Join(installedKeys(t, binDir), ","); got != "acme/other@3.0.0,acme/scanner@1.2.0" {
+		t.Errorf("installed after prune = %s", got)
+	}
+	for _, v := range []string{"1.0.0", "1.1.0"} {
+		if exists(filepath.Join(binDir, "acme", "scanner", v)) {
+			t.Errorf("expected the %s directory removed", v)
+		}
+	}
+	if !exists(filepath.Join(binDir, "acme", "scanner", "1.2.0", "scanner")) {
+		t.Error("the new version's binary is gone")
+	}
+	for _, want := range []string{
+		"Updated acme/scanner 1.1.0 -> 1.2.0",
+		"  Pruned acme/scanner 1.0.0",
+		"  Pruned acme/scanner 1.1.0",
+		"1 updated, 1 up to date, 2 old versions pruned.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in:\n%s", want, out)
+		}
+	}
+	// Uninstall's own output is replaced by the prune lines, and the pin
+	// stays with the new version, so nothing says it was dropped.
+	if strings.Contains(out, "Removed ") || strings.Contains(out, "signer identity pinned") {
+		t.Errorf("unexpected uninstall output:\n%s", out)
+	}
+}
+
+// A version a target pins is kept by --prune and named in a note, so the
+// update does not break that target's runs.
+func TestUpdate_PruneKeepsVersionsTheConfigPins(t *testing.T) {
+	binDir, hub, inst := updateFixture(t,
+		grcEntry("acme/scanner", "1.0.0"),
+		grcEntry("acme/scanner", "1.1.0"),
+	)
+	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.1.0", "1.0.0")
+	setTargets(map[string][2]string{
+		"legacy":    {"acme/scanner", "v1.1.0"}, // a leading v still matches
+		"floating":  {"acme/scanner", ""},
+		"elsewhere": {"acme/other", "1.0.0"},
+	})
+
+	results, err := runUpdateJSON(t, hub, inst, UpdateOptions{Prune: true})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	r := results[0]
+	if strings.Join(r.Pruned, ",") != "1.0.0" || strings.Join(r.Kept, ",") != "1.1.0" {
+		t.Errorf("pruned %v, kept %v; want pruned [1.0.0], kept [1.1.0]", r.Pruned, r.Kept)
+	}
+	if want := []ConfigPin{{Target: "legacy", Version: "1.1.0"}}; !reflect.DeepEqual(r.ConfigPins, want) {
+		t.Errorf("config pins %+v, want %+v", r.ConfigPins, want)
+	}
+	if got := strings.Join(installedKeys(t, binDir), ","); got != "acme/scanner@1.1.0,acme/scanner@1.2.0" {
+		t.Errorf("installed after prune = %s", got)
+	}
+}
+
+// The note about a pinned target is printed with or without --prune.
+func TestUpdate_NotesTargetsPinningAnOlderVersion(t *testing.T) {
+	_, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"))
+	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.0.0")
+	setTargets(map[string][2]string{
+		"old": {"acme/scanner", "1.0.0"},
+		"new": {"acme/scanner", "1.2.0"}, // already pins the new version
+	})
+
+	out, err := runUpdate(t, hub, inst, UpdateOptions{})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	want := `  Note: target "old" pins version 1.0.0, so pvtr run keeps using it; set its version to 1.2.0 to use the update`
+	if !strings.Contains(out, want) {
+		t.Errorf("expected %q in:\n%s", want, out)
+	}
+	if strings.Contains(out, `target "new"`) {
+		t.Errorf("a target already on the new version needs no note:\n%s", out)
+	}
+}
+
+func TestUpdate_PruneDryRunRemovesNothing(t *testing.T) {
+	binDir, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"))
+	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.0.0")
+
+	out, err := runUpdate(t, hub, inst, UpdateOptions{DryRun: true, Prune: true})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if got := strings.Join(installedKeys(t, binDir), ","); got != "acme/scanner@1.0.0" {
+		t.Errorf("dry run changed the install: %s", got)
+	}
+	for _, want := range []string{"  Would prune acme/scanner 1.0.0", "1 to update, 1 old version to prune (dry run, nothing changed)."} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in:\n%s", want, out)
+		}
+	}
+}
+
+// Nothing is pruned for a plugin whose update did not happen.
+func TestUpdate_PruneOnlyAfterASuccessfulUpdate(t *testing.T) {
+	binDir, hub, inst := updateFixture(t,
+		grcEntry("acme/broken", "1.0.0"),
+		grcEntry("acme/rotated", "1.0.0"),
+		grcEntry("acme/current", "1.0.0"),
+		grcEntry("acme/current", "0.9.0"),
+	)
+	hub.details["acme/broken"] = hubRecord("acme/broken", testPin, "1.1.0", "1.0.0")
+	hub.details["acme/rotated"] = hubRecord("acme/rotated", "keyless:https://other.example#new.yml", "2.0.0", "1.0.0")
+	hub.details["acme/current"] = hubRecord("acme/current", testPin, "1.0.0", "0.9.0")
+	inst.fail = map[string]error{"acme/broken@1.1.0": errors.New("pull failed")}
+
+	if _, err := runUpdate(t, hub, inst, UpdateOptions{Prune: true}); !errors.Is(err, ErrUpdateFailed) {
+		t.Fatalf("expected ErrUpdateFailed, got %v", err)
+	}
+	want := "acme/broken@1.0.0,acme/current@0.9.0,acme/current@1.0.0,acme/rotated@1.0.0"
+	if got := strings.Join(installedKeys(t, binDir), ","); got != want {
+		t.Errorf("installed = %s, want %s", got, want)
+	}
+}
+
+// A version that cannot be removed is reported and fails the command, while
+// the update itself stands.
+func TestUpdate_PruneFailureIsReported(t *testing.T) {
+	binDir, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"), grcEntry("acme/scanner", "1.1.0"))
+	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.1.0", "1.0.0")
+	failing := func(w io.Writer, arg string, opts UninstallOptions) error {
+		if arg == "acme/scanner@1.0.0" {
+			return errors.New("deleting: permission denied")
+		}
+		return Uninstall(w, arg, opts)
+	}
+
+	var buf bytes.Buffer
+	err := update(context.Background(), &buf, updater{hub: hub, install: inst.install, uninstall: failing}, UpdateOptions{Prune: true})
+	if !errors.Is(err, ErrUpdateFailed) || !strings.Contains(err.Error(), "acme/scanner") {
+		t.Fatalf("expected ErrUpdateFailed naming acme/scanner, got %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"Updated acme/scanner 1.1.0 -> 1.2.0",
+		"  Pruned acme/scanner 1.1.0",
+		"  Could not prune acme/scanner 1.0.0: deleting: permission denied",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q in:\n%s", want, out)
+		}
+	}
+	if got := strings.Join(installedKeys(t, binDir), ","); got != "acme/scanner@1.0.0,acme/scanner@1.2.0" {
+		t.Errorf("installed = %s", got)
 	}
 }
