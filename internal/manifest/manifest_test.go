@@ -294,6 +294,32 @@ func TestVersions(t *testing.T) {
 	}
 }
 
+func TestFromCoordinate(t *testing.T) {
+	m := &Manifest{}
+	for _, v := range []string{"1.10.0", "1.9.0", "v1.2.0"} {
+		m.Add(Plugin{Name: "acme/scanner", Version: v, Coordinate: "acme/scanner"})
+	}
+	// Same name, but not from grc.store: left out.
+	m.Add(Plugin{Name: "acme/scanner", Version: "2.0.0"})
+	// Another coordinate: left out.
+	m.Add(Plugin{Name: "acme/other", Version: "0.1.0", Coordinate: "acme/other"})
+
+	var got []string
+	for _, p := range m.FromCoordinate("acme/scanner") {
+		got = append(got, p.Version)
+	}
+	want := []string{"v1.2.0", "1.9.0", "1.10.0"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("FromCoordinate = %v, want %v", got, want)
+	}
+	if v := m.FromCoordinate("acme/missing"); len(v) != 0 {
+		t.Errorf("expected nothing for a coordinate that is not installed, got %v", v)
+	}
+	if v := m.FromCoordinate(""); len(v) != 0 {
+		t.Errorf("expected the empty coordinate to match nothing, got %v", v)
+	}
+}
+
 func TestLatest(t *testing.T) {
 	m := &Manifest{}
 	m.Add(Plugin{Name: "ossf/pvtr-scanner", Version: "1.9.0", BinaryPath: "a"})
