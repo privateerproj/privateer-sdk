@@ -1,31 +1,45 @@
 package pluginkit
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/gemaraproj/go-gemara"
+	"github.com/hashicorp/go-hclog"
 
 	"github.com/privateerproj/privateer-sdk/config"
 	"github.com/privateerproj/privateer-sdk/shared"
 )
 
-// groupedCatalog returns a catalog that declares the given applicability groups.
-func groupedCatalog(id string, groups ...string) *gemara.ControlCatalog {
+// catalogUsing returns a catalog with one control and one requirement whose
+// applicability lists values. The requirement id is CCC.Core.C01.TR01.
+func catalogUsing(id string, values ...string) *gemara.ControlCatalog {
 	catalog := getTestCatalogWithID(id)
-	catalog.Metadata.ApplicabilityGroups = nil
+	catalog.Controls[0].AssessmentRequirements[0].Applicability = values
+	return catalog
+}
+
+// declaring adds applicability groups to a catalog's metadata.
+func declaring(catalog *gemara.ControlCatalog, groups ...string) *gemara.ControlCatalog {
 	for _, group := range groups {
 		catalog.Metadata.ApplicabilityGroups = append(catalog.Metadata.ApplicabilityGroups, gemara.Group{Id: group, Title: group})
 	}
 	return catalog
 }
 
-func orchestratorWith(applicability []string, catalogs ...*gemara.ControlCatalog) *EvaluationOrchestrator {
-	cfg := &config.Config{Policy: config.Policy{Applicability: applicability}}
+// orchestratorWith registers a suite for each catalog. requested is
+// policy.catalogs; nil requests every catalog.
+func orchestratorWith(applicability, requested []string, catalogs ...*gemara.ControlCatalog) *EvaluationOrchestrator {
+	cfg := &config.Config{Policy: config.Policy{Applicability: applicability, ControlCatalogs: requested}}
 	o := &EvaluationOrchestrator{config: cfg}
 	for _, catalog := range catalogs {
 		o.possibleSuites = append(o.possibleSuites, &EvaluationSuite{CatalogId: catalog.Metadata.Id, catalog: catalog, source: catalog})
+		if requested == nil {
+			cfg.Policy.ControlCatalogs = append(cfg.Policy.ControlCatalogs, catalog.Metadata.Id)
+		}
 	}
 	return o
 }
@@ -34,64 +48,95 @@ func TestCheckApplicability(t *testing.T) {
 	tests := []struct {
 		name          string
 		applicability []string
+		requested     []string // policy.catalogs; nil requests every catalog
 		catalogs      []*gemara.ControlCatalog
-		wantUnknown   string // substring naming the bad value; empty means no error
-		wantValid     string // substring listing the valid values
+		wantCatalog   string // catalog the error names; empty means no error
+		wantInUse     string // substring listing that catalog's values in use
 	}{
 		{
-			name:          "all values declared",
+			name:          "all values used",
 			applicability: []string{"maturity-1", "maturity-2"},
-			catalogs:      []*gemara.ControlCatalog{groupedCatalog("cat-a", "maturity-1", "maturity-2", "maturity-3")},
+			catalogs:      []*gemara.ControlCatalog{catalogUsing("cat-a", "maturity-1", "maturity-2", "maturity-3")},
 		},
 		{
-			name:          "one unknown value",
+			name:          "an unused value beside a used one runs",
 			applicability: []string{"maturity-1", "maturity-4"},
-			catalogs:      []*gemara.ControlCatalog{groupedCatalog("cat-a", "maturity-1", "maturity-2", "maturity-3")},
-			wantUnknown:   `["maturity-4"]`,
-			wantValid:     `["maturity-1" "maturity-2" "maturity-3"]`,
+			catalogs:      []*gemara.ControlCatalog{catalogUsing("cat-a", "maturity-1", "maturity-2", "maturity-3")},
 		},
 		{
 			name:          "a title is not an id",
 			applicability: []string{"Maturity Level 1"},
-			catalogs:      []*gemara.ControlCatalog{groupedCatalog("cat-a", "maturity-1")},
-			wantUnknown:   `["Maturity Level 1"]`,
-			wantValid:     `["maturity-1"]`,
+			catalogs:      []*gemara.ControlCatalog{declaring(catalogUsing("cat-a", "maturity-1"), "maturity-1")},
+			wantCatalog:   "cat-a",
+			wantInUse:     `["maturity-1"]`,
 		},
 		{
-			name:          "value declared by only one of several catalogs",
+			name:          "declared group that no requirement uses",
+			applicability: []string{"maturity-2"},
+			catalogs:      []*gemara.ControlCatalog{declaring(catalogUsing("cat-a", "maturity-1"), "maturity-1", "maturity-2")},
+			wantCatalog:   "cat-a",
+			wantInUse:     `["maturity-1"]`,
+		},
+		{
+			name:          "catalog without groups is checked against its requirements",
+			applicability: []string{"tlp-green"},
+			catalogs:      []*gemara.ControlCatalog{catalogUsing("cat-a", "tlp-green")},
+		},
+		{
+			name:          "catalog without groups still fails when nothing matches",
+			applicability: []string{"nope"},
+			catalogs:      []*gemara.ControlCatalog{catalogUsing("cat-a", "tlp-green")},
+			wantCatalog:   "cat-a",
+			wantInUse:     `["tlp-green"]`,
+		},
+		{
+			name:          "each requested catalog matches one of the values",
+			applicability: []string{"maturity-1", "tlp-green"},
+			catalogs: []*gemara.ControlCatalog{
+				catalogUsing("cat-a", "maturity-1"),
+				catalogUsing("cat-b", "tlp-green", "tlp-amber"),
+			},
+		},
+		{
+			name:          "a requested catalog that no value matches fails",
 			applicability: []string{"tlp-green"},
 			catalogs: []*gemara.ControlCatalog{
-				groupedCatalog("cat-a", "maturity-1"),
-				groupedCatalog("cat-b", "tlp-green", "tlp-amber"),
+				catalogUsing("cat-a", "maturity-1"),
+				catalogUsing("cat-b", "tlp-green"),
 			},
+			wantCatalog: "cat-a",
+			wantInUse:   `["maturity-1"]`,
 		},
 		{
-			name:          "unknown value names the union of declared groups",
-			applicability: []string{"nope"},
+			name:          "value used only by an unrequested catalog",
+			applicability: []string{"tlp-green"},
+			requested:     []string{"cat-a"},
 			catalogs: []*gemara.ControlCatalog{
-				groupedCatalog("cat-a", "maturity-1"),
-				groupedCatalog("cat-b", "tlp-green"),
+				catalogUsing("cat-a", "maturity-1"),
+				catalogUsing("cat-b", "tlp-green"),
 			},
-			wantUnknown: `["nope"]`,
-			wantValid:   `["maturity-1" "tlp-green"]`,
+			wantCatalog: "cat-a",
+			wantInUse:   `["maturity-1"]`,
 		},
 		{
-			name:          "repeated unknown value is reported once",
-			applicability: []string{"nope", "nope"},
-			catalogs:      []*gemara.ControlCatalog{groupedCatalog("cat-a", "maturity-1")},
-			wantUnknown:   `["nope"]`,
+			name:          "an unrequested catalog is not checked",
+			applicability: []string{"maturity-1"},
+			requested:     []string{"cat-a"},
+			catalogs: []*gemara.ControlCatalog{
+				catalogUsing("cat-a", "maturity-1"),
+				catalogUsing("cat-b", "tlp-green"),
+			},
 		},
 		{
-			name:          "no catalog declares groups: nothing to check against, so skipped",
+			name:          "no requirement lists a value: nothing to check against, so skipped",
 			applicability: []string{"anything"},
-			catalogs:      []*gemara.ControlCatalog{groupedCatalog("cat-a"), groupedCatalog("cat-b")},
+			catalogs:      []*gemara.ControlCatalog{catalogUsing("cat-a"), catalogUsing("cat-b")},
 		},
 		{
-			name:          "one catalog without groups does not hide the other's groups",
+			name:          "requested catalog matches no suite",
 			applicability: []string{"nope"},
-			catalogs:      []*gemara.ControlCatalog{groupedCatalog("cat-a"), groupedCatalog("cat-b", "maturity-1")},
-			wantUnknown:   `["nope"]`,
-			wantValid:     `["maturity-1"]`,
+			requested:     []string{"cat-z"},
+			catalogs:      []*gemara.ControlCatalog{catalogUsing("cat-a", "maturity-1")},
 		},
 		{
 			name:          "no suites registered",
@@ -100,8 +145,8 @@ func TestCheckApplicability(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := orchestratorWith(tt.applicability, tt.catalogs...).checkApplicability()
-			if tt.wantUnknown == "" {
+			err := orchestratorWith(tt.applicability, tt.requested, tt.catalogs...).checkApplicability()
+			if tt.wantCatalog == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)
 				}
@@ -113,11 +158,10 @@ func TestCheckApplicability(t *testing.T) {
 			if !errors.Is(err, ErrDevBug) {
 				t.Errorf("error does not wrap ErrDevBug, so it would not map to BadUsage: %v", err)
 			}
-			if !strings.Contains(err.Error(), tt.wantUnknown) {
-				t.Errorf("error %q does not name the bad value %s", err, tt.wantUnknown)
-			}
-			if tt.wantValid != "" && !strings.Contains(err.Error(), tt.wantValid) {
-				t.Errorf("error %q does not list the valid values %s", err, tt.wantValid)
+			for _, want := range []string{fmt.Sprintf("%q", tt.applicability), fmt.Sprintf("catalog %q", tt.wantCatalog), tt.wantInUse} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %s", err, want)
+				}
 			}
 			if got := ExitCodeFor(nil, err); got != shared.BadUsage {
 				t.Errorf("exit code = %d, want BadUsage (%d)", got, shared.BadUsage)
@@ -126,66 +170,147 @@ func TestCheckApplicability(t *testing.T) {
 	}
 }
 
+// TestCheckApplicability_WarnsAboutUnusedValues: a value no requested
+// requirement uses is logged once when other values match.
+func TestCheckApplicability_WarnsAboutUnusedValues(t *testing.T) {
+	var out bytes.Buffer
+	o := orchestratorWith([]string{"maturity-1", "maturity2", "maturity2"}, nil, catalogUsing("cat-a", "maturity-1", "maturity-2"))
+	o.config.Logger = hclog.New(&hclog.LoggerOptions{Output: &out, Level: hclog.Warn})
+	if err := o.checkApplicability(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := out.String(); !strings.Contains(got, `unused=["maturity2"]`) {
+		t.Errorf("warning %q does not name the unused value once", got)
+	}
+
+	out.Reset()
+	o.config.Policy.Applicability = []string{"maturity-1", "maturity-2"}
+	if err := o.checkApplicability(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("unexpected warning when every value is used: %q", out.String())
+	}
+}
+
+// mobilizeCounting runs Mobilize with one suite per source catalog, every
+// requirement id in stepIDs mapped to a failing step that counts its calls,
+// and only requested in policy.catalogs. refs are the reference catalogs
+// imports resolve against.
+func mobilizeCounting(t *testing.T, requested string, applicability []string, refs map[string]*gemara.ControlCatalog, stepIDs []string, sources ...*gemara.ControlCatalog) (steps, code int, err error) {
+	t.Helper()
+	cfg := setBasicConfig()
+	cfg.Policy.ControlCatalogs = []string{requested}
+	cfg.Policy.Applicability = applicability
+	counting := func(_ interface{}) (gemara.Result, string, gemara.ConfidenceLevel) {
+		steps++
+		return gemara.Failed, "counted", gemara.High
+	}
+	stepMap := map[string][]gemara.AssessmentStep{}
+	for _, id := range stepIDs {
+		stepMap[id] = []gemara.AssessmentStep{counting}
+	}
+	o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, referenceCatalogs: refs}
+	for _, source := range sources {
+		o.possibleSuites = append(o.possibleSuites, &EvaluationSuite{CatalogId: source.Metadata.Id, source: source, config: cfg, steps: stepMap})
+	}
+	err = o.Mobilize()
+	return steps, ExitCodeFor(o, err), err
+}
+
+func wantBadUsage(t *testing.T, steps, code int, err error, value string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), value) {
+		t.Fatalf("want an error naming %s, got %v", value, err)
+	}
+	if code != shared.BadUsage {
+		t.Errorf("exit code = %d, want BadUsage (%d)", code, shared.BadUsage)
+	}
+	if steps != 0 {
+		t.Errorf("%d steps ran before the check", steps)
+	}
+}
+
+func wantStepsRan(t *testing.T, steps, code int, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if steps == 0 {
+		t.Error("no steps ran")
+	}
+	if code != shared.TestFail {
+		t.Errorf("exit code = %d, want TestFail (%d) from the counted failing steps", code, shared.TestFail)
+	}
+}
+
 // TestMobilize_UnknownApplicabilityFailsBeforeAnyStepRuns is the shape of the
-// bug: a catalog declares maturity-level-1, the config asks for maturity-1,
-// and the run used to exit TestPass with no step executed.
+// bug: a catalog uses maturity-level-1, the config asks for maturity-1, and
+// the run used to exit TestPass with no step executed.
 func TestMobilize_UnknownApplicabilityFailsBeforeAnyStepRuns(t *testing.T) {
-	run := func(t *testing.T, applicability string) (steps, code int, err error) {
-		t.Helper()
-		catalog := getTestCatalogWithRequirements()
-		catalog.Metadata.ApplicabilityGroups = []gemara.Group{{Id: "maturity-level-1", Title: "Maturity Level 1"}}
-		for ci := range catalog.Controls {
-			for ri := range catalog.Controls[ci].AssessmentRequirements {
-				catalog.Controls[ci].AssessmentRequirements[ri].Applicability = []string{"maturity-level-1"}
-			}
-		}
-		cfg := setBasicConfig()
-		cfg.Policy.ControlCatalogs = []string{"CCC.ObjStor"}
-		cfg.Policy.Applicability = []string{applicability}
-		counting := func(_ interface{}) (gemara.Result, string, gemara.ConfidenceLevel) {
-			steps++
-			return gemara.Failed, "counted", gemara.High
-		}
-		stepMap := map[string][]gemara.AssessmentStep{}
-		ids, _ := getAllRequirementIds()
-		for _, id := range ids {
-			stepMap[id] = []gemara.AssessmentStep{counting}
-		}
-		o := &EvaluationOrchestrator{
-			ServiceName: "test-service",
-			PluginName:  "test-plugin",
-			config:      cfg,
-			possibleSuites: []*EvaluationSuite{
-				{CatalogId: "CCC.ObjStor", catalog: catalog, source: catalog, steps: stepMap, config: cfg},
-			},
-		}
-		err = o.Mobilize()
-		return steps, ExitCodeFor(o, err), err
+	ids, _ := getAllRequirementIds()
+	catalog := func() *gemara.ControlCatalog {
+		return declaring(catalogUsing("CCC.ObjStor", "maturity-level-1"), "maturity-level-1")
 	}
 
 	t.Run("typo fails with BadUsage and runs nothing", func(t *testing.T) {
-		steps, code, err := run(t, "maturity-1")
-		if err == nil || !strings.Contains(err.Error(), "maturity-1") || !strings.Contains(err.Error(), "maturity-level-1") {
-			t.Fatalf("want an error naming the bad and the valid value, got %v", err)
-		}
-		if code != shared.BadUsage {
-			t.Errorf("exit code = %d, want BadUsage (%d)", code, shared.BadUsage)
-		}
-		if steps != 0 {
-			t.Errorf("%d steps ran before the check", steps)
+		steps, code, err := mobilizeCounting(t, "CCC.ObjStor", []string{"maturity-1"}, nil, ids, catalog())
+		wantBadUsage(t, steps, code, err, "maturity-1")
+		if !strings.Contains(err.Error(), "maturity-level-1") {
+			t.Errorf("error %q does not list the value in use", err)
 		}
 	})
 
-	t.Run("declared value still runs the steps", func(t *testing.T) {
-		steps, code, err := run(t, "maturity-level-1")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if steps == 0 {
-			t.Error("no steps ran for a declared applicability value")
-		}
-		if code != shared.TestFail {
-			t.Errorf("exit code = %d, want TestFail (%d) from the counted failing steps", code, shared.TestFail)
+	t.Run("used value still runs the steps", func(t *testing.T) {
+		steps, code, err := mobilizeCounting(t, "CCC.ObjStor", []string{"maturity-level-1"}, nil, ids, catalog())
+		wantStepsRan(t, steps, code, err)
+	})
+}
+
+// TestMobilize_ApplicabilityCheckUsesRequestedCatalogs registers two suites
+// and requests only cat-a.
+func TestMobilize_ApplicabilityCheckUsesRequestedCatalogs(t *testing.T) {
+	ids, _ := getAllRequirementIds()
+
+	t.Run("value used only by an unrequested catalog fails", func(t *testing.T) {
+		steps, code, err := mobilizeCounting(t, "cat-a", []string{"tlp-green"}, nil, ids,
+			declaring(catalogUsing("cat-a", "maturity-1"), "maturity-1"),
+			declaring(catalogUsing("cat-b", "tlp-green"), "tlp-green"))
+		wantBadUsage(t, steps, code, err, "tlp-green")
+	})
+
+	t.Run("catalog without groups runs beside an unrequested catalog with groups", func(t *testing.T) {
+		steps, code, err := mobilizeCounting(t, "cat-a", []string{"tlp-green"}, nil, ids,
+			catalogUsing("cat-a", "tlp-green"),
+			declaring(catalogUsing("cat-b", "maturity-1"), "maturity-1"))
+		wantStepsRan(t, steps, code, err)
+	})
+}
+
+// TestMobilize_ApplicabilityComesFromRequirements checks the values requirements
+// list, not the groups a catalog declares.
+func TestMobilize_ApplicabilityComesFromRequirements(t *testing.T) {
+	t.Run("declared group that no requirement uses fails", func(t *testing.T) {
+		ids, _ := getAllRequirementIds()
+		steps, code, err := mobilizeCounting(t, "cat-a", []string{"maturity-2"}, nil, ids,
+			declaring(catalogUsing("cat-a", "maturity-1"), "maturity-1", "maturity-2"))
+		wantBadUsage(t, steps, code, err, "maturity-2")
+	})
+
+	t.Run("value used only by imported requirements runs", func(t *testing.T) {
+		primary := declaring(catalogUsing("primary", "tlp-green"), "tlp-green")
+		primary.Imports = []gemara.MultiEntryMapping{{ReferenceId: "imported", Entries: []gemara.ArtifactMapping{{ReferenceId: "I-1"}}}}
+		imported := declaring(&gemara.ControlCatalog{
+			Metadata: gemara.Metadata{Id: "imported"},
+			Controls: []gemara.Control{{Id: "I-1", Objective: "imported objective", AssessmentRequirements: []gemara.AssessmentRequirement{
+				{Id: "I-1.TR01", Text: "imported requirement", Applicability: []string{"maturity-1"}},
+			}}},
+		}, "maturity-1")
+		refs := map[string]*gemara.ControlCatalog{"primary": primary, "imported": imported}
+		steps, code, err := mobilizeCounting(t, "primary", []string{"maturity-1"}, refs, []string{"I-1.TR01"}, primary)
+		wantStepsRan(t, steps, code, err)
+		if steps != 1 {
+			t.Errorf("%d steps ran, want 1 from the imported requirement", steps)
 		}
 	})
 }
