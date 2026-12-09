@@ -332,6 +332,83 @@ func TestVerify_AgreesWithRun(t *testing.T) {
 	}
 }
 
+// TestVerify_AgreesWithRunUnderRequireSigned covers the policy side of the
+// shared check too: unsigned and unrecorded entries are refused by both, and
+// verify reports run's reason without the ErrPluginVerification prefix.
+func TestVerify_AgreesWithRunUnderRequireSigned(t *testing.T) {
+	binDir := setupVerifyDir(t,
+		verifyPlugin{name: "acme/ok", version: "1.0.0", content: []byte("ok"), signed: true},
+		verifyPlugin{name: "acme/bad", version: "1.0.0", content: []byte("orig"), signed: true},
+		verifyPlugin{name: "acme/gone", version: "1.0.0", content: []byte("g"), signed: true, skipBinary: true},
+		verifyPlugin{name: "acme/old", version: "1.0.0", content: []byte("o"), signed: true, noDigest: true},
+		verifyPlugin{name: "local/mine", version: "local", content: []byte("l")},
+	)
+	if err := os.WriteFile(filepath.Join(binDir, "acme/bad/1.0.0/bin"), []byte("changed"), 0o755); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	viper.Set("require-signed-plugins", true)
+	m, err := manifest.Load(binDir)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	results, _ := runVerifyJSON(t, VerifyOptions{})
+	if len(results) != 5 {
+		t.Fatalf("expected 5 results, got %+v", results)
+	}
+	for _, r := range results {
+		entry := m.FindVersion(r.Name, r.Version)
+		runErr := verifyInstalledBinary(entry, r.BinaryPath, true)
+		if (runErr != nil) != r.Failed() {
+			t.Errorf("%s@%s: verify says failed=%v, run check says %v", r.Name, r.Version, r.Failed(), runErr)
+		}
+		if runErr != nil && r.Status != VerifyStatusModified && !strings.HasSuffix(runErr.Error(), r.Message) {
+			t.Errorf("%s@%s: verify message %q is not run's reason %q", r.Name, r.Version, r.Message, runErr)
+		}
+	}
+	want := map[string]string{
+		"acme/ok@1.0.0": VerifyStatusVerified, "acme/bad@1.0.0": VerifyStatusModified,
+		"acme/gone@1.0.0": VerifyStatusMissing, "acme/old@1.0.0": VerifyStatusRefused,
+		"local/mine@local": VerifyStatusRefused,
+	}
+	for key, status := range want {
+		if got := verifyByKey(results)[key].Status; got != status {
+			t.Errorf("%s: status %q, want %q", key, got, status)
+		}
+	}
+}
+
+// The typed errors keep the text pvtr run has always printed, and wrap
+// ErrPluginVerification exactly where they did before.
+func TestBinaryCheckError_TextUnchanged(t *testing.T) {
+	entry := &manifest.Plugin{Name: "acme/scanner", Version: "1.0.0", Coordinate: "acme/scanner"}
+	hint := "reinstall it with `pvtr install acme/scanner@1.0.0`"
+
+	err := checkSignedPolicy(&manifest.Plugin{Name: "local/mine", Version: "local"}, true)
+	if want := "plugin failed verification: local/mine@local is not signed (installed from a local binary or without verification) and require-signed-plugins is enabled"; err == nil || err.Error() != want || !errors.Is(err, ErrPluginVerification) {
+		t.Errorf("unsigned: got %v", err)
+	}
+
+	signedNoDigest := *entry
+	signedNoDigest.IndexDigest, signedNoDigest.SignerIdentity = "sha256:i", "keyless:x"
+	err = checkSignedPolicy(&signedNoDigest, true)
+	if want := "plugin failed verification: acme/scanner@1.0.0 has no recorded binary digest (installed by an older pvtr); " + hint + " to run with require-signed-plugins enabled"; err == nil || err.Error() != want {
+		t.Errorf("no digest: got %v", err)
+	}
+
+	recorded := *entry
+	recorded.BinaryDigest = manifest.DigestBytes([]byte("x"))
+	missing := filepath.Join(t.TempDir(), "bin")
+	err = verifyBinaryDigest(&recorded, missing)
+	if want := "acme/scanner@1.0.0 binary is missing at " + missing + "; " + hint; err == nil || err.Error() != want || errors.Is(err, ErrPluginVerification) {
+		t.Errorf("missing: got %v (a missing binary must not read as a refusal)", err)
+	}
+
+	err = checkBinaryDigest(&recorded, "p", func(string) (string, error) { return "", errors.New("permission denied") })
+	if want := "plugin failed verification: hashing acme/scanner@1.0.0 binary: permission denied"; err == nil || err.Error() != want || !errors.Is(err, ErrPluginVerification) {
+		t.Errorf("unreadable: got %v", err)
+	}
+}
+
 // Versions are ordered as semver, so 1.9.0 is listed before 1.10.0, and a
 // requested version matches with or without a leading "v".
 func TestVerify_SemverOrderAndVersionMatch(t *testing.T) {

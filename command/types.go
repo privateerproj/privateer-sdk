@@ -104,30 +104,74 @@ func checkSignedPolicy(entry *manifest.Plugin, requireSigned bool) error {
 	}
 	ref := entry.Name + "@" + entry.Version
 	if !entry.Signed() {
-		return fmt.Errorf("%w: %s is not signed (installed from a local binary or without verification) and require-signed-plugins is enabled", ErrPluginVerification, ref)
+		return &binaryCheckError{kind: checkRefused, reason: fmt.Sprintf("%s is not signed (installed from a local binary or without verification) and require-signed-plugins is enabled", ref)}
 	}
 	if entry.BinaryDigest == "" {
-		return fmt.Errorf("%w: %s has no recorded binary digest (installed by an older pvtr); %s to run with require-signed-plugins enabled", ErrPluginVerification, ref, reinstallHint(entry))
+		return &binaryCheckError{kind: checkRefused, reason: fmt.Sprintf("%s has no recorded binary digest (installed by an older pvtr); %s to run with require-signed-plugins enabled", ref, reinstallHint(entry))}
 	}
 	return nil
+}
+
+// binaryCheckKind says which part of the execution-time check failed.
+type binaryCheckKind int
+
+const (
+	// checkRefused: require-signed-plugins refuses the entry.
+	checkRefused binaryCheckKind = iota + 1
+	// checkMissing: the binary is not on disk.
+	checkMissing
+	// checkUnreadable: the binary could not be hashed.
+	checkUnreadable
+)
+
+// binaryCheckError is a failure of the execution-time check other than a
+// digest mismatch (digestMismatchError). Callers classify it with errors.As
+// on its kind rather than by its text. A refusal or an unreadable binary
+// wraps ErrPluginVerification; a missing binary does not, since it is not
+// installed rather than refused. Error reads exactly as these errors always
+// have.
+type binaryCheckError struct {
+	kind binaryCheckKind
+	// reason is the message without the ErrPluginVerification prefix.
+	reason string
+}
+
+func (e *binaryCheckError) Error() string {
+	if e.kind == checkMissing {
+		return e.reason
+	}
+	return ErrPluginVerification.Error() + ": " + e.reason
+}
+
+func (e *binaryCheckError) Unwrap() error {
+	if e.kind == checkMissing {
+		return nil
+	}
+	return ErrPluginVerification
 }
 
 // verifyBinaryDigest re-hashes the on-disk binary against the digest recorded
 // at install, so a binary changed after install is refused rather than run.
 // An entry with no recorded digest (older pvtr) has nothing to check against.
 func verifyBinaryDigest(entry *manifest.Plugin, binaryPath string) error {
+	return checkBinaryDigest(entry, binaryPath, manifest.DigestFile)
+}
+
+// checkBinaryDigest is verifyBinaryDigest with the hashing supplied, so pvtr
+// verify can hash inside binaries-path while keeping this one comparison.
+func checkBinaryDigest(entry *manifest.Plugin, binaryPath string, digest func(string) (string, error)) error {
 	if entry.BinaryDigest == "" {
 		return nil
 	}
 	ref := entry.Name + "@" + entry.Version
-	got, err := manifest.DigestFile(binaryPath)
+	got, err := digest(binaryPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		// A deleted binary is missing, not tampered with: report it as not
 		// installed, with the fix, rather than as a refusal.
-		return fmt.Errorf("%s binary is missing at %s; %s", ref, binaryPath, reinstallHint(entry))
+		return &binaryCheckError{kind: checkMissing, reason: fmt.Sprintf("%s binary is missing at %s; %s", ref, binaryPath, reinstallHint(entry))}
 	}
 	if err != nil {
-		return fmt.Errorf("%w: hashing %s binary: %v", ErrPluginVerification, ref, err)
+		return &binaryCheckError{kind: checkUnreadable, reason: fmt.Sprintf("hashing %s binary: %v", ref, err)}
 	}
 	if got != entry.BinaryDigest {
 		return &digestMismatchError{entry: entry, binaryPath: binaryPath, got: got}
@@ -152,12 +196,19 @@ func (e *digestMismatchError) Error() string {
 
 func (e *digestMismatchError) Unwrap() error { return ErrPluginVerification }
 
-// verifyInstalledBinary runs the full check: policy, then digest.
+// verifyInstalledBinary runs the full check: policy, then digest. pvtr run,
+// list and benchmark call it, and pvtr verify calls checkInstalledBinary, the
+// same check with the hashing supplied.
 func verifyInstalledBinary(entry *manifest.Plugin, binaryPath string, requireSigned bool) error {
+	return checkInstalledBinary(entry, binaryPath, requireSigned, manifest.DigestFile)
+}
+
+// checkInstalledBinary is verifyInstalledBinary with the hashing supplied.
+func checkInstalledBinary(entry *manifest.Plugin, binaryPath string, requireSigned bool, digest func(string) (string, error)) error {
 	if err := checkSignedPolicy(entry, requireSigned); err != nil {
 		return err
 	}
-	return verifyBinaryDigest(entry, binaryPath)
+	return checkBinaryDigest(entry, binaryPath, digest)
 }
 
 // VerifyPluginBinaryPath applies require-signed-plugins to a plugin binary

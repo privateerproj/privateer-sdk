@@ -180,12 +180,36 @@ func verifyEntry(entry *manifest.Plugin, binDir string, requireSigned bool) Veri
 		r.Message = fmt.Sprintf("%s records binary path %q, which is outside %s; %s", ref, entry.BinaryPath, binDir, reinstallHint(entry))
 		return r
 	}
-	if err := checkSignedPolicy(entry, requireSigned); err != nil {
-		r.Status = VerifyStatusRefused
-		r.Message = strings.TrimPrefix(err.Error(), ErrPluginVerification.Error()+": ")
+	// The check pvtr run makes just before it starts a plugin: policy, then
+	// digest. Its typed errors say which part failed.
+	var mismatch *digestMismatchError
+	var failure *binaryCheckError
+	switch err := verifyInstalledBinary(entry, r.BinaryPath, requireSigned); {
+	case errors.As(err, &mismatch):
+		r.ActualDigest = mismatch.got
+		r.Status = VerifyStatusModified
+		r.Message = fmt.Sprintf("%s binary at %s does not match the digest recorded at install (got %s, want %s); it may have been tampered with. pvtr run will refuse it: %s",
+			ref, r.BinaryPath, mismatch.got, entry.BinaryDigest, reinstallHint(entry))
+		return r
+	case errors.As(err, &failure):
+		r.Message = failure.reason
+		switch failure.kind {
+		case checkRefused:
+			r.Status = VerifyStatusRefused
+		case checkMissing:
+			r.Status = VerifyStatusMissing
+		default:
+			r.Status = VerifyStatusError
+		}
+		return r
+	case err != nil:
+		r.Status = VerifyStatusError
+		r.Message = err.Error()
 		return r
 	}
 
+	// The run check has nothing to compare when no digest is recorded, so
+	// check the binary is there, as pvtr run does when it resolves it.
 	info, err := os.Stat(r.BinaryPath)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -207,21 +231,8 @@ func verifyEntry(entry *manifest.Plugin, binDir string, requireSigned bool) Veri
 		r.Message = fmt.Sprintf("%s has no recorded binary digest (installed by an older pvtr), so it cannot be checked; %s to record one", ref, reinstallHint(entry))
 		return r
 	}
-	// The check pvtr run makes just before it starts a plugin.
-	var mismatch *digestMismatchError
-	switch err := verifyBinaryDigest(entry, r.BinaryPath); {
-	case errors.As(err, &mismatch):
-		r.ActualDigest = mismatch.got
-		r.Status = VerifyStatusModified
-		r.Message = fmt.Sprintf("%s binary at %s does not match the digest recorded at install (got %s, want %s); it may have been tampered with. pvtr run will refuse it: %s",
-			ref, r.BinaryPath, mismatch.got, entry.BinaryDigest, reinstallHint(entry))
-	case err != nil:
-		r.Status = VerifyStatusError
-		r.Message = strings.TrimPrefix(err.Error(), ErrPluginVerification.Error()+": ")
-	default:
-		r.ActualDigest = entry.BinaryDigest
-		r.Status = VerifyStatusVerified
-	}
+	r.ActualDigest = entry.BinaryDigest
+	r.Status = VerifyStatusVerified
 	return r
 }
 
