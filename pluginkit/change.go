@@ -28,6 +28,10 @@ type ChangeManager struct {
 	// boundary: loaders get the config before the manager is attached, and a
 	// plugin can change the target without the manager at all.
 	permitted bool
+	// logger is the run's logger. The SDK sets it in Mobilize.
+	logger hclog.Logger
+	// warned holds the warnings already logged, so each is logged once.
+	warned map[string]bool
 	// CorruptedState is true if any change has failed to apply or revert, indicating that the system may be in a bad state.
 	CorruptedState bool `yaml:"bad-state,omitempty"`
 }
@@ -62,7 +66,7 @@ type Change struct {
 // run sets invasive.
 func (cm *ChangeManager) Allow() {
 	cm.Allowed = true
-	cm.log().Warn("ChangeManager.Allow is deprecated and no longer permits changes; register the change manager with EvaluationOrchestrator.AddChangeManager and set invasive")
+	cm.warnOnce("ChangeManager.Allow is deprecated and no longer permits changes; register the change manager with EvaluationOrchestrator.AddChangeManager and set invasive")
 }
 
 // Permitted reports whether Apply may run changes now: the SDK permitted
@@ -98,11 +102,11 @@ func (c *Change) AddFunctions(applyFunc ApplyFunc, revertFunc RevertFunc) {
 // It refuses every change once the target state may be corrupted.
 func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput any) (success bool, target any) {
 	if !cm.permitted {
-		cm.warn("change refused: the change manager is not registered with AddChangeManager, or invasive is off", changeName)
+		cm.warnOnce("change refused: the change manager is not registered with AddChangeManager, invasive is off, or Apply ran before Mobilize attached it (for example from a loader); later refusals are not logged", "change", changeName)
 		return false, nil
 	}
 	if cm.CorruptedState {
-		cm.warn("change refused: target state may be corrupted", changeName)
+		cm.warnOnce("change refused: target state may be corrupted; later refusals are not logged", "change", changeName)
 		return false, nil
 	}
 	change, exists := cm.Changes[changeName]
@@ -116,19 +120,33 @@ func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput
 	return success, target
 }
 
-func (cm *ChangeManager) warn(msg string, changeName string) {
-	cm.log().Warn(msg, "change", changeName)
+// warnOnce logs msg the first time this manager sees it, so a plugin that
+// calls Apply in every step gets one line, not one per step. It goes to the
+// run's logger when that logs warnings, so it follows --loglevel, the log
+// file and JSON logging. Otherwise, as at the default Error level or before
+// Mobilize attaches the logger, it goes to stderr.
+func (cm *ChangeManager) warnOnce(msg string, args ...any) {
+	if cm.warned[msg] {
+		return
+	}
+	if cm.warned == nil {
+		cm.warned = map[string]bool{}
+	}
+	cm.warned[msg] = true
+	if cm.logger != nil && cm.logger.IsWarn() {
+		cm.logger.Warn(msg, args...)
+		return
+	}
+	stderrLogger().Warn(msg, args...)
 }
 
-// log returns a Warn level logger on the os.Stderr in place at call time. It
-// does not use the run's logger, which filters at Error by default, so a
-// registered and an unregistered manager report refusals the same way. It is
-// built at call time because go-plugin replaces os.Stderr when the plugin
-// starts serving. From then on go-plugin copies these lines to the user as
-// they are. A line written before Serve, such as from Allow in main, is read
-// by the host as a plain stderr line and logged at the level in its "[WARN]"
-// prefix, so it shows only when the host's log level includes warn.
-func (cm *ChangeManager) log() hclog.Logger {
+// stderrLogger returns a Warn level logger on the os.Stderr in place at call
+// time. It is built at call time because go-plugin replaces os.Stderr when
+// the plugin starts serving. From then on go-plugin copies these lines to the
+// user as they are. A line written before Serve, such as from Allow in main,
+// is read by the host as a plain stderr line and logged at the level in its
+// "[WARN]" prefix, so it shows only when the host's log level includes warn.
+func stderrLogger() hclog.Logger {
 	return hclog.New(&hclog.LoggerOptions{
 		Level:       hclog.Warn,
 		Output:      os.Stderr,

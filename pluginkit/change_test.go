@@ -5,6 +5,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/hashicorp/go-hclog"
 )
 
 var (
@@ -255,19 +257,23 @@ func captureStderr(t *testing.T, fn func()) string {
 
 // TestChangeManager_WarnsOnStderr covers a change manager the SDK never
 // attached: Allow and a refused Apply write "[WARN]" lines to the os.Stderr in
-// place at call time. Whether the user sees a line written before Serve
-// depends on the host's log level; this test only checks what is written.
+// place at call time, each once however often it happens. Whether the user
+// sees a line written before Serve depends on the host's log level; this test
+// only checks what is written.
 func TestChangeManager_WarnsOnStderr(t *testing.T) {
 	cm := &ChangeManager{}
 	cm.AddChange("c", pendingChange())
 	data := captureStderr(t, func() {
 		cm.Allow()
-		if ok, _ := cm.Apply("c", "target", nil); ok {
-			t.Error("Apply succeeded on a change manager the SDK never permitted")
+		cm.Allow()
+		for range 3 {
+			if ok, _ := cm.Apply("c", "target", nil); ok {
+				t.Error("Apply succeeded on a change manager the SDK never permitted")
+			}
 		}
 	})
 	lines := strings.Split(strings.TrimSpace(data), "\n")
-	wants := []string{"ChangeManager.Allow is deprecated", "not registered with AddChangeManager, or invasive is off"}
+	wants := []string{"ChangeManager.Allow is deprecated", "or Apply ran before Mobilize attached it (for example from a loader)"}
 	if len(lines) != len(wants) {
 		t.Fatalf("stderr has %d lines, want %d:\n%s", len(lines), len(wants), data)
 	}
@@ -275,6 +281,38 @@ func TestChangeManager_WarnsOnStderr(t *testing.T) {
 		if !strings.HasPrefix(lines[i], "[WARN]") || !strings.Contains(lines[i], want) {
 			t.Errorf("line %d = %q, want a [WARN] line containing %q", i, lines[i], want)
 		}
+	}
+}
+
+// TestChangeManager_WarnsThroughRunLogger checks that a warning goes to the
+// run's logger, and not to stderr, when that logger logs warnings, and to
+// stderr when it filters them out.
+func TestChangeManager_WarnsThroughRunLogger(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		level      hclog.Level
+		wantLogger bool
+	}{
+		{"run logger at warn", hclog.Warn, true},
+		{"run logger at the default error level", hclog.Error, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf strings.Builder
+			cm := &ChangeManager{logger: hclog.New(&hclog.LoggerOptions{Output: &buf, Level: tc.level})}
+			cm.AddChange("c", pendingChange())
+			stderr := captureStderr(t, func() {
+				cm.Apply("c", "target", nil)
+				cm.Apply("c", "target", nil)
+			})
+			inLogger := strings.Count(buf.String(), "change refused")
+			onStderr := strings.Count(stderr, "change refused")
+			if tc.wantLogger && (inLogger != 1 || onStderr != 0) {
+				t.Errorf("run logger has %d lines, stderr %d; want 1 and 0", inLogger, onStderr)
+			}
+			if !tc.wantLogger && (inLogger != 0 || onStderr != 1) {
+				t.Errorf("run logger has %d lines, stderr %d; want 0 and 1", inLogger, onStderr)
+			}
+		})
 	}
 }
 
