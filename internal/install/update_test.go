@@ -631,3 +631,53 @@ func TestUpdate_PruneDryRunGoesThroughUninstall(t *testing.T) {
 		t.Errorf("dry run changed the install: %s", got)
 	}
 }
+
+// --prune refuses to run, before installing anything, when the config pvtr
+// found cannot be read: its pins would be lost and pinned versions pruned.
+func TestUpdate_PruneRefusesWhenTheConfigDoesNotLoad(t *testing.T) {
+	dir := t.TempDir()
+	for name, path := range map[string]string{
+		"malformed": writeTestConfig(t, dir, "bad.yml", "targets: [\n"),
+		"missing":   filepath.Join(dir, "missing.yml"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"))
+			hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.0.0")
+			viper.SetConfigFile(path)
+
+			_, err := runUpdate(t, hub, inst, UpdateOptions{Prune: true})
+			if err == nil || !strings.Contains(err.Error(), "--prune keeps the versions the config's targets pin") || !strings.Contains(err.Error(), path) {
+				t.Fatalf("expected --prune to be refused, got %v", err)
+			}
+			if len(inst.calls) != 0 {
+				t.Errorf("installed %v before refusing", inst.calls)
+			}
+
+			// Without --prune nothing depends on the pins, so the update runs.
+			if _, err := runUpdate(t, hub, inst, UpdateOptions{}); err != nil {
+				t.Errorf("update without --prune: %v", err)
+			}
+		})
+	}
+}
+
+// With no config file at all there are no pins to lose, so --prune runs.
+func TestUpdate_PruneWithoutAConfig(t *testing.T) {
+	_, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"))
+	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.0.0")
+	if viper.ConfigFileUsed() != "" {
+		t.Fatalf("fixture has a config file: %s", viper.ConfigFileUsed())
+	}
+	if _, err := runUpdate(t, hub, inst, UpdateOptions{Prune: true}); err != nil {
+		t.Errorf("update --prune without a config: %v", err)
+	}
+}
+
+func writeTestConfig(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
+}

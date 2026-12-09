@@ -24,12 +24,14 @@ func updateCmd(writerFn func() Writer) *cobra.Command {
 			"pvtr install still checks such a release against the pin, and update leaves that to " +
 			"you. Verify the rotation with the publisher before re-pinning. Plugins installed with " +
 			"--local, GitHub Releases installs and plugins no longer on grc.store are skipped. One " +
-			"plugin failing does not " +
-			"stop the others.\n\n" +
+			"plugin failing does not stop the others.\n\n" +
 			"The old versions stay installed unless --prune is set. --prune removes the versions an " +
 			"update replaced, but keeps any version a target in the config pins with its version " +
-			"key, since pvtr run keeps using a pinned version. Targets that pin an older version " +
-			"are listed after the update.\n\n" +
+			"key, since pvtr run keeps using a pinned version. Only the active config is read for " +
+			"pins (--config, else ./config.yml, else ~/.privateer/config.yml); versions pinned in " +
+			"other config files are not seen, so pass each one with --config or prune by hand. " +
+			"--prune refuses to run when the active config cannot be read. Targets that pin an " +
+			"older version are listed after the update.\n\n" +
 			"Exit status: 0 when every plugin is updated or needs nothing, 3 when a plugin could " +
 			"not be checked, installed or pruned (including a changed signer identity) or the " +
 			"manifest cannot be read, and 4 for a usage error such as naming a plugin that is not " +
