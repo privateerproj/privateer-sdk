@@ -16,6 +16,7 @@ import (
 	"github.com/gemaraproj/go-gemara/gemaraconv"
 
 	"github.com/goccy/go-yaml"
+	"github.com/hashicorp/go-hclog"
 	"github.com/privateerproj/privateer-sdk/config"
 	"github.com/privateerproj/privateer-sdk/shared"
 )
@@ -1445,7 +1446,14 @@ func TestEvaluationOrchestrator_WriteResults_SARIFConversionError(t *testing.T) 
 // change manager the plugin registered with AddChangeManager.
 func TestMobilize_ChangeManager(t *testing.T) {
 	type counts struct{ applied, reverted int }
-	run := func(t *testing.T, invasive bool, revertErr error) (*EvaluationOrchestrator, *ChangeManager, counts, error) {
+	type result struct {
+		o   *EvaluationOrchestrator
+		cm  *ChangeManager
+		c   counts
+		err error
+		log string
+	}
+	run := func(t *testing.T, invasive bool, revertErr error, catalogs ...string) result {
 		t.Helper()
 		var c counts
 		cm := &ChangeManager{}
@@ -1459,59 +1467,91 @@ func TestMobilize_ChangeManager(t *testing.T) {
 		cfg := setBasicConfig()
 		cfg.Write = false
 		cfg.Invasive = invasive
-		cfg.Policy.ControlCatalogs = []string{"cat-a"}
+		cfg.Policy.ControlCatalogs = catalogs
+		var out strings.Builder
+		cfg.Logger = hclog.New(&hclog.LoggerOptions{Output: &out, Level: hclog.Warn})
 		step := func(_ interface{}) (gemara.Result, string, gemara.ConfidenceLevel) {
 			if ok, _ := cm.Apply("push", "repo", nil); !ok {
 				return gemara.Failed, "change not applied", gemara.High
 			}
 			return gemara.Passed, "change applied", gemara.High
 		}
-		cat := getTestCatalogWithID("cat-a")
-		o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
-			{CatalogId: "cat-a", catalog: cat, source: cat, config: cfg, steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step}}},
-		}}
+		o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg}
+		for _, id := range []string{"cat-a", "cat-b"} {
+			cat := getTestCatalogWithID(id)
+			o.possibleSuites = append(o.possibleSuites, &EvaluationSuite{CatalogId: id, catalog: cat, source: cat, config: cfg, steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step}}})
+		}
 		o.AddChangeManager(cm)
 		err := o.Mobilize()
-		return o, cm, c, err
+		return result{o, cm, c, err, out.String()}
 	}
 
 	t.Run("invasive off refuses the change", func(t *testing.T) {
-		o, _, c, err := run(t, false, nil)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		r := run(t, false, nil, "cat-a")
+		if r.err != nil {
+			t.Fatalf("unexpected error: %v", r.err)
 		}
-		if c.applied != 0 || c.reverted != 0 {
-			t.Errorf("applied=%d reverted=%d, want 0 and 0", c.applied, c.reverted)
+		if r.c.applied != 0 || r.c.reverted != 0 {
+			t.Errorf("applied=%d reverted=%d, want 0 and 0", r.c.applied, r.c.reverted)
 		}
-		if got := o.Evaluation_Suites[0].Result; got != gemara.Failed {
+		if got := r.o.Evaluation_Suites[0].Result; got != gemara.Failed {
 			t.Errorf("suite result = %v, want Failed from the refused change", got)
+		}
+		if !strings.Contains(r.log, "change refused: invasive is off") {
+			t.Errorf("no warning for the refused change; log:\n%s", r.log)
 		}
 	})
 
 	t.Run("invasive on applies and reverts once", func(t *testing.T) {
-		o, cm, c, err := run(t, true, nil)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		r := run(t, true, nil, "cat-a")
+		if r.err != nil {
+			t.Fatalf("unexpected error: %v", r.err)
 		}
-		if c.applied != 1 || c.reverted != 1 {
-			t.Errorf("applied=%d reverted=%d, want 1 and 1", c.applied, c.reverted)
+		if r.c.applied != 1 || r.c.reverted != 1 {
+			t.Errorf("applied=%d reverted=%d, want 1 and 1", r.c.applied, r.c.reverted)
 		}
-		if !cm.Changes["push"].Reverted || cm.Changes["push"].TargetName != "repo" {
-			t.Errorf("change after run: %+v", cm.Changes["push"])
+		if !r.cm.Changes["push"].Reverted || r.cm.Changes["push"].TargetName != "repo" {
+			t.Errorf("change after run: %+v", r.cm.Changes["push"])
 		}
-		if code := ExitCodeFor(o, err); code != shared.TestPass {
+		if code := ExitCodeFor(r.o, r.err); code != shared.TestPass {
 			t.Errorf("exit code = %d, want TestPass (%d)", code, shared.TestPass)
 		}
 	})
 
-	t.Run("failed revert marks the suite corrupted", func(t *testing.T) {
-		o, _, c, err := run(t, true, errors.New("revert failed"))
-		if c.reverted != 1 {
-			t.Errorf("reverted=%d, want 1", c.reverted)
+	t.Run("failed revert halts the run and exits InternalError", func(t *testing.T) {
+		r := run(t, true, errors.New("revert failed"), "cat-a", "cat-b")
+		if !errors.Is(r.err, ErrRuntime) {
+			t.Fatalf("err = %v, want CORRUPTION_FOUND", r.err)
 		}
-		if !o.Evaluation_Suites[0].CorruptedState {
-			t.Error("suite is not marked corrupted after a failed revert")
+		if code := ExitCodeFor(r.o, r.err); code != shared.InternalError {
+			t.Errorf("exit code = %d, want InternalError (%d)", code, shared.InternalError)
 		}
-		_ = err // the exit code for a corrupted suite is #393 and #394
+		if r.c.applied != 1 || r.c.reverted != 1 {
+			t.Errorf("applied=%d reverted=%d, want 1 and 1: cat-b must not run", r.c.applied, r.c.reverted)
+		}
+		if len(r.o.Evaluation_Suites) != 1 || !r.o.Evaluation_Suites[0].CorruptedState {
+			t.Errorf("want only cat-a, marked corrupted; got %d suites", len(r.o.Evaluation_Suites))
+		}
+	})
+
+	t.Run("Allow with invasive off warns", func(t *testing.T) {
+		cm := &ChangeManager{}
+		cm.Allow()
+		cfg := setBasicConfig()
+		cfg.Write = false
+		cfg.Policy.ControlCatalogs = []string{"cat-a"}
+		var out strings.Builder
+		cfg.Logger = hclog.New(&hclog.LoggerOptions{Output: &out, Level: hclog.Warn})
+		cat := getTestCatalogWithID("cat-a")
+		o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
+			{CatalogId: "cat-a", catalog: cat, source: cat, config: cfg, steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step_Pass}}},
+		}}
+		o.AddChangeManager(cm)
+		if err := o.Mobilize(); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out.String(), "ChangeManager.Allow no longer permits changes") {
+			t.Errorf("no warning for Allow; log:\n%s", out.String())
+		}
 	})
 }

@@ -220,6 +220,13 @@ func TestChangeManager_Allow(t *testing.T) {
 	if ok, _ := cm.Apply("c", "target", nil); ok {
 		t.Error("Apply succeeded after Allow(); only the SDK may permit changes")
 	}
+	if cm.Permitted() {
+		t.Error("Permitted() is true after Allow(); only the SDK may permit changes")
+	}
+	cm.permit()
+	if !cm.Permitted() {
+		t.Error("Permitted() is false after the SDK permitted the manager")
+	}
 }
 
 func TestChangeManager_AddChange(t *testing.T) {
@@ -256,6 +263,7 @@ func TestChangeManager_Apply(t *testing.T) {
 		changeName      string
 		targetName      string
 		changeInput     interface{}
+		corrupted       bool
 		expectedSuccess bool
 	}{
 		{
@@ -275,6 +283,15 @@ func TestChangeManager_Apply(t *testing.T) {
 			expectedSuccess: false,
 		},
 		{
+			name:            "Apply when the target may be corrupted",
+			allowed:         true,
+			corrupted:       true,
+			changeName:      "test-change",
+			targetName:      "test-target",
+			changeInput:     "test-input",
+			expectedSuccess: false,
+		},
+		{
 			name:            "Apply non-existent change",
 			allowed:         true,
 			changeName:      "non-existent",
@@ -287,7 +304,8 @@ func TestChangeManager_Apply(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cm := &ChangeManager{
-				permitted: tt.allowed,
+				permitted:      tt.allowed,
+				CorruptedState: tt.corrupted,
 				Changes: map[string]*Change{
 					"test-change": {
 						TargetName:  "test",

@@ -458,6 +458,16 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 		availableCatalogIDs = append(availableCatalogIDs, suite.CatalogId)
 	}
 
+	if v.changeManager != nil {
+		v.changeManager.logger = v.config.Logger
+		if v.changeManager.Allowed && !v.config.Invasive {
+			v.config.Logger.Warn("ChangeManager.Allow no longer permits changes; set invasive to apply them")
+		}
+	}
+
+	// corrupted halts the run: once a revert fails, no later suite may touch
+	// the target.
+	var corrupted error
 	ran := map[*EvaluationSuite]bool{}
 	for _, catalog := range v.config.Policy.ControlCatalogs {
 		matches := v.matchSuites(catalog)
@@ -496,6 +506,11 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 		}
 		v.stampEvaluationLog(suite)
 		v.Evaluation_Suites = append(v.Evaluation_Suites, suite)
+		if suite.CorruptedState {
+			corrupted = err
+			v.config.Logger.Error("skipping the remaining catalogs", "after", suite.CatalogId)
+			break
+		}
 	}
 
 	if len(v.Evaluation_Suites) == 0 {
@@ -506,14 +521,14 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 
 	if !v.config.Write {
 		// Do not write results if the user has blocked it
-		return v.finalizeBenchmark(benchmarkStart)
+		return errors.Join(corrupted, v.finalizeBenchmark(benchmarkStart))
 	}
 	err = v.WriteResults()
 	benchErr := v.finalizeBenchmark(benchmarkStart) // before exiting, append benchmark results if present
 	if err != nil {
-		return err
+		return errors.Join(corrupted, err)
 	}
-	return benchErr
+	return errors.Join(corrupted, benchErr)
 }
 
 // matchSuites resolves a policy.catalogs entry to registered suites. An exact

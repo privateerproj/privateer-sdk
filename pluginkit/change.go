@@ -3,6 +3,8 @@ package pluginkit
 
 import (
 	"fmt"
+
+	"github.com/hashicorp/go-hclog"
 )
 
 // ApplyFunc is a prepared function to apply a change.
@@ -15,12 +17,18 @@ type RevertFunc func(interface{}) error
 type ChangeManager struct {
 	// Changes is a map of change names to Change objects, so that multiple changes can be tracked and reused.
 	Changes map[string]*Change `yaml:"changes"`
-	// Allowed reports whether this run may apply changes. The SDK sets it when
-	// it attaches the change manager to a suite with invasive enabled.
+	// Allowed was the gate Apply checked.
+	//
+	// Deprecated: Apply no longer reads Allowed, and plugin code can still set
+	// it, so it does not say whether Apply will run. Use Permitted.
 	Allowed bool `yaml:"allowed,omitempty"`
-	// permitted is the gate Apply checks. Only the SDK sets it, so a plugin
-	// cannot permit its own changes when invasive is off.
+	// permitted is the gate Apply checks. Only the SDK sets it, when invasive
+	// is on. It guards against accidental changes and is not a security
+	// boundary: loaders get the config before the manager is attached, and a
+	// plugin can change the target without the manager at all.
 	permitted bool
+	// logger reports refused changes. The SDK sets it in Mobilize.
+	logger hclog.Logger
 	// CorruptedState is true if any change has failed to apply or revert, indicating that the system may be in a bad state.
 	CorruptedState bool `yaml:"bad-state,omitempty"`
 }
@@ -57,6 +65,11 @@ func (cm *ChangeManager) Allow() {
 	cm.Allowed = true
 }
 
+// Permitted reports whether Apply may run changes in this run.
+func (cm *ChangeManager) Permitted() bool {
+	return cm.permitted
+}
+
 // permit lets Apply run changes. The SDK calls it only when invasive is on.
 func (cm *ChangeManager) permit() {
 	cm.permitted = true
@@ -80,8 +93,14 @@ func (c *Change) AddFunctions(applyFunc ApplyFunc, revertFunc RevertFunc) {
 // Apply executes the prepared function for the change.
 // It will not apply the change unless the SDK permitted this change manager
 // for an invasive run, or if it has already been applied and not reverted.
+// It refuses every change once the target state may be corrupted.
 func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput any) (success bool, target any) {
 	if !cm.permitted {
+		cm.warn("change refused: invasive is off", changeName)
+		return false, nil
+	}
+	if cm.CorruptedState {
+		cm.warn("change refused: target state may be corrupted", changeName)
 		return false, nil
 	}
 	change, exists := cm.Changes[changeName]
@@ -93,6 +112,12 @@ func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput
 		cm.CorruptedState = true
 	}
 	return success, target
+}
+
+func (cm *ChangeManager) warn(msg string, changeName string) {
+	if cm.logger != nil {
+		cm.logger.Warn(msg, "change", changeName)
+	}
 }
 
 // Revert reverts a specific change by name.
