@@ -17,6 +17,7 @@ import (
 
 	"github.com/spf13/viper"
 
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 	"github.com/privateerproj/privateer-sdk/internal/oci"
 )
@@ -640,51 +641,24 @@ func TestUpdate_PruneDryRunGoesThroughUninstall(t *testing.T) {
 
 // --prune refuses to run, before installing anything, when the config pvtr
 // found cannot be read: its pins would be lost and pinned versions pruned.
-func TestUpdate_PruneRefusesWhenTheConfigDoesNotLoad(t *testing.T) {
-	dir := t.TempDir()
-	for name, path := range map[string]string{
-		"malformed": writeTestConfig(t, dir, "bad.yml", "targets: [\n"),
-		"missing":   filepath.Join(dir, "missing.yml"),
-		// Found by ReadConfig's search, which parses it as YAML and fails, so
-		// it set no pins, though it is valid TOML.
-		"found by search, not YAML": writeTestConfig(t, dir, "config.toml",
-			"[targets.a]\nplugin = \"acme/scanner\"\nversion = \"1.0.0\"\n"),
-	} {
-		t.Run(name, func(t *testing.T) {
-			_, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"))
-			if viper.GetString("config") != "" {
-				t.Fatalf("fixture set --config: %s", viper.GetString("config"))
-			}
-			hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.0.0")
-			viper.SetConfigFile(path)
-
-			_, err := runUpdate(t, hub, inst, UpdateOptions{Prune: true})
-			if err == nil || !strings.Contains(err.Error(), "--prune keeps the versions the config's targets pin") || !strings.Contains(err.Error(), path) {
-				t.Fatalf("expected --prune to be refused, got %v", err)
-			}
-			if len(inst.calls) != 0 {
-				t.Errorf("installed %v before refusing", inst.calls)
-			}
-
-			// Without --prune nothing depends on the pins, so the update runs.
-			if _, err := runUpdate(t, hub, inst, UpdateOptions{}); err != nil {
-				t.Errorf("update without --prune: %v", err)
-			}
-		})
-	}
-}
-
-// An explicit --config is read by its extension at startup, so a TOML config
-// passed that way loads, and --prune runs.
-func TestUpdate_PruneWithAnExplicitTOMLConfig(t *testing.T) {
+func TestUpdate_PruneRefusesWhenTheConfigDidNotLoad(t *testing.T) {
 	_, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"))
 	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.0.0")
-	path := writeTestConfig(t, t.TempDir(), "pvtr.toml", "[targets.a]\nplugin = \"acme/other\"\n")
-	viper.Set("config", path)
-	viper.SetConfigFile(path)
+	loadErr := errors.New("yaml: bad config")
+	configload.Record(loadErr)
+	t.Cleanup(func() { configload.Record(nil) })
 
-	if _, err := runUpdate(t, hub, inst, UpdateOptions{Prune: true}); err != nil {
-		t.Errorf("update --prune with --config %s: %v", path, err)
+	_, err := runUpdate(t, hub, inst, UpdateOptions{Prune: true})
+	if !errors.Is(err, loadErr) || !strings.Contains(err.Error(), "--prune keeps the versions the config's targets pin") {
+		t.Fatalf("expected --prune to be refused, got %v", err)
+	}
+	if len(inst.calls) != 0 {
+		t.Errorf("installed %v before refusing", inst.calls)
+	}
+
+	// Without --prune nothing depends on the pins, so the update runs.
+	if _, err := runUpdate(t, hub, inst, UpdateOptions{}); err != nil {
+		t.Errorf("update without --prune: %v", err)
 	}
 }
 
@@ -698,15 +672,6 @@ func TestUpdate_PruneWithoutAConfig(t *testing.T) {
 	if _, err := runUpdate(t, hub, inst, UpdateOptions{Prune: true}); err != nil {
 		t.Errorf("update --prune without a config: %v", err)
 	}
-}
-
-func writeTestConfig(t *testing.T, dir, name, content string) string {
-	t.Helper()
-	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-	return path
 }
 
 // With --json, install's progress is not printed, but its security warnings

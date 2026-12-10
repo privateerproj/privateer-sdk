@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 	"github.com/privateerproj/privateer-sdk/internal/oci"
 )
@@ -153,7 +154,7 @@ func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) err
 	if opts.Prune {
 		// ReadConfig only logs a config it cannot read, which would leave no
 		// pins and let --prune remove versions a target pins.
-		if err := activeConfigError(); err != nil {
+		if err := configload.Err(); err != nil {
 			return fmt.Errorf("--prune keeps the versions the config's targets pin, but the config %s could not be read: %w; fix it, or run without --prune", viper.ConfigFileUsed(), err)
 		}
 	}
@@ -272,29 +273,6 @@ func installRecorded(name, version string) error {
 		}
 	}
 	return fmt.Errorf("install finished, but plugins.json in %s records no %s@%s; old versions were left in place", binDir, name, version)
-}
-
-// activeConfigError re-reads the config file pvtr loaded at startup and
-// returns why it cannot be read, or nil when it can or when none was found.
-// command.ReadConfig only logs a missing or malformed file and carries on.
-//
-// It parses the file the way the startup read did. Without --config,
-// ReadConfig searches for config.<ext> across every extension viper knows but
-// parses whatever it finds as YAML, so a stray ./config.toml fails there and
-// leaves no pins. Parsed by its extension here, that file would load, and
-// --prune would remove versions the real config pins.
-func activeConfigError() error {
-	path := viper.ConfigFileUsed()
-	if path == "" {
-		return nil
-	}
-	v := viper.New()
-	v.SetConfigFile(path)
-	if viper.GetString("config") == "" {
-		// ReadConfig's search parses whatever file it finds as YAML.
-		v.SetConfigType("yml")
-	}
-	return v.ReadInConfig()
 }
 
 // installWarnings returns the "Warning: " lines of install's progress output,
