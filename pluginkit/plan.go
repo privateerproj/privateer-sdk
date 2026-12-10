@@ -162,3 +162,77 @@ func (e *EvaluationSuite) planCatalog(requested string, configured []string) Cat
 	}
 	return p
 }
+
+// Plan works out what Mobilize would evaluate for the configured target,
+// without running a loader, a step or a change. It reads the config, loads
+// the declared catalogs, resolves imports and matches the requested
+// catalogs as Mobilize does, and plans each requirement of every catalog
+// the run would evaluate.
+//
+// When Mobilize would stop before evaluating anything, Plan returns the same
+// error, and the plan holds what it found up to that point, with the error
+// in Plan.Error. A configured applicability that matches no requirement of a
+// requested catalog is such an error, but the plan still lists every
+// requirement, so it shows what the catalog does apply to.
+func (v *EvaluationOrchestrator) Plan() (Plan, error) {
+	v.setupConfig()
+	p := Plan{
+		Plugin:        v.PluginName,
+		PluginVersion: v.PluginVersion,
+		Target:        v.config.ServiceName,
+		Applicability: v.config.Policy.Applicability,
+		Requested:     v.config.Policy.ControlCatalogs,
+		Catalogs:      []CatalogPlan{},
+	}
+	fail := func(err error) (Plan, error) {
+		p.Error = err.Error()
+		return p, err
+	}
+	if v.config.Error != nil {
+		return fail(BAD_CONFIG(v.config.Error, "mob10"))
+	}
+	if len(v.config.Policy.ControlCatalogs) == 0 {
+		return fail(BAD_CONFIG(v.config.Error, "mob20"))
+	}
+	if err := v.loadDeclaredCatalogs(); err != nil {
+		return fail(err)
+	}
+	for _, suite := range v.possibleSuites {
+		v.resolveImports(suite)
+	}
+	if len(v.possibleSuites) == 0 {
+		return fail(NO_EVALUATION_SUITES("mob50"))
+	}
+
+	resolved, available := v.resolveCatalogs()
+	p.Available = available
+	var planned []*EvaluationSuite
+	var requestedBy []string
+	for _, r := range resolved {
+		switch r.problem {
+		case "":
+			planned = append(planned, r.suite)
+			requestedBy = append(requestedBy, r.requested)
+		case catalogDuplicate:
+			p.Skipped = append(p.Skipped, SkippedCatalog{Requested: r.requested, Reason: r.problem, Matches: []string{r.suite.CatalogId}})
+		default:
+			p.Skipped = append(p.Skipped, SkippedCatalog{Requested: r.requested, Reason: r.problem, Matches: r.matched})
+		}
+	}
+	if len(planned) == 0 {
+		return fail(NO_MATCHING_CATALOGS(v.config.Policy.ControlCatalogs, available, "mob60"))
+	}
+
+	for i, suite := range planned {
+		p.Catalogs = append(p.Catalogs, suite.planCatalog(requestedBy[i], v.config.Policy.Applicability))
+	}
+	// Mobilize stops on these before it runs a step; the plan still shows
+	// the requirements, which say what the catalogs apply to.
+	if err := v.checkApplicability(planned); err != nil {
+		return fail(err)
+	}
+	if v.PluginName == "" || v.config.ServiceName == "" {
+		return fail(EVALUATION_ORCHESTRATOR_NAMES_NOT_SET(v.config.ServiceName, v.PluginName, "mob40"))
+	}
+	return p, nil
+}
