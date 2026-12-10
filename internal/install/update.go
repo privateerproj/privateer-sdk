@@ -292,6 +292,10 @@ func activeConfigError() error {
 	v.SetConfigFile(path)
 	if viper.GetString("config") == "" {
 		// ReadConfig's search parses whatever file it finds as YAML.
+	v := viper.New()
+	v.SetConfigFile(path)
+	if viper.GetString("config") == "" {
+		// ReadConfig's search parses whatever file it finds as YAML.
 		v.SetConfigType("yml")
 	}
 	return v.ReadInConfig()
