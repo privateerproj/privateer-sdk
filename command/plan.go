@@ -7,6 +7,10 @@ import (
 	"strings"
 	"time"
 
+	hclog "github.com/hashicorp/go-hclog"
+	"github.com/spf13/viper"
+
+	"github.com/privateerproj/privateer-sdk/config"
 	"github.com/privateerproj/privateer-sdk/pluginkit"
 )
 
@@ -100,4 +104,31 @@ func lastLines(s string, n int) string {
 		lines = lines[len(lines)-n:]
 	}
 	return strings.Join(lines, "; ")
+}
+
+// PlanTargets plans every target pvtr run would run: the requested
+// targets, or only the one config.TargetName names, chosen and checked by
+// the same planRun as Run, so a missing plugin stops it the same way. It
+// plans the targets one at a time and returns their plans in config order.
+// The exit code is TestPass when every target has a plan its run would carry
+// out, and BadUsage when a run would stop or a plugin gave no plan.
+func PlanTargets(logger hclog.Logger, getPlugins func() []*PluginPkg) (plans []TargetPlan, exitCode int) {
+	toRun, earlyExit, errMsg := planRun(getPlugins(), config.TargetName())
+	switch earlyExit {
+	case NoTests:
+		logger.Error(fmt.Sprintf("no plugins were requested in config %q: define at least one target with a plugin under 'targets'", viper.ConfigFileUsed()))
+		return nil, NoTests
+	case BadUsage:
+		logger.Error(errMsg)
+		return nil, BadUsage
+	}
+	exitCode = TestPass
+	for _, pluginPkg := range toRun {
+		tp := planOne(pluginPkg)
+		if tp.Error != "" || (tp.Plan != nil && tp.Plan.Error != "") {
+			exitCode = BadUsage
+		}
+		plans = append(plans, tp)
+	}
+	return plans, exitCode
 }

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	hclog "github.com/hashicorp/go-hclog"
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/pluginkit"
@@ -136,4 +137,74 @@ func TestPlanOne_PluginWithoutPlan(t *testing.T) {
 	if tp.Plan != nil || !strings.Contains(tp.Error, "its plugin has no plan subcommand") {
 		t.Errorf("target plan = %+v", tp)
 	}
+}
+
+func TestPlanTargets(t *testing.T) {
+	r := planProcessRun(t, processPlugin,
+		processTarget{name: "first", mode: processPlugin, vars: outcome("pass")},
+		processTarget{name: "second", mode: processPlugin, vars: outcome("fail")},
+	)
+	plans, code := PlanTargets(hclogFor(r), func() []*PluginPkg { return r.pkgs })
+	if code != TestPass || len(plans) != 2 {
+		t.Fatalf("exit %d, %d plans: %+v", code, len(plans), plans)
+	}
+	if plans[0].Target != "first" || plans[1].Target != "second" || plans[0].Plan == nil || plans[1].Plan == nil {
+		t.Errorf("plans = %+v", plans)
+	}
+}
+
+func TestPlanTargets_OneTarget(t *testing.T) {
+	r := planProcessRun(t, processPlugin,
+		processTarget{name: "first", mode: processPlugin, vars: outcome("pass")},
+		processTarget{name: "second", mode: processPlugin, vars: outcome("pass")},
+	)
+	viper.Set("target", "SECOND")
+	plans, code := PlanTargets(hclogFor(r), func() []*PluginPkg { return r.pkgs })
+	if code != TestPass || len(plans) != 1 || plans[0].Target != "second" {
+		t.Errorf("exit %d, plans %+v", code, plans)
+	}
+}
+
+func TestPlanTargets_StopsAsRunStops(t *testing.T) {
+	t.Run("an unknown target", func(t *testing.T) {
+		r := planProcessRun(t, processPlugin, processTarget{name: "first", mode: processPlugin})
+		viper.Set("target", "nope")
+		plans, code := PlanTargets(hclogFor(r), func() []*PluginPkg { return r.pkgs })
+		if code != BadUsage || plans != nil || !strings.Contains(r.log.String(), `target "nope" is not defined`) {
+			t.Errorf("exit %d, plans %v, log:\n%s", code, plans, r.log.String())
+		}
+	})
+	t.Run("a plugin not installed", func(t *testing.T) {
+		r := planProcessRun(t, processPlugin, processTarget{name: "first", mode: processPlugin})
+		r.pkgs[0].Installed = false
+		plans, code := PlanTargets(hclogFor(r), func() []*PluginPkg { return r.pkgs })
+		if code != BadUsage || plans != nil || !strings.Contains(r.log.String(), "not installed") {
+			t.Errorf("exit %d, plans %v, log:\n%s", code, plans, r.log.String())
+		}
+	})
+	t.Run("nothing requested", func(t *testing.T) {
+		r := planProcessRun(t, processPlugin)
+		if plans, code := PlanTargets(hclogFor(r), func() []*PluginPkg { return nil }); code != NoTests || plans != nil {
+			t.Errorf("exit %d, plans %v", code, plans)
+		}
+	})
+}
+
+// A target whose run would stop, or whose plugin gives no plan, makes the
+// exit BadUsage; the other targets are still planned.
+func TestPlanTargets_ExitCode(t *testing.T) {
+	r := planProcessRun(t, processPlugin,
+		processTarget{name: "fine", mode: processPlugin, vars: outcome("pass")},
+		processTarget{name: "stops", mode: processPlugin, vars: outcome("pass")},
+	)
+	setFileApplicability(t, "stops", "maturity-9")
+	plans, code := PlanTargets(hclogFor(r), func() []*PluginPkg { return r.pkgs })
+	if code != BadUsage || len(plans) != 2 || plans[0].Plan.Error != "" || plans[1].Plan.Error == "" {
+		t.Errorf("exit %d, plans %+v", code, plans)
+	}
+}
+
+// hclogFor returns a logger writing to the run's log.
+func hclogFor(r *processRun) hclog.Logger {
+	return hclog.New(&hclog.LoggerOptions{Output: &r.log, Level: hclog.Error})
 }
