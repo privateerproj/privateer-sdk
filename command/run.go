@@ -188,6 +188,12 @@ func Run(logger hclog.Logger, getPlugins func() []*PluginPkg) (exitCode int) {
 		logger.Error(errMsg)
 		return BadUsage
 	}
+	// Read every timeout before any plugin starts, so a malformed one stops
+	// the run instead of surfacing after earlier plugins ran.
+	if err := setTimeouts(toRun); err != nil {
+		logger.Error(err.Error())
+		return BadUsage
+	}
 
 	// runParallel and runSequential are mock tested with runFunc
 	// as a param, so we need to wrap runOne here to use it for real.
@@ -259,6 +265,25 @@ func runParallel(toRun []*PluginPkg, limit int, run runFunc) (exitCode int) {
 	return exitCode
 }
 
+// setTimeouts sets each plugin's Timeout from its target's config, and
+// reports every malformed timeout at once.
+func setTimeouts(toRun []*PluginPkg) error {
+	var errs []string
+	for _, pluginPkg := range toRun {
+		timeout, err := config.GetServiceTimeout(pluginPkg.ServiceTarget)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("target %s: %s", pluginPkg.ServiceTarget, err))
+			continue
+		}
+		pluginPkg.Timeout = timeout
+	}
+	if len(errs) > 0 {
+		sort.Strings(errs)
+		return errors.New("bad timeout: " + strings.Join(errs, "; "))
+	}
+	return nil
+}
+
 // runFunc executes one plugin end to end. runOne is the only production
 // implementation; this is a parameter so the sequencing and pooling can
 // be mock tested without spawning plugin subprocesses.
@@ -292,7 +317,10 @@ func runOne(logger hclog.Logger, num int, pluginPkg *PluginPkg) (code int, fatal
 	plugin := rawPlugin.(shared.Pluginer)
 	logger.Trace(fmt.Sprintf("Starting Plugin %v: %s", num, pluginPkg.Name))
 
-	pluginExitCode, response := plugin.Start()
+	pluginExitCode, response, timedOut := shared.StartWithin(plugin.Start, pluginPkg.Timeout, client.Kill)
+	if timedOut {
+		logger.Error(fmt.Sprintf("plugin for %s %s", serviceName, response))
+	}
 	pluginExitCode = settleStart(logger, pluginPkg, pluginExitCode, response)
 	pluginPkg.closeClient(serviceName, client, logger)
 	return pluginExitCode, false

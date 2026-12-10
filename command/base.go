@@ -67,6 +67,11 @@ func SetRunFlags(cmd *cobra.Command) {
 	// carrying this flag simply ignores it.
 	cmd.PersistentFlags().Int("concurrency", 1, "Max plugins to run in parallel; 0 means one per CPU; capped at 100 or the CPU count, whichever is larger; must not be negative")
 	_ = viper.BindPFlag("concurrency", cmd.PersistentFlags().Lookup("concurrency"))
+
+	// Also only meaningful to harnesses: pvtr run stops a plugin that runs
+	// longer than this.
+	cmd.PersistentFlags().String("timeout", "", "Stop a plugin that runs longer than this Go duration, such as 30m; 0 or empty means no limit; a target's own timeout in the config wins")
+	_ = viper.BindPFlag("timeout", cmd.PersistentFlags().Lookup("timeout"))
 }
 
 // ReadConfig reads the configuration file. If --config is explicitly provided,
