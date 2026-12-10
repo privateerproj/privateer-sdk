@@ -70,18 +70,21 @@ func walkVerifiedCatalog(ctx context.Context, fetched *oci.FetchedIndex, signerI
 	if err := checkDigest(layer.Digest, data, "catalog layer"); err != nil {
 		return nil, err
 	}
-	// Bind the verified bytes to the requested coordinate, as the plugin walk
-	// does with its config blob. A grc.store catalog coordinate is
+	// Bind the verified bytes to the requested coordinate and version, as the
+	// plugin walk does with its config blob. A grc.store catalog coordinate is
 	// <author>/<slug(metadata.id)> (e.g. metadata.id CCC.ObjStor.CN publishes
 	// as finos-ccc/ccc.objstor.cn), so a validly signed catalog for some other
-	// id must not install under this one, whether or not the hub recorded a
-	// manifest digest to cross-check.
+	// id or version must not install under this one, whether or not the hub
+	// recorded a manifest digest to cross-check.
 	parsed, err := pluginkit.ParseCatalog(data)
 	if err != nil {
 		return nil, fmt.Errorf("%w: parse catalog layer: %v", ErrMalformedCatalog, err)
 	}
 	if _, wantId, _ := strings.Cut(fetched.Coordinate, "/"); slug.Slugify(parsed.Metadata.Id) != wantId {
 		return nil, fmt.Errorf("%w: catalog metadata id %q != requested coordinate %q", ErrMalformedCatalog, parsed.Metadata.Id, fetched.Coordinate)
+	}
+	if parsed.Metadata.Version != fetched.Version {
+		return nil, fmt.Errorf("%w: catalog metadata version %q != requested tag %q", ErrMalformedCatalog, parsed.Metadata.Version, fetched.Version)
 	}
 	return &VerifiedCatalog{SignerIdentity: signerIdentity, YAML: data, Catalog: parsed}, nil
 }

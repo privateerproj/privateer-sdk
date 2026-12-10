@@ -136,6 +136,30 @@ func TestFetcher_NotFoundBeforeVerifier(t *testing.T) {
 	}
 }
 
+// A hub that answers for a different catalog than requested stops Fetch before
+// any registry pull or verification.
+func TestFetcher_CoordinateMismatchStopsBeforePull(t *testing.T) {
+	// pinHub always responds as openssf/osps-baseline.
+	pinHub(t, "keyless:https://issuer#wf")
+	pulled := false
+	f := NewFetcher(&bytes.Buffer{}, oci.NewClient(), nil).WithBinariesDir(t.TempDir())
+	f.pull = func(_ context.Context, _, _ string, _ oci.PullOptions) (*oci.FetchedIndex, error) {
+		pulled = true
+		return nil, errors.New("should not pull on coordinate mismatch")
+	}
+
+	_, err := f.Fetch(context.Background(), pluginkit.CatalogCoordinate{Namespace: "acme", ID: "other-catalog", Version: "v1"})
+	if !errors.Is(err, oci.ErrCoordinateMismatch) {
+		t.Fatalf("got %v, want ErrCoordinateMismatch", err)
+	}
+	if pulled {
+		t.Error("must not pull when the hub answered for a different catalog")
+	}
+	if f.verifier != nil {
+		t.Error("verifier was built for a mismatched catalog lookup")
+	}
+}
+
 // A versionless coordinate is rejected before any hub call, so nothing can
 // resolve to "whatever is latest today" and write a cache file Mobilize (which
 // reads <version>.yaml) would never load.

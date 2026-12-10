@@ -24,6 +24,9 @@ type CatalogRelease struct {
 	ManifestDigest string `json:"manifest_digest"`
 }
 
+// Coordinate returns "<namespace>/<catalog_id>".
+func (d *CatalogDetail) Coordinate() string { return d.Namespace + "/" + d.CatalogID }
+
 // ErrCatalogNotFound is returned when the hub has no such catalog, or no such
 // version of it.
 var ErrCatalogNotFound = errors.New("catalog not found on grc.store")
@@ -39,16 +42,26 @@ func (d *CatalogDetail) Release(version string) (*CatalogRelease, error) {
 			return &d.Releases[i], nil
 		}
 	}
-	return nil, fmt.Errorf("%w: %s/%s has no version %q (latest is %s)", ErrCatalogNotFound, d.Namespace, d.CatalogID, version, d.LatestVersion)
+	return nil, fmt.Errorf("%w: %q has no version %q (latest is %q)", ErrCatalogNotFound, d.Coordinate(), version, d.LatestVersion)
 }
 
 // GetCatalogDetails fetches GET /v1/catalogs/<ns>/<id> from the configured hub
 // (anonymous). A 404 yields ErrCatalogNotFound.
+//
+// Callers use the returned SignerIdentity to seed the local catalog TOFU pin
+// and cross-check ManifestDigest, so a record for any coordinate other than
+// the one requested is rejected with ErrCoordinateMismatch. The hub matches
+// coordinates exactly, so an honest answer always echoes the request.
 func (c *Client) GetCatalogDetails(ctx context.Context, namespace, catalogID string) (*CatalogDetail, error) {
 	var d CatalogDetail
 	notFound := fmt.Errorf("%w: %s/%s", ErrCatalogNotFound, namespace, catalogID)
 	if err := c.getJSONOr404(ctx, fmt.Sprintf("/v1/catalogs/%s/%s", namespace, catalogID), &d, notFound); err != nil {
 		return nil, err
+	}
+	if d.Namespace != namespace || d.CatalogID != catalogID {
+		// The hub URL is configurable, so its values are quoted before they
+		// reach a terminal.
+		return nil, fmt.Errorf("%w: requested %s/%s, got %q", ErrCoordinateMismatch, namespace, catalogID, d.Coordinate())
 	}
 	return &d, nil
 }

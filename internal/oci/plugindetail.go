@@ -75,9 +75,9 @@ func (c *Client) getJSONOr404(ctx context.Context, path string, dst any, notFoun
 	return err
 }
 
-// ErrCoordinateMismatch is returned when the hub answers a plugin lookup with
-// a record for a different coordinate than the one requested.
-var ErrCoordinateMismatch = errors.New("grc.store answered for a different plugin")
+// ErrCoordinateMismatch is returned when the hub answers a plugin or catalog
+// lookup with a record for a different coordinate than the one requested.
+var ErrCoordinateMismatch = errors.New("grc.store answered for a different coordinate")
 
 // GetPluginDetails fetches GET /v1/plugins/<ns>/<id> from the configured hub
 // (anonymous). A 404 yields ErrPluginNotFound (a clear "no such plugin").
