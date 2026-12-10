@@ -27,18 +27,25 @@ func parseCoordinate(arg string) (namespace, pluginId, version string, err error
 		err = fmt.Errorf("%q is not a grc.store coordinate — use <namespace>/<plugin_id> (e.g. ossf/pvtr-github-repo)", coord)
 		return
 	}
+	err = checkCoordinate(namespace, pluginId)
+	return
+}
+
+// checkCoordinate applies the rules a grc.store coordinate must meet: the
+// namespace and plugin id are each a valid name segment, and the namespace is
+// not reserved. parseCoordinate applies them to what the user types, and
+// search to the coordinates the hub lists.
+func checkCoordinate(namespace, pluginId string) error {
 	if !validNameSegmentRegex.MatchString(namespace) {
-		err = fmt.Errorf("invalid namespace %q", namespace)
-		return
+		return fmt.Errorf("invalid namespace %q", namespace)
 	}
-	if err = checkReservedNamespace(namespace); err != nil {
-		return
+	if err := checkReservedNamespace(namespace); err != nil {
+		return err
 	}
 	if !validNameSegmentRegex.MatchString(pluginId) {
-		err = fmt.Errorf("invalid plugin id %q", pluginId)
-		return
+		return fmt.Errorf("invalid plugin id %q", pluginId)
 	}
-	return
+	return nil
 }
 
 // checkReservedNamespace rejects the namespaces that name shared install

@@ -2,11 +2,14 @@ package manifest
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 )
 
 // TestSave_OmitsEmptyGRCStoreFields guards the omitempty contract: saving a
@@ -448,6 +451,19 @@ func TestDigestFileMatchesDigestBytes(t *testing.T) {
 	}
 	if want := DigestBytes([]byte("hello")); got != want {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestDigestReader(t *testing.T) {
+	got, err := DigestReader(strings.NewReader("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := DigestBytes([]byte("hello")); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if _, err := DigestReader(iotest.ErrReader(errors.New("disk gone"))); err == nil || err.Error() != "disk gone" {
+		t.Errorf("expected the read error back, got %v", err)
 	}
 }
 

@@ -74,8 +74,15 @@ func DigestFile(path string) (string, error) {
 		return "", err
 	}
 	defer func() { _ = f.Close() }()
+	return DigestReader(f)
+}
+
+// DigestReader streams r through sha256 and returns its "sha256:<hex>"
+// digest. DigestFile and any caller that opens the file its own way (verify
+// opens it inside binaries-path) share it, so every binary is hashed the same.
+func DigestReader(r io.Reader) (string, error) {
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, r); err != nil {
 		return "", err
 	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
