@@ -231,8 +231,8 @@ func (m *Manifest) FindVersion(name, version string) *Plugin {
 // Latest returns the highest installed version of a plugin by name, or nil if
 // none is installed. Versions are compared as semver (a leading "v" is supplied
 // since manifests store bare versions like "1.4.0"); entries whose versions are
-// not valid semver (e.g. local installs at version "local") fall back to lexical
-// comparison.
+// not valid semver (e.g. local installs at version "local") rank above every
+// semver version and compare lexically among themselves (see CompareVersions).
 func (m *Manifest) Latest(name string) *Plugin {
 	var best *Plugin
 	for k := range m.Plugins {
@@ -296,13 +296,22 @@ func (m *Manifest) FindByBinary(entrypoint string) []Plugin {
 	return out
 }
 
-// CompareVersions orders two version strings, with or without a leading "v",
-// preferring semver and falling back to lexical order for non-semver values.
-// It is the one version ordering used for installed plugins.
+// CompareVersions orders two version strings, with or without a leading "v".
+// Semver versions compare as semver and sort before every non-semver version
+// (such as "local"), which compare lexically among themselves. Keeping the two
+// groups apart makes this a total order, so sorts and Latest do not depend on
+// map iteration order. It is the one version ordering used for installed
+// plugins.
 func CompareVersions(a, b string) int {
 	av, bv := semverize(a), semverize(b)
-	if semver.IsValid(av) && semver.IsValid(bv) {
+	aValid, bValid := semver.IsValid(av), semver.IsValid(bv)
+	switch {
+	case aValid && bValid:
 		return semver.Compare(av, bv)
+	case aValid:
+		return -1
+	case bValid:
+		return 1
 	}
 	return strings.Compare(a, b)
 }

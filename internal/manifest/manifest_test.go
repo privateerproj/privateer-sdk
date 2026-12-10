@@ -344,6 +344,58 @@ func TestLatest(t *testing.T) {
 	}
 }
 
+func TestCompareVersions(t *testing.T) {
+	tests := []struct {
+		a, b string
+		want int
+	}{
+		{"1.10.0", "1.9.0", 1},
+		{"v1.2.0", "1.2.0", 0},
+		{"1.0.0", "local", -1},
+		{"v1.0.0", "local", -1},
+		{"local", "local", 0},
+		{"2-bad", "10.0.0", 1},
+		{"2-bad", "local", -1},
+	}
+	for _, tt := range tests {
+		if got := CompareVersions(tt.a, tt.b); got != tt.want {
+			t.Errorf("CompareVersions(%q, %q) = %d, want %d", tt.a, tt.b, got, tt.want)
+		}
+		if got := CompareVersions(tt.b, tt.a); got != -tt.want {
+			t.Errorf("CompareVersions(%q, %q) = %d, want %d", tt.b, tt.a, got, -tt.want)
+		}
+	}
+}
+
+// TestCompareVersionsTransitive checks the case from #459: semver and lexical
+// order used to disagree, so 10.0.0 > 9.0.0 > 2-bad > 10.0.0 formed a cycle.
+func TestCompareVersionsTransitive(t *testing.T) {
+	versions := []string{"10.0.0", "9.0.0", "2-bad", "v1.0.0", "local", "1.10.0", "0.9.0-rc1"}
+	for _, a := range versions {
+		for _, b := range versions {
+			for _, c := range versions {
+				if CompareVersions(a, b) < 0 && CompareVersions(b, c) < 0 && CompareVersions(a, c) >= 0 {
+					t.Errorf("not transitive: %q < %q < %q but CompareVersions(%q, %q) = %d",
+						a, b, c, a, c, CompareVersions(a, c))
+				}
+			}
+		}
+	}
+}
+
+func TestLatest_MixedVersionKinds(t *testing.T) {
+	// Added in every order, the result must not depend on map iteration.
+	for range 20 {
+		m := &Manifest{}
+		for _, v := range []string{"10.0.0", "9.0.0", "2-bad"} {
+			m.Add(Plugin{Name: "x/y", Version: v, BinaryPath: v})
+		}
+		if got := m.Latest("x/y"); got == nil || got.Version != "2-bad" {
+			t.Fatalf("expected the non-semver entry to rank highest, got %+v", got)
+		}
+	}
+}
+
 func TestFindVersion(t *testing.T) {
 	m := &Manifest{}
 	m.Add(Plugin{Name: "ossf/pvtr-scanner", Version: "1.0.0", BinaryPath: "ossf/pvtr-scanner/1.0.0/pvtr-scanner"})
