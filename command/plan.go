@@ -172,3 +172,15 @@ func pluralTargets(n int) string {
 	}
 	return fmt.Sprintf("%d targets", n)
 }
+
+// WriteTargetPlansJSON writes the target plans as an indented JSON array,
+// for scripts. No targets is an empty array, not null.
+func WriteTargetPlansJSON(w io.Writer, plans []TargetPlan) error {
+	if plans == nil {
+		plans = []TargetPlan{}
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false)
+	return enc.Encode(plans)
+}

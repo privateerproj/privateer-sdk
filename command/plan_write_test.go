@@ -2,6 +2,7 @@ package command
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -69,5 +70,32 @@ func TestWriteTargetPlansText_WriteError(t *testing.T) {
 		if err := WriteTargetPlansText(&failAfter{n: n}, targetPlans()); err == nil {
 			t.Errorf("no error when the writer fails after %d writes", n)
 		}
+	}
+}
+
+func TestWriteTargetPlansJSON(t *testing.T) {
+	var buf bytes.Buffer
+	if err := WriteTargetPlansJSON(&buf, targetPlans()); err != nil {
+		t.Fatal(err)
+	}
+	var back []TargetPlan
+	if err := json.Unmarshal(buf.Bytes(), &back); err != nil {
+		t.Fatalf("not JSON: %v\n%s", err, buf.String())
+	}
+	if len(back) != 3 || back[1].Error == "" || back[1].Plan != nil || back[2].Plan.Catalogs[0].Requirements[0].Status != pluginkit.PlanInvalid {
+		t.Errorf("round trip = %+v", back)
+	}
+	if !strings.Contains(buf.String(), "\n  {\n    \"target\": \"a\",\n    \"plugin\": \"ns/p\",\n    \"plan\": {") {
+		t.Errorf("want indented JSON with target, plugin, plan:\n%s", buf.String())
+	}
+}
+
+func TestWriteTargetPlansJSON_NoTargets(t *testing.T) {
+	var buf bytes.Buffer
+	if err := WriteTargetPlansJSON(&buf, nil); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != "[]\n" {
+		t.Errorf("no targets = %q, want []", buf.String())
 	}
 }
