@@ -127,3 +127,13 @@ func TestPlanFailure(t *testing.T) {
 		}
 	}
 }
+
+// A plugin built before plan existed rejects the subcommand; the target plan
+// says so plainly.
+func TestPlanOne_PluginWithoutPlan(t *testing.T) {
+	r := planProcessRun(t, oldPlugin, processTarget{name: "svc", mode: oldPlugin})
+	tp := planOne(r.pkgs[0])
+	if tp.Plan != nil || !strings.Contains(tp.Error, "its plugin has no plan subcommand") {
+		t.Errorf("target plan = %+v", tp)
+	}
+}

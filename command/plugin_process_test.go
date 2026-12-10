@@ -49,6 +49,8 @@ const (
 	rawPlugin = "raw"
 	// crashPlugin exits before the handshake.
 	crashPlugin = "crash"
+	// oldPlugin has the subcommands of a plugin built before plan existed.
+	oldPlugin = "old"
 
 	processCatalog = "process-catalog"
 )
@@ -138,6 +140,16 @@ func servePluginProcess(mode string) int {
 	case crashPlugin:
 		fmt.Fprintln(os.Stderr, "crash plugin exiting before the handshake")
 		return 2
+	case oldPlugin:
+		cmd := runCommand("old-plugin")
+		cmd.AddCommand(debugCommand(), versionCommand("0.1.0", "abc", "then"))
+		SetBase(cmd)
+		SetRunFlags(cmd)
+		cmd.SetArgs(os.Args[1:])
+		if err := cmd.Execute(); err != nil {
+			return BadUsage
+		}
+		return TestPass
 	}
 	fmt.Fprintf(os.Stderr, "unknown %s %q\n", pluginProcessEnv, mode)
 	return BadUsage

@@ -41,6 +41,10 @@ func planOne(pluginPkg *PluginPkg) TargetPlan {
 
 	var plan pluginkit.Plan
 	if err := json.Unmarshal(stdout.Bytes(), &plan); err != nil {
+		if strings.Contains(stderr.String(), `unknown command "`+PlanCommand+`"`) {
+			tp.Error = "its plugin has no plan subcommand; it was built with a privateer-sdk release from before plan, so rebuild it with a newer one"
+			return tp
+		}
 		tp.Error = planFailure(runErr, stderr.String())
 		return tp
 	}
