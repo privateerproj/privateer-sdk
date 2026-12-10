@@ -116,3 +116,14 @@ func TestPlanCatalog_BenchmarkKeepsStepNames(t *testing.T) {
 		t.Errorf("status = %s", p.Requirements[0].Status)
 	}
 }
+
+func TestPlanCatalog_RequirementText(t *testing.T) {
+	p := planCatalogSuite(map[string][]gemara.AssessmentStep{"C01.TR01": {step_Pass}}).planCatalog("cat", []string{"a"})
+	var texts []string
+	for _, r := range p.Requirements {
+		texts = append(texts, r.Requirement+"="+r.Text)
+	}
+	if strings.Join(texts, " ") != "C01.TR01=one C01.TR02=two C02.TR01=three" {
+		t.Errorf("texts = %v", texts)
+	}
+}

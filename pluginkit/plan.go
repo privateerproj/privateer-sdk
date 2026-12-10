@@ -45,9 +45,11 @@ type CatalogPlan struct {
 
 // RequirementPlan is what the run would do with one requirement.
 type RequirementPlan struct {
-	Control       string   `json:"control"`
-	ControlTitle  string   `json:"control-title,omitempty"`
-	Requirement   string   `json:"requirement"`
+	Control      string `json:"control"`
+	ControlTitle string `json:"control-title,omitempty"`
+	Requirement  string `json:"requirement"`
+	// Text is the requirement's text in the catalog.
+	Text          string   `json:"text,omitempty"`
 	Applicability []string `json:"applicability"`
 	// Status is one of the Plan* statuses.
 	Status string `json:"status"`
@@ -151,10 +153,17 @@ func (e *EvaluationSuite) planCatalog(requested string, configured []string) Cat
 		p.Error = EVAL_SUITE_CRASHED("ev40").Error()
 		return p
 	}
+	texts := map[string]string{}
+	for _, control := range e.catalog.Controls {
+		for _, requirement := range control.AssessmentRequirements {
+			texts[requirement.Id] = requirement.Text
+		}
+	}
 	for _, evaluation := range evalLog.Evaluations {
 		for _, assessment := range evaluation.AssessmentLogs {
 			id := assessment.Requirement.EntryId
 			plan := planRequirement(evaluation, assessment, e.invalid[id], configured)
+			plan.Text = texts[id]
 			// In benchmark mode the evaluation log holds timing wrappers;
 			// name the steps the plugin registered.
 			plan.Steps = stepNames(e.steps[id])
