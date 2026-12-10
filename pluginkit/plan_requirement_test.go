@@ -87,3 +87,52 @@ func TestAppliesTo(t *testing.T) {
 		}
 	}
 }
+
+// FuzzPlanRequirement checks planRequirement against what gemara's
+// ControlEvaluation.Evaluate does with the same assessment: a requirement
+// planned to run has its steps run, and any other gets the planned result
+// with no step run. The fuzzer picks the requirement's and the run's
+// applicability from four values, any value as free text, and whether the
+// steps are missing, nil or present.
+func FuzzPlanRequirement(f *testing.F) {
+	for _, seed := range []struct {
+		reqMask, cfgMask, steps uint8
+		extra                   string
+	}{{1, 1, 2, ""}, {1, 2, 2, ""}, {3, 0, 0, ""}, {0, 1, 2, ""}, {2, 2, 1, "x"}, {8, 8, 2, " a "}} {
+		f.Add(seed.reqMask, seed.cfgMask, seed.steps, seed.extra)
+	}
+	f.Fuzz(func(t *testing.T, reqMask, cfgMask, stepsKind uint8, extra string) {
+		values := []string{"a", "b", "c", extra}
+		pick := func(mask uint8) []string {
+			var out []string
+			for i, v := range values {
+				if mask&(1<<i) != 0 {
+					out = append(out, v)
+				}
+			}
+			return out
+		}
+		var steps []gemara.AssessmentStep
+		switch stepsKind % 3 {
+		case 1:
+			steps = []gemara.AssessmentStep{step_Pass, nil}
+		case 2:
+			steps = []gemara.AssessmentStep{step_Pass}
+		}
+		configured := pick(cfgMask)
+		assessment := planAssessment(pick(reqMask), steps...)
+		plan := planRequirement(planControl, assessment, "", configured)
+
+		evaluation := &gemara.ControlEvaluation{Control: planControl.Control, AssessmentLogs: []*gemara.AssessmentLog{assessment}}
+		evaluation.Evaluate(nil, configured)
+		if plan.Status == PlanRuns {
+			if assessment.StepsExecuted == 0 {
+				t.Fatalf("planned to run, but no step ran: %+v", assessment)
+			}
+			return
+		}
+		if assessment.StepsExecuted != 0 || assessment.Result.String() != plan.Result {
+			t.Fatalf("planned %s (%s), Evaluate gave %v with %d steps run", plan.Status, plan.Result, assessment.Result, assessment.StepsExecuted)
+		}
+	})
+}
