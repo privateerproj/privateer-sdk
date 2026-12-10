@@ -19,6 +19,26 @@ func aliasLadder(levels, width int) string {
 	return b.String()
 }
 
+// redefinedLadder is a billion-laughs document that hides its size by
+// redefining anchors: each level aliases a placeholder that is redefined
+// later as the level before it, so counting anchors in document order sees
+// small levels while a decoder that resolves each alias to the last anchor of
+// that name expands width^levels nodes.
+func redefinedLadder(levels, width int) string {
+	var b strings.Builder
+	for i := 1; i < levels; i++ {
+		fmt.Fprintf(&b, "p%d: &p%d x\n", i, i)
+	}
+	fmt.Fprintf(&b, "l1: &l1 [%s]\n", strings.TrimSuffix(strings.Repeat("x, ", width), ", "))
+	for i := 2; i <= levels; i++ {
+		fmt.Fprintf(&b, "l%d: &l%d [%s]\n", i, i, strings.TrimSuffix(strings.Repeat(fmt.Sprintf("*p%d, ", i-1), width), ", "))
+	}
+	for i := 1; i < levels; i++ {
+		fmt.Fprintf(&b, "r%d: &p%d [*l%d]\n", i, i, i)
+	}
+	return b.String()
+}
+
 func TestParseCatalogRefusesMalformedAliases(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -28,17 +48,43 @@ func TestParseCatalogRefusesMalformedAliases(t *testing.T) {
 		{
 			name:    "alias inside its own anchor",
 			yaml:    "a: &a [*a]\n",
-			wantErr: "alias *a at line 1 refers to the anchor that contains it",
+			wantErr: `alias *"a" at line 1 refers to the anchor that contains it`,
 		},
 		{
 			name:    "alias nested deep inside its own anchor",
 			yaml:    "metadata: &m\n  id: x\n  extra:\n    - y\n    - *m\n",
-			wantErr: "alias *m at line 5 refers to the anchor that contains it",
+			wantErr: `alias *"m" at line 5 refers to the anchor that contains it`,
 		},
 		{
 			name:    "aliases that expand past the bound",
 			yaml:    aliasLadder(9, 9),
 			wantErr: "aliases expand to more than",
+		},
+		{
+			// goccy resolves *a to the last anchor named a, so a -> b -> a.
+			name:    "cycle through a redefined anchor",
+			yaml:    "x: &a [1]\ny: &b [*a]\nz: &a [*b]\n",
+			wantErr: `anchor &"a" at line 3 is already defined at line 1`,
+		},
+		{
+			name:    "anchor name redefined",
+			yaml:    "x: &a [1]\ny: *a\nz: &a [2]\nw: *a\n",
+			wantErr: `anchor &"a" at line 3 is already defined at line 1`,
+		},
+		{
+			name:    "expansion hidden by redefined anchors",
+			yaml:    redefinedLadder(8, 9),
+			wantErr: "is already defined at line",
+		},
+		{
+			name:    "alias before its anchor",
+			yaml:    "x: &b [*a]\ny: &a [*b]\n",
+			wantErr: `alias *"a" at line 1 refers to an anchor not defined before it`,
+		},
+		{
+			name:    "escape byte in an anchor name",
+			yaml:    "a: &a\x1bb [*a\x1bb]\n",
+			wantErr: `alias *"a\x1bb" at line 1`,
 		},
 		{
 			name:    "binary tag where the decoder expects a sequence",
@@ -55,6 +101,9 @@ func TestParseCatalogRefusesMalformedAliases(t *testing.T) {
 			if catalog != nil {
 				t.Errorf("ParseCatalog returned a catalog with error %v", err)
 			}
+			if strings.ContainsRune(err.Error(), 0x1b) {
+				t.Errorf("error %q prints a raw escape byte", err)
+			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Errorf("error %q does not mention %q", err, tc.wantErr)
 			}
@@ -67,7 +116,7 @@ func TestParseCatalogAcceptsOrdinaryAliases(t *testing.T) {
 		"scalar alias":           "metadata: {id: &id cat-1, description: *id}\n",
 		"alias after its anchor": "x: &shared [a, b]\ny: *shared\nz: *shared\n",
 		"expansion under bound":  aliasLadder(4, 9),
-		"anchor name redefined":  "x: &a [1]\ny: *a\nz: &a [2]\nw: *a\n",
+		"merge key":              "base: &base {id: x}\nctl:\n  <<: *base\n  title: y\n",
 	}
 	for name, doc := range cases {
 		t.Run(name, func(t *testing.T) {
