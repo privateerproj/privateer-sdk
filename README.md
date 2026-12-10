@@ -79,6 +79,7 @@ make testcov
 - `make testcov` - Run tests with coverage report
 - `make tidy` - Clean up go.mod dependencies
 - `make quick` - Alias for `make build`
+- `make fuzz` - Run every fuzz target (see [docs/fuzzing.md](docs/fuzzing.md))
 
 ## Project Structure
 
