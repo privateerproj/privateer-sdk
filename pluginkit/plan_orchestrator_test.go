@@ -151,3 +151,31 @@ func TestPlan_LeavesTheOrchestratorAsItWas(t *testing.T) {
 		t.Errorf("Plan changed the orchestrator: payload %v, suites %v, change manager %+v", o.Payload, o.Evaluation_Suites, cm)
 	}
 }
+
+// With invasive on, a run would permit the change manager; a plan must not,
+// and must apply no change.
+func TestPlan_InvasiveDoesNotPermitChanges(t *testing.T) {
+	o := planFixture(t, []string{"cat-a", "cat-b"}, []string{"tlp-green"})
+	o.config.Invasive = true
+	applied := 0
+	change := Change{Description: "push a commit", TargetName: "repo"}
+	change.AddFunctions(func(any) (any, error) { applied++; return nil, nil }, func(any) error { return nil })
+	cm := &ChangeManager{}
+	cm.AddChange("push", change)
+	o.AddChangeManager(cm)
+
+	if _, err := o.Plan(); err != nil {
+		t.Fatal(err)
+	}
+	if cm.permitted || cm.Permitted() || cm.logger != nil || applied != 0 {
+		t.Errorf("Plan touched the change manager: permitted %v, logger %v, applied %d", cm.permitted, cm.logger, applied)
+	}
+	for _, suite := range o.possibleSuites {
+		if suite.changeManager != nil {
+			t.Errorf("Plan attached the change manager to %s", suite.CatalogId)
+		}
+	}
+	if ok, _ := cm.Apply("push", "repo", nil); ok || applied != 0 {
+		t.Errorf("after a plan the change manager applies changes")
+	}
+}
