@@ -665,8 +665,10 @@ targets:
 		wantHint bool
 	}{
 		{name: "name not in targets", running: "my-target", wantHint: true},
-		{name: "name matches a target", running: "other-target"},
-		{name: "name matches ignoring case", running: "MYSERVICE1"},
+		// other-target has no policy, so these reach the invalid-policy
+		// branch where undefinedTargetHint runs.
+		{name: "name matches a policy-less target", running: "other-target"},
+		{name: "name matches a policy-less target ignoring case", running: "OTHER-TARGET"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -686,8 +688,12 @@ targets:
 				}
 				return
 			}
-			if cfg.Error != nil && strings.Contains(cfg.Error.Error(), "is not defined") {
-				t.Errorf("error %q reports a defined target as undefined", cfg.Error)
+			if cfg.Error == nil {
+				t.Fatal("error = nil, want the invalid policy error for the policy-less target")
+			}
+			want := "invalid policy for service " + tt.running + ". applicability=0 catalogs=0"
+			if cfg.Error.Error() != want {
+				t.Errorf("error = %q, want %q", cfg.Error, want)
 			}
 		})
 	}
