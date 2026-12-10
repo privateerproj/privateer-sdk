@@ -1,6 +1,7 @@
 package command
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -237,5 +238,37 @@ func TestPlanTargets_BadConcurrency(t *testing.T) {
 	}
 	if !strings.Contains(r.log.String(), `concurrency must be a non-negative integer, got "many"`) {
 		t.Errorf("log:\n%s", r.log.String())
+	}
+}
+
+// End to end in this package: real plugin processes for two targets, one
+// whose run would stop, planned and written as text.
+func TestPlanTargets_EndToEndText(t *testing.T) {
+	r := planProcessRun(t, processPlugin,
+		processTarget{name: "fine", mode: processPlugin, vars: outcome("pass")},
+		processTarget{name: "stops", mode: processPlugin, vars: outcome("pass")},
+	)
+	setFileApplicability(t, "stops", "maturity-9")
+	plans, code := PlanTargets(hclogFor(r), func() []*PluginPkg { return r.pkgs })
+	if code != BadUsage {
+		t.Errorf("exit %d, want BadUsage", code)
+	}
+	var buf bytes.Buffer
+	if err := WriteTargetPlansText(&buf, plans); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"Plan for fine with process-plugin 1.0.0\n",
+		"  runs  PROC.C01  PROC.C01.TR01  github.com/privateerproj/privateer-sdk/command.outcomeStep\n",
+		"Plan for stops with process-plugin 1.0.0\n",
+		"Applicability: maturity-9\n",
+		"  not applicable  PROC.C01  PROC.C01.TR01  applies to default; the run requests maturity-9\n",
+		"The run would stop before evaluating anything: ",
+		"\n2 targets: 1 runs, 1 not applicable, 0 no steps, 0 invalid\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output is missing %q:\n%s", want, out)
+		}
 	}
 }
