@@ -52,6 +52,10 @@ Resolution rules:
 - A non-empty `targets:` map replaces `services:` entirely; the two maps are
   never merged. An empty or absent `targets:` falls back to `services:`.
 
+To see what a run would evaluate for each target, with the applicability and
+catalogs resolved this way, without running anything, see
+[Planning a run](plan.md).
+
 Prefer `targets:` and `--target` in new configs; `--target` has no shorthand
 because `-t` belongs to `--test-suites`.
 
