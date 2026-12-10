@@ -17,20 +17,25 @@ import (
 
 // NewConfig builds the Config a plugin runs with: the target's own settings
 // win over the top-level ones, and vars from both are merged.
+//
+// NewConfig also reads vars from PVTR_VARS_* and PVTR_TARGETS_<TARGET>_VARS_*
+// environment variables, which win over the config. The examples use var and
+// target names no one exports, so their output does not depend on the
+// environment they run in.
 func ExampleNewConfig() {
 	viper.Reset()
 	defer viper.Reset()
 	defer log.SetOutput(os.Stderr) // NewConfig points the standard logger at the plugin's logger
 
-	viper.Set("target", "my-repo")
+	viper.Set("target", "example-target")
 	viper.Set("write", false) // keep the example from writing a log file
-	viper.Set("vars", map[string]any{"owner": "privateerproj", "token": "from-top-level"})
+	viper.Set("vars", map[string]any{"example_owner": "privateerproj", "example_token": "from-top-level"})
 	viper.Set("policy.catalogs", []string{"openssf/osps-baseline@v2026.08.26"})
 	viper.Set("policy.applicability", []string{"Maturity Level 1"})
-	viper.Set("targets.my-repo.plugin", "github-repo")
-	viper.Set("targets.my-repo.vars", map[string]any{"token": "from-target", "repo": "pvtr"})
+	viper.Set("targets.example-target.plugin", "github-repo")
+	viper.Set("targets.example-target.vars", map[string]any{"example_token": "from-target", "example_repo": "pvtr"})
 
-	cfg := config.NewConfig([]string{"token"})
+	cfg := config.NewConfig([]string{"example_token"})
 	if cfg.Error != nil {
 		fmt.Println("invalid config:", cfg.Error)
 		return
@@ -39,11 +44,11 @@ func ExampleNewConfig() {
 	fmt.Println("output:", cfg.Output)
 	fmt.Println("catalogs:", cfg.Policy.ControlCatalogs)
 	fmt.Println("applicability:", cfg.Policy.Applicability)
-	fmt.Println("owner:", cfg.GetString("owner"))
-	fmt.Println("repo:", cfg.GetString("repo"))
-	fmt.Println("token:", cfg.GetString("token"))
+	fmt.Println("owner:", cfg.GetString("example_owner"))
+	fmt.Println("repo:", cfg.GetString("example_repo"))
+	fmt.Println("token:", cfg.GetString("example_token"))
 	// Output:
-	// target: my-repo
+	// target: example-target
 	// output: yaml
 	// catalogs: [openssf/osps-baseline@v2026.08.26]
 	// applicability: [Maturity Level 1]
@@ -62,10 +67,10 @@ func ExampleNewConfig_invalid() {
 	viper.Set("write", false)
 	viper.Set("output", "xml")
 
-	cfg := config.NewConfig([]string{"token"})
+	cfg := config.NewConfig([]string{"example_token"})
 	fmt.Println(cfg.Error)
 	// Output:
-	// missing required variables: [token]
+	// missing required variables: [example_token]
 	// bad output type, allowed output types are json, yaml, sarif, or gemara
 }
 
