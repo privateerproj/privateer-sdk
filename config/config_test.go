@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path"
 	"runtime"
@@ -814,6 +815,29 @@ func TestSetupLoggingFallsBackToStderrWhenLogFileFails(t *testing.T) {
 	}
 	if _, err := os.Stat(path.Join(notADir, "my-plugin", "my-plugin.log")); err == nil {
 		t.Error("expected no log file to be created")
+	}
+	// Results go to the same directory, so the config must carry the error
+	// for Mobilize to stop before any evaluation runs.
+	if c.Error == nil || !strings.Contains(c.Error.Error(), "cannot write to") {
+		t.Errorf("expected config.Error to report the log file failure, got %v", c.Error)
+	}
+}
+
+func TestSetupLoggingFallbackKeepsEarlierConfigError(t *testing.T) {
+	notADir := path.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(notADir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	earlier := errors.New("bad output type")
+	c := Config{WriteDirectory: notADir, Write: true, LogLevel: "Error", Error: earlier}
+
+	c.SetupLogging("my-plugin", false)
+
+	if !errors.Is(c.Error, earlier) {
+		t.Errorf("expected config.Error to keep the earlier error, got %v", c.Error)
+	}
+	if !strings.Contains(c.Error.Error(), "cannot write to") {
+		t.Errorf("expected config.Error to add the log file failure, got %v", c.Error)
 	}
 }
 

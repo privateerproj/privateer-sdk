@@ -384,7 +384,12 @@ func (c *Config) SetupLogging(name string, jsonFormat bool) {
 	c.Logger = logger
 
 	if logFileErr != nil {
-		logger.Warn("could not write the log file, logging to stderr only", "path", logFilePath, "error", logFileErr)
+		// Log at Error so the fallback shows at the default log level. Also
+		// record it on the config: results are written to the same directory,
+		// so Mobilize fails on config.Error before running any evaluation
+		// rather than failing at write time after all of them have run.
+		logger.Error("could not write the log file, logging to stderr only", "path", logFilePath, "error", logFileErr)
+		c.Error = errors.Join(c.Error, fmt.Errorf("cannot write to %s (set write: false to run without writing results): %w", path.Dir(logFilePath), logFileErr))
 	}
 }
 
