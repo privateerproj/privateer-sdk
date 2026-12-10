@@ -28,7 +28,11 @@ func WritePlanText(w io.Writer, p Plan) error {
 		plugin += " " + p.PluginVersion
 	}
 	_, _ = fmt.Fprintf(tw, "Plan for %s with %s\n", orDash(p.Target), orDash(plugin))
-	_, _ = fmt.Fprintf(tw, "Applicability: %s\n", listOrNone(p.Applicability))
+	_, _ = fmt.Fprintf(tw, "Applicability: %s", listOrNone(p.Applicability))
+	if len(p.UnusedApplicability) > 0 {
+		_, _ = fmt.Fprintf(tw, " (no requirement uses %s)", strings.Join(p.UnusedApplicability, ", "))
+	}
+	_, _ = fmt.Fprintln(tw)
 	_, _ = fmt.Fprintf(tw, "Requested catalogs: %s\n", listOrNone(p.Requested))
 
 	for _, c := range p.Catalogs {

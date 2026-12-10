@@ -98,3 +98,16 @@ func TestWritePlanText_WriteError(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+func TestWritePlanText_UnusedApplicability(t *testing.T) {
+	p := samplePlan()
+	p.Applicability = []string{"maturity-1", "maturity_2", "x"}
+	p.UnusedApplicability = []string{"maturity_2", "x"}
+	var buf bytes.Buffer
+	if err := WritePlanText(&buf, p); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "Applicability: maturity-1, maturity_2, x (no requirement uses maturity_2, x)\n") {
+		t.Errorf("text:\n%s", buf.String())
+	}
+}

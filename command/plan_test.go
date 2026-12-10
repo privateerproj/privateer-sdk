@@ -262,7 +262,7 @@ func TestPlanTargets_EndToEndText(t *testing.T) {
 		"Plan for fine with process-plugin 1.0.0\n",
 		"  runs  PROC.C01  PROC.C01.TR01  github.com/privateerproj/privateer-sdk/command.outcomeStep\n",
 		"Plan for stops with process-plugin 1.0.0\n",
-		"Applicability: maturity-9\n",
+		"Applicability: maturity-9 (no requirement uses maturity-9)\n",
 		"  not applicable  PROC.C01  PROC.C01.TR01  applies to default; the run requests maturity-9\n",
 		"The run would stop before evaluating anything: ",
 		"\n2 targets: 1 runs, 1 not applicable, 0 no steps, 0 invalid\n",
