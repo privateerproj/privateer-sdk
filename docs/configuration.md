@@ -38,6 +38,22 @@ targets:
     version: 1.4.0   # optional; omit for the latest installed version
 ```
 
+## Plugin vars
+
+A plugin's settings are the `vars` of its target, on top of the top-level
+`vars`. The environment overrides both: `PVTR_VARS_<KEY>` for every target and
+`PVTR_TARGETS_<TARGET>_VARS_<KEY>` for one, with the key in upper case and `-`
+and `.` written as `_`.
+
+The type a value arrives as depends on where it was set. A YAML config gives
+`2` as an int, a JSON config as a float64, a TOML config as an int64, and a
+var set only in the environment gives the string `"2"`. Plugins read vars
+through `config.Config`, whose `GetInt` reads a whole number from any of
+these, and whose `GetBool` reads a bool or a string such as `true` or `0`. A
+value that is not one of those, such as `2.5` for `GetInt`, reads as `0` or
+`false`. `LookupInt` and `LookupBool` also report whether the value was there
+and well formed, to tell an explicit `0` or `false` from a missing one.
+
 ## Targets and the legacy `services` alias
 
 `targets:` names the things a run evaluates. The `services:` key and the
