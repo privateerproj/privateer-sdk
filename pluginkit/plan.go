@@ -236,3 +236,28 @@ func (v *EvaluationOrchestrator) Plan() (Plan, error) {
 	}
 	return p, nil
 }
+
+// PlanStatuses are the statuses a requirement plan can have, in the order a
+// plan lists them: what runs first, then why the rest do not.
+var PlanStatuses = []string{PlanRuns, PlanNotApplicable, PlanNoSteps, PlanInvalid}
+
+// Count returns how many of the catalog's requirements have the status.
+func (c CatalogPlan) Count(status string) int {
+	n := 0
+	for _, r := range c.Requirements {
+		if r.Status == status {
+			n++
+		}
+	}
+	return n
+}
+
+// Count returns how many requirements across the plan's catalogs have the
+// status.
+func (p Plan) Count(status string) int {
+	n := 0
+	for _, c := range p.Catalogs {
+		n += c.Count(status)
+	}
+	return n
+}
