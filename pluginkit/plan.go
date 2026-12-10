@@ -19,6 +19,10 @@ type Plan struct {
 	// Target is the service the plan is for.
 	Target        string   `json:"target"`
 	Applicability []string `json:"applicability"`
+	// UnusedApplicability are the configured applicability values no
+	// requirement of the catalogs the run would evaluate lists, such as a
+	// mistyped one. The run logs them as a warning and carries on.
+	UnusedApplicability []string `json:"unused-applicability,omitempty"`
 	// Requested is the policy's catalogs, as configured.
 	Requested []string `json:"requested-catalogs"`
 	// Available is every catalog the plugin offers.
@@ -247,6 +251,7 @@ func (v *EvaluationOrchestrator) Plan() (Plan, error) {
 	for i, suite := range planned {
 		p.Catalogs = append(p.Catalogs, suite.planCatalog(requestedBy[i], v.config.Policy.Applicability))
 	}
+	p.UnusedApplicability = unusedApplicability(planned, v.config.Policy.Applicability)
 	// Mobilize stops on these before it runs a step; the plan still shows
 	// the requirements, which say what the catalogs apply to.
 	if err := v.checkApplicability(planned); err != nil {
@@ -281,4 +286,27 @@ func (p Plan) Count(status string) int {
 		n += c.Count(status)
 	}
 	return n
+}
+
+// unusedApplicability returns the configured values no requirement of the
+// planned suites lists, in configured order and once each, as
+// checkApplicability warns about them. When no requirement lists any value,
+// it returns none, since then every requirement is invalid instead.
+func unusedApplicability(planned []*EvaluationSuite, configured []string) []string {
+	used := map[string]bool{}
+	for _, suite := range planned {
+		for value := range usedApplicability(suite) {
+			used[value] = true
+		}
+	}
+	if len(used) == 0 {
+		return nil
+	}
+	var unused []string
+	for _, value := range configured {
+		if !used[value] && !slices.Contains(unused, value) {
+			unused = append(unused, value)
+		}
+	}
+	return unused
 }

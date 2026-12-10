@@ -9,7 +9,7 @@ import (
 // reads a plugin's plan: pin them.
 func TestPlan_JSONShape(t *testing.T) {
 	p := Plan{
-		Plugin: "p", PluginVersion: "1.0.0", Target: "svc", Applicability: []string{"a"},
+		Plugin: "p", PluginVersion: "1.0.0", Target: "svc", Applicability: []string{"a"}, UnusedApplicability: []string{"z"},
 		Requested: []string{"c"}, Available: []string{"c", "d"},
 		Catalogs: []CatalogPlan{{Catalog: "c", Requested: "c", Requirements: []RequirementPlan{{
 			Control: "C01", ControlTitle: "Title", Requirement: "C01.TR01", Text: "MUST", Applicability: []string{"a"},
@@ -22,7 +22,7 @@ func TestPlan_JSONShape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"plugin":"p","plugin-version":"1.0.0","target":"svc","applicability":["a"],"requested-catalogs":["c"],` +
+	want := `{"plugin":"p","plugin-version":"1.0.0","target":"svc","applicability":["a"],"unused-applicability":["z"],"requested-catalogs":["c"],` +
 		`"available-catalogs":["c","d"],"catalogs":[{"catalog":"c","requested":"c","requirements":[{"control":"C01",` +
 		`"control-title":"Title","requirement":"C01.TR01","text":"MUST","applicability":["a"],"status":"not-applicable",` +
 		`"result":"Not Applicable","reason":"why","steps":["s"]}]}],"skipped-catalogs":[{"requested":"x",` +
