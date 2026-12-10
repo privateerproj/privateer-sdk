@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -63,6 +62,7 @@ type EvaluationOrchestrator struct {
 	requiredVars       []string
 	config             *config.Config
 	loader             DataLoader
+	sharedResults      map[*sharedLoad]sharedResult // SharedLoader results for the current run
 	changeManager      *ChangeManager
 	targetBuilder      TargetBuilder
 	benchmark          *BenchmarkReport
@@ -236,9 +236,9 @@ func (v *EvaluationOrchestrator) loadDeclaredCatalogs() error {
 //
 // The loader parameter specifies a data loader for this suite. Pass nil to inherit
 // the shared orchestrator payload configured via AddLoader. If a non-nil loader is
-// provided, it overrides the orchestrator loader for this suite. If multiple suites
-// provide the same non-nil loader (or if it matches AddLoader), the loader is only
-// executed once during mobilization and its resulting payload is reused across matching suites.
+// provided, it overrides the orchestrator loader for this suite and runs once for
+// it during mobilization. To load data once for several suites, pass each of them
+// the loader returned by one SharedLoader call.
 //
 // Steps registered this way are named by symbol lookup at report time, which
 // only resolves while the step is a plain function value. Plugins that adapt
@@ -274,13 +274,14 @@ func (v *EvaluationOrchestrator) AddEvaluationSuite(catalogId string, loader Dat
 // have them automatically applied to all catalog versions.
 //
 // Pass nil for loader to inherit the shared orchestrator payload configured via AddLoader.
-// A non-nil loader overrides the orchestrator loader, identical loaders across suites are
-// deduplicated and executed only once.
+// A non-nil loader overrides the orchestrator loader and is shared by the suites
+// registered here, so it runs once per mobilization however many of them run.
 func (v *EvaluationOrchestrator) AddEvaluationSuiteForAllCatalogs(loader DataLoader, steps map[string][]gemara.AssessmentStep) error {
 	ids := v.allCatalogIDs()
 	if len(ids) == 0 {
 		return BAD_CATALOG(v.PluginName, "no catalogs declared or loaded", "aac10")
 	}
+	loader = v.SharedLoader(loader)
 	for _, catalogId := range ids {
 		if err := v.AddEvaluationSuite(catalogId, loader, steps); err != nil {
 			return err
@@ -790,22 +791,53 @@ func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result [
 	return nil
 }
 
-// loaderKey returns a unique comparable identifier for a DataLoader based on its
-// function pointer. Returns 0 if loader is nil.
-func loaderKey(loader DataLoader) uintptr {
+// sharedLoad is one SharedLoader registration. Its address keys the
+// orchestrator's per-run cache of results.
+type sharedLoad struct {
+	load DataLoader
+}
+
+// sharedResult is the outcome of one sharedLoad's single run.
+type sharedResult struct {
+	data any
+	err  error
+}
+
+// SharedLoader returns a DataLoader that runs loader at most once per
+// mobilization, however many suites it is passed to: the first suite to need
+// it runs loader, and the others get the same payload (or error). Pass the
+// returned value, not loader itself, to each AddEvaluationSuite call that
+// should share the data. The result is dropped at the start of each Mobilize,
+// so a later run loads fresh data. A nil loader gives nil.
+//
+// Suites given distinct loaders, even closures built from the same function
+// or the same method value evaluated twice, each run their own.
+func (v *EvaluationOrchestrator) SharedLoader(loader DataLoader) DataLoader {
 	if loader == nil {
-		return 0
+		return nil
 	}
-	return reflect.ValueOf(loader).Pointer()
+	shared := &sharedLoad{load: loader}
+	return func(c *config.Config) (any, error) {
+		if result, ok := v.sharedResults[shared]; ok {
+			return result.data, result.err
+		}
+		data, err := shared.load(c)
+		if v.sharedResults == nil {
+			v.sharedResults = make(map[*sharedLoad]sharedResult)
+		}
+		v.sharedResults[shared] = sharedResult{data: data, err: err}
+		return data, err
+	}
 }
 
 // loadPayload loads the payload data to be referenced in assessments by the
 // given suites, the ones this run evaluates. A suite's own loader runs only if
-// that suite is in the list. If multiple suites (or the orchestrator and a
-// suite) use the same DataLoader, the loader is only executed once and the
-// resulting payload is reused.
+// that suite is in the list, once for each such suite. Suites that should share
+// one load are given a loader from SharedLoader; a suite with no loader of its
+// own uses the orchestrator payload from AddLoader.
 func (v *EvaluationOrchestrator) loadPayload(suites []*EvaluationSuite) (err error) {
-	cache := make(map[uintptr]any)
+	// Results shared through SharedLoader last for one run only.
+	v.sharedResults = nil
 	// A suite not in this run keeps no payload, including one from an earlier
 	// Mobilize, so apiCallsReported counts only what this run loaded.
 	for _, suite := range v.possibleSuites {
@@ -813,7 +845,6 @@ func (v *EvaluationOrchestrator) loadPayload(suites []*EvaluationSuite) (err err
 	}
 
 	if v.loader != nil {
-		key := loaderKey(v.loader)
 		start := time.Now()
 		data, err := v.loader(v.config)
 		v.recordLoader("orchestrator", v.loader, time.Since(start))
@@ -821,16 +852,9 @@ func (v *EvaluationOrchestrator) loadPayload(suites []*EvaluationSuite) (err err
 			return err
 		}
 		v.Payload = data
-		cache[key] = data
 	}
 	for _, suite := range suites {
 		if suite.loader != nil {
-			key := loaderKey(suite.loader)
-			if cached, ok := cache[key]; ok {
-				suite.payload = cached
-				continue
-			}
-
 			start := time.Now()
 			data, err := suite.loader(v.config)
 			v.recordLoader("suite:"+suite.CatalogId, suite.loader, time.Since(start))
@@ -838,7 +862,6 @@ func (v *EvaluationOrchestrator) loadPayload(suites []*EvaluationSuite) (err err
 				return err
 			}
 			suite.payload = data
-			cache[key] = data
 		} else {
 			suite.payload = v.Payload
 		}

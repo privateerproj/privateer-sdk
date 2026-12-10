@@ -1244,18 +1244,16 @@ func TestMobilize_SuiteThatCannotRunFailsTheRun(t *testing.T) {
 	}
 }
 
-func TestLoadPayload_DeduplicatesOrchestratorAndSuiteLoader(t *testing.T) {
+func TestLoadPayload_SharedLoaderAcrossOrchestratorAndSuite(t *testing.T) {
 	callCount := 0
-	sharedLoader := func(cfg *config.Config) (any, error) {
+	orchestrator := &EvaluationOrchestrator{}
+	sharedLoader := orchestrator.SharedLoader(func(cfg *config.Config) (any, error) {
 		callCount++
 		return "shared-data", nil
-	}
-
-	orchestrator := &EvaluationOrchestrator{
-		possibleSuites: []*EvaluationSuite{
-			{CatalogId: "suite-1"},
-			{CatalogId: "suite-2", loader: sharedLoader},
-		},
+	})
+	orchestrator.possibleSuites = []*EvaluationSuite{
+		{CatalogId: "suite-1"},
+		{CatalogId: "suite-2", loader: sharedLoader},
 	}
 	orchestrator.AddLoader(sharedLoader)
 
@@ -1277,19 +1275,17 @@ func TestLoadPayload_DeduplicatesOrchestratorAndSuiteLoader(t *testing.T) {
 	}
 }
 
-func TestLoadPayload_DeduplicatesAcrossSuites(t *testing.T) {
+func TestLoadPayload_SharedLoaderAcrossSuites(t *testing.T) {
 	callCount := 0
-	customLoader := func(cfg *config.Config) (any, error) {
+	orchestrator := &EvaluationOrchestrator{}
+	customLoader := orchestrator.SharedLoader(func(cfg *config.Config) (any, error) {
 		callCount++
 		return "custom-data", nil
-	}
-
-	orchestrator := &EvaluationOrchestrator{
-		possibleSuites: []*EvaluationSuite{
-			{CatalogId: "suite-1", loader: customLoader},
-			{CatalogId: "suite-2", loader: customLoader},
-			{CatalogId: "suite-3", loader: customLoader},
-		},
+	})
+	orchestrator.possibleSuites = []*EvaluationSuite{
+		{CatalogId: "suite-1", loader: customLoader},
+		{CatalogId: "suite-2", loader: customLoader},
+		{CatalogId: "suite-3", loader: customLoader},
 	}
 
 	if err := orchestrator.loadPayload(orchestrator.possibleSuites); err != nil {
@@ -1307,23 +1303,21 @@ func TestLoadPayload_DeduplicatesAcrossSuites(t *testing.T) {
 }
 
 func TestLoadPayload_DistinctLoadersExecutedIndependently(t *testing.T) {
+	orchestrator := &EvaluationOrchestrator{}
 	countA := 0
-	loaderA := func(cfg *config.Config) (any, error) {
+	loaderA := orchestrator.SharedLoader(func(cfg *config.Config) (any, error) {
 		countA++
 		return "payload-A", nil
-	}
+	})
 	countB := 0
-	loaderB := func(cfg *config.Config) (any, error) {
+	loaderB := orchestrator.SharedLoader(func(cfg *config.Config) (any, error) {
 		countB++
 		return "payload-B", nil
-	}
-
-	orchestrator := &EvaluationOrchestrator{
-		possibleSuites: []*EvaluationSuite{
-			{CatalogId: "suite-A1", loader: loaderA},
-			{CatalogId: "suite-A2", loader: loaderA},
-			{CatalogId: "suite-B1", loader: loaderB},
-		},
+	})
+	orchestrator.possibleSuites = []*EvaluationSuite{
+		{CatalogId: "suite-A1", loader: loaderA},
+		{CatalogId: "suite-A2", loader: loaderA},
+		{CatalogId: "suite-B1", loader: loaderB},
 	}
 
 	if err := orchestrator.loadPayload(orchestrator.possibleSuites); err != nil {
@@ -1342,6 +1336,166 @@ func TestLoadPayload_DistinctLoadersExecutedIndependently(t *testing.T) {
 	if orchestrator.possibleSuites[2].payload != "payload-B" {
 		t.Errorf("expected suite-B1 to have 'payload-B'")
 	}
+}
+
+// loaderFor builds a loader per source, the way a plugin evaluating several
+// targets would. noinline keeps the compiler from copying the closure into
+// each call site, which would hide a shared code pointer.
+//
+//go:noinline
+func loaderFor(source string, calls *int) DataLoader {
+	return func(cfg *config.Config) (any, error) {
+		*calls++
+		return source, nil
+	}
+}
+
+type methodLoader struct{ calls int }
+
+func (m *methodLoader) Load(_ *config.Config) (any, error) {
+	m.calls++
+	return "method-data", nil
+}
+
+// Closures from one function literal share their code; each must still load
+// its own payload rather than the first suite's.
+func TestLoadPayload_ClosuresFromSameLiteralLoadedSeparately(t *testing.T) {
+	t.Run("built by a helper", func(t *testing.T) {
+		calls := 0
+		o := &EvaluationOrchestrator{possibleSuites: []*EvaluationSuite{
+			{CatalogId: "suite-A", loader: loaderFor("payload-A", &calls)},
+			{CatalogId: "suite-B", loader: loaderFor("payload-B", &calls)},
+		}}
+		if err := o.loadPayload(o.possibleSuites); err != nil {
+			t.Fatalf("unexpected error from loadPayload: %v", err)
+		}
+		if calls != 2 {
+			t.Errorf("expected each loader to run once (2 calls), got %d", calls)
+		}
+		if got := o.possibleSuites[1].payload; got != "payload-B" {
+			t.Errorf("suite-B payload = %v, want payload-B", got)
+		}
+	})
+
+	t.Run("built in a loop", func(t *testing.T) {
+		o := &EvaluationOrchestrator{}
+		sources := []string{"payload-A", "payload-B", "payload-C"}
+		for _, source := range sources {
+			o.possibleSuites = append(o.possibleSuites, &EvaluationSuite{
+				CatalogId: "suite-" + source,
+				loader:    func(cfg *config.Config) (any, error) { return source, nil },
+			})
+		}
+		if err := o.loadPayload(o.possibleSuites); err != nil {
+			t.Fatalf("unexpected error from loadPayload: %v", err)
+		}
+		for i, source := range sources {
+			if got := o.possibleSuites[i].payload; got != source {
+				t.Errorf("suite %d payload = %v, want %s", i, got, source)
+			}
+		}
+	})
+}
+
+// A method value evaluated twice is two loaders and runs twice; binding it
+// once through SharedLoader shares the load.
+func TestLoadPayload_MethodValue(t *testing.T) {
+	t.Run("evaluated per suite runs per suite", func(t *testing.T) {
+		m := &methodLoader{}
+		o := &EvaluationOrchestrator{possibleSuites: []*EvaluationSuite{
+			{CatalogId: "suite-1", loader: m.Load},
+			{CatalogId: "suite-2", loader: m.Load},
+		}}
+		if err := o.loadPayload(o.possibleSuites); err != nil {
+			t.Fatalf("unexpected error from loadPayload: %v", err)
+		}
+		if m.calls != 2 {
+			t.Errorf("expected 2 loads, got %d", m.calls)
+		}
+	})
+
+	t.Run("bound once through SharedLoader runs once", func(t *testing.T) {
+		m := &methodLoader{}
+		o := &EvaluationOrchestrator{}
+		load := o.SharedLoader(m.Load)
+		o.possibleSuites = []*EvaluationSuite{
+			{CatalogId: "suite-1", loader: load},
+			{CatalogId: "suite-2", loader: load},
+		}
+		if err := o.loadPayload(o.possibleSuites); err != nil {
+			t.Fatalf("unexpected error from loadPayload: %v", err)
+		}
+		if m.calls != 1 {
+			t.Errorf("expected 1 load, got %d", m.calls)
+		}
+	})
+}
+
+// AddEvaluationSuiteForAllCatalogs registers one loader for several suites,
+// so it must still load once.
+func TestAddEvaluationSuiteForAllCatalogs_SharesLoader(t *testing.T) {
+	o := &EvaluationOrchestrator{}
+	catA, catB := getTestCatalogWithID("cat-a"), getTestCatalogWithID("cat-b")
+	o.referenceCatalogs = map[string]*gemara.ControlCatalog{"cat-a": catA, "cat-b": catB}
+	calls := 0
+	loader := func(*config.Config) (any, error) { calls++; return "payload", nil }
+	steps := map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step_Pass}}
+	if err := o.AddEvaluationSuiteForAllCatalogs(loader, steps); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(o.possibleSuites) != 2 {
+		t.Fatalf("registered %d suites, want 2", len(o.possibleSuites))
+	}
+	if err := o.loadPayload(o.possibleSuites); err != nil {
+		t.Fatalf("unexpected error from loadPayload: %v", err)
+	}
+	if calls != 1 {
+		t.Errorf("expected the loader to run once for both suites, got %d", calls)
+	}
+}
+
+func TestSharedLoader(t *testing.T) {
+	t.Run("nil gives nil", func(t *testing.T) {
+		if (&EvaluationOrchestrator{}).SharedLoader(nil) != nil {
+			t.Error("SharedLoader(nil) should be nil")
+		}
+	})
+
+	t.Run("shares the error", func(t *testing.T) {
+		calls := 0
+		wantErr := errors.New("load failed")
+		o := &EvaluationOrchestrator{}
+		load := o.SharedLoader(func(*config.Config) (any, error) { calls++; return nil, wantErr })
+		for i := 0; i < 2; i++ {
+			if _, err := load(nil); !errors.Is(err, wantErr) {
+				t.Errorf("call %d: err = %v, want %v", i, err, wantErr)
+			}
+		}
+		if calls != 1 {
+			t.Errorf("expected 1 load, got %d", calls)
+		}
+	})
+
+	t.Run("loads fresh data on each run", func(t *testing.T) {
+		calls := 0
+		o := &EvaluationOrchestrator{}
+		load := o.SharedLoader(func(*config.Config) (any, error) { calls++; return calls, nil })
+		o.possibleSuites = []*EvaluationSuite{
+			{CatalogId: "suite-1", loader: load},
+			{CatalogId: "suite-2", loader: load},
+		}
+		for run := 1; run <= 2; run++ {
+			if err := o.loadPayload(o.possibleSuites); err != nil {
+				t.Fatalf("run %d: unexpected error: %v", run, err)
+			}
+			if o.possibleSuites[0].payload != run || o.possibleSuites[1].payload != run {
+				t.Errorf("run %d: payloads = %v, %v; want %d for both", run, o.possibleSuites[0].payload, o.possibleSuites[1].payload, run)
+			}
+		}
+		if calls != 2 {
+			t.Errorf("expected one load per run (2), got %d", calls)
+		}
+	})
 }
 
 func TestLoadPayload_ErrorPropagates(t *testing.T) {
@@ -1374,16 +1528,14 @@ func TestLoadPayload_ErrorPropagates(t *testing.T) {
 
 func TestBenchmark_APICallReporter_DeduplicatedPayloadDoesNotDoubleCount(t *testing.T) {
 	callCount := 0
-	countingLoader := func(_ *config.Config) (any, error) {
+	orchestrator := &EvaluationOrchestrator{}
+	countingLoader := orchestrator.SharedLoader(func(_ *config.Config) (any, error) {
 		callCount++
 		return &countingPayload{calls: 7}, nil
-	}
-
-	orchestrator := &EvaluationOrchestrator{
-		possibleSuites: []*EvaluationSuite{
-			{CatalogId: "suite-1", loader: countingLoader},
-			{CatalogId: "suite-2", loader: countingLoader},
-		},
+	})
+	orchestrator.possibleSuites = []*EvaluationSuite{
+		{CatalogId: "suite-1", loader: countingLoader},
+		{CatalogId: "suite-2", loader: countingLoader},
 	}
 	orchestrator.AddLoader(countingLoader)
 
@@ -1443,21 +1595,26 @@ func TestEvaluationOrchestrator_WriteResults_SARIFConversionError(t *testing.T) 
 }
 
 // TestMobilize_LoadsOnlyRequestedSuites registers cat-a and cat-b, each with
-// its own loader, and requests a subset. Each loader is its own function
-// literal: closures from one literal share a cache key until #398 lands.
+// its own loader, and requests a subset.
 func TestMobilize_LoadsOnlyRequestedSuites(t *testing.T) {
-	run := func(t *testing.T, requested []string, loaderA, loaderB DataLoader) (*EvaluationOrchestrator, error) {
+	// runWith mobilizes o, which may already hold a SharedLoader the loaders use.
+	runWith := func(t *testing.T, o *EvaluationOrchestrator, requested []string, loaderA, loaderB DataLoader) (*EvaluationOrchestrator, error) {
 		t.Helper()
 		cfg := setBasicConfig()
 		cfg.Write = false
 		cfg.Policy.ControlCatalogs = requested
 		catA, catB := getTestCatalogWithID("cat-a"), getTestCatalogWithID("cat-b")
 		steps := map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step_Pass}}
-		o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
+		o.ServiceName, o.PluginName, o.config = "test-service", "test-plugin", cfg
+		o.possibleSuites = []*EvaluationSuite{
 			{CatalogId: "cat-a", catalog: catA, source: catA, config: cfg, steps: steps, loader: loaderA},
 			{CatalogId: "cat-b", catalog: catB, source: catB, config: cfg, steps: steps, loader: loaderB},
-		}}
+		}
 		return o, o.Mobilize()
+	}
+	run := func(t *testing.T, requested []string, loaderA, loaderB DataLoader) (*EvaluationOrchestrator, error) {
+		t.Helper()
+		return runWith(t, &EvaluationOrchestrator{}, requested, loaderA, loaderB)
 	}
 
 	t.Run("unrequested suite's loader does not run", func(t *testing.T) {
@@ -1511,8 +1668,9 @@ func TestMobilize_LoadsOnlyRequestedSuites(t *testing.T) {
 
 	t.Run("loader shared by requested suites runs once", func(t *testing.T) {
 		var calls int
-		loader := DataLoader(func(_ *config.Config) (any, error) { calls++; return "payload", nil })
-		o, err := run(t, []string{"cat-a", "cat-b"}, loader, loader)
+		o := &EvaluationOrchestrator{}
+		loader := o.SharedLoader(func(_ *config.Config) (any, error) { calls++; return "payload", nil })
+		o, err := runWith(t, o, []string{"cat-a", "cat-b"}, loader, loader)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
