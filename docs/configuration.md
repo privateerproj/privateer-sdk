@@ -125,7 +125,9 @@ and GCP is tracked in
 ### GitHub Actions
 
 In GitHub Actions both tokens come from the workflow's OIDC provider, so there
-is no secret to store. The job needs `permissions: id-token: write`.
+is no secret to store. Grant `id-token: write` on the publish job only, not at
+the workflow level, so no other job in the workflow can mint tokens for your
+repository.
 
 - `PVTR_TOKEN` is a GitHub OIDC token minted for the hub's CI audience. The hub
   lists that audience as `ci_audience` at
@@ -136,27 +138,32 @@ is no secret to store. The job needs `permissions: id-token: write`.
   `pvtr publish` detects GitHub Actions and requests its own token with
   audience `sigstore`.
 
-The publish step, after a `goreleaser build` that writes `dist/`:
+The publish job, trimmed to the parts that matter:
 
 ```yaml
-permissions:
-  contents: read
-  id-token: write
-env:
-  PVTR_HUB_URL: https://hub.grc.store
-steps:
-  # checkout, setup-go, install pvtr, goreleaser build
-  - name: publish
-    run: |
-      set -euo pipefail
-      audience=$(curl -fsSL "${PVTR_HUB_URL}/.well-known/grc-store-configuration" | jq -er '.ci_audience // empty')
-      audience_uri=$(jq -rn --arg a "$audience" '$a|@uri')
-      PVTR_TOKEN=$(curl -fsSL \
-        -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-        "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${audience_uri}" | jq -er '.value // empty')
-      echo "::add-mask::${PVTR_TOKEN}"
-      export PVTR_TOKEN
-      pvtr publish
+permissions: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PVTR_HUB_URL: https://hub.grc.store
+    steps:
+      # checkout, setup-go, install pvtr, goreleaser build
+      - name: publish
+        run: |
+          set -euo pipefail
+          audience=$(curl -fsSL "${PVTR_HUB_URL}/.well-known/grc-store-configuration" | jq -er '.ci_audience // empty')
+          audience_uri=$(jq -rn --arg a "$audience" '$a|@uri')
+          PVTR_TOKEN=$(curl -fsSL \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${audience_uri}" | jq -er '.value // empty')
+          echo "::add-mask::${PVTR_TOKEN}"
+          export PVTR_TOKEN
+          pvtr publish
 ```
 
 Generated plugins ship the full workflow as
