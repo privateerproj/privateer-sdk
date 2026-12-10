@@ -277,6 +277,12 @@ func installRecorded(name, version string) error {
 // activeConfigError re-reads the config file pvtr loaded at startup and
 // returns why it cannot be read, or nil when it can or when none was found.
 // command.ReadConfig only logs a missing or malformed file and carries on.
+//
+// It parses the file the way the startup read did. Without --config,
+// ReadConfig searches for config.<ext> across every extension viper knows but
+// parses whatever it finds as YAML, so a stray ./config.toml fails there and
+// leaves no pins. Parsed by its extension here, that file would load, and
+// --prune would remove versions the real config pins.
 func activeConfigError() error {
 	path := viper.ConfigFileUsed()
 	if path == "" {
@@ -284,6 +290,10 @@ func activeConfigError() error {
 	}
 	v := viper.New()
 	v.SetConfigFile(path)
+	if viper.GetString("config") == "" {
+		// ReadConfig's search parses whatever file it finds as YAML.
+		v.SetConfigType("yml")
+	}
 	return v.ReadInConfig()
 }
 

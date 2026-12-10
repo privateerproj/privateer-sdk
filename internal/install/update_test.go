@@ -645,9 +645,16 @@ func TestUpdate_PruneRefusesWhenTheConfigDoesNotLoad(t *testing.T) {
 	for name, path := range map[string]string{
 		"malformed": writeTestConfig(t, dir, "bad.yml", "targets: [\n"),
 		"missing":   filepath.Join(dir, "missing.yml"),
+		// Found by ReadConfig's search, which parses it as YAML and fails, so
+		// it set no pins, though it is valid TOML.
+		"found by search, not YAML": writeTestConfig(t, dir, "config.toml",
+			"[targets.a]\nplugin = \"acme/scanner\"\nversion = \"1.0.0\"\n"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"))
+			if viper.GetString("config") != "" {
+				t.Fatalf("fixture set --config: %s", viper.GetString("config"))
+			}
 			hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.0.0")
 			viper.SetConfigFile(path)
 
@@ -664,6 +671,20 @@ func TestUpdate_PruneRefusesWhenTheConfigDoesNotLoad(t *testing.T) {
 				t.Errorf("update without --prune: %v", err)
 			}
 		})
+	}
+}
+
+// An explicit --config is read by its extension at startup, so a TOML config
+// passed that way loads, and --prune runs.
+func TestUpdate_PruneWithAnExplicitTOMLConfig(t *testing.T) {
+	_, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"))
+	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.0.0")
+	path := writeTestConfig(t, t.TempDir(), "pvtr.toml", "[targets.a]\nplugin = \"acme/other\"\n")
+	viper.Set("config", path)
+	viper.SetConfigFile(path)
+
+	if _, err := runUpdate(t, hub, inst, UpdateOptions{Prune: true}); err != nil {
+		t.Errorf("update --prune with --config %s: %v", path, err)
 	}
 }
 
