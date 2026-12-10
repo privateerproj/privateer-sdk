@@ -25,7 +25,8 @@ var ErrUnsignedLocalInstall = errors.New("refusing to install a local plugin bin
 // the SDK's binaries dir (atomically), registers it in the manifest as
 // local/<name> at version "local", then caches the grc.store catalogs it
 // declares. A local binary has no signed config to read those from, so it is
-// asked directly via its publish-manifest subcommand — it is the user's own
+// asked directly via its publish-manifest subcommand (--catalogs-only, so a
+// plugin with no Publisher yet still gets its catalogs) — it is the user's own
 // build, the same trust `pvtr publish` extends. Progress is written to w; the
 // caller owns flushing w.
 func Local(ctx context.Context, w io.Writer, binaryPath string) error {
@@ -56,7 +57,7 @@ func Local(ctx context.Context, w io.Writer, binaryPath string) error {
 	}
 	_, _ = fmt.Fprintf(w, "Installed local plugin %s\n", binaryName)
 
-	m, err := RunPublishManifest(ctx, filepath.Join(destDir, binaryName))
+	declared, err := ReadDeclaredCatalogs(ctx, filepath.Join(destDir, binaryName))
 	if err != nil {
 		// Any failure to ASK the plugin is non-fatal: it may predate the
 		// publish-manifest command (older SDK, embeds its catalogs and needs
@@ -70,8 +71,8 @@ func Local(ctx context.Context, w io.Writer, binaryPath string) error {
 		_, _ = fmt.Fprintf(w, "Warning: could not read the plugin's catalogs (%v); skipping catalog install\n", err)
 		return nil
 	}
-	coords := make([]pluginkit.CatalogCoordinate, 0, len(m.Catalogs))
-	for _, raw := range m.Catalogs {
+	coords := make([]pluginkit.CatalogCoordinate, 0, len(declared))
+	for _, raw := range declared {
 		c, err := pluginkit.ParseCatalogCoordinate(raw)
 		if err != nil {
 			return fmt.Errorf("plugin declares an invalid catalog: %w", err)

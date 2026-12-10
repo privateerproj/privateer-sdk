@@ -75,13 +75,27 @@ func (c *Client) getJSONOr404(ctx context.Context, path string, dst any, notFoun
 	return err
 }
 
+// ErrCoordinateMismatch is returned when the hub answers a plugin lookup with
+// a record for a different coordinate than the one requested.
+var ErrCoordinateMismatch = errors.New("grc.store answered for a different plugin")
+
 // GetPluginDetails fetches GET /v1/plugins/<ns>/<id> from the configured hub
 // (anonymous). A 404 yields ErrPluginNotFound (a clear "no such plugin").
+//
+// Callers build install paths and signer pin keys from the returned
+// Coordinate, so a record for any coordinate other than the one requested is
+// rejected with ErrCoordinateMismatch. The hub matches coordinates exactly, so
+// an honest answer always echoes the request.
 func (c *Client) GetPluginDetails(ctx context.Context, namespace, pluginID string) (*PluginDetail, error) {
 	var d PluginDetail
 	notFound := fmt.Errorf("%w: %s/%s", ErrPluginNotFound, namespace, pluginID)
 	if err := c.getJSONOr404(ctx, fmt.Sprintf("/v1/plugins/%s/%s", namespace, pluginID), &d, notFound); err != nil {
 		return nil, err
+	}
+	if d.Namespace != namespace || d.PluginID != pluginID {
+		// The hub URL is configurable, so its values are quoted before they
+		// reach a terminal.
+		return nil, fmt.Errorf("%w: requested %s/%s, got %q", ErrCoordinateMismatch, namespace, pluginID, d.Coordinate())
 	}
 	return &d, nil
 }

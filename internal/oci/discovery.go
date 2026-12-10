@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -101,7 +102,9 @@ func (c *Client) Registry(ctx context.Context) (host string, plainHTTP bool, err
 // callers can map a specific code (e.g. 404 → ErrPluginNotFound). body holds
 // a bounded snippet of the response body when one was captured (e.g. from POST
 // endpoints that return actionable JSON error codes); it is empty for plain GET
-// discovery/browse paths where the body adds nothing useful.
+// discovery/browse paths where the body adds nothing useful. Error quotes
+// the body, since it is whatever the hub sent and the error is printed to a
+// terminal: control characters such as ANSI escapes are shown escaped.
 type httpStatusError struct {
 	method   string
 	endpoint string
@@ -115,7 +118,7 @@ func (e *httpStatusError) Error() string {
 		method = http.MethodGet
 	}
 	if e.body != "" {
-		return fmt.Sprintf("%s %s returned status %d: %s", method, e.endpoint, e.status, e.body)
+		return fmt.Sprintf("%s %s returned status %d: %s", method, e.endpoint, e.status, strconv.Quote(e.body))
 	}
 	return fmt.Sprintf("%s %s returned status %d", method, e.endpoint, e.status)
 }

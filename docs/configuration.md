@@ -7,10 +7,10 @@ defaults.
 
 ## Harness keys
 
-These drive the harness (`pvtr install` / `publish` / `run` / `list`), not a
-plugin serving itself. Their flags sit on the CLI root, except `--concurrency`,
-which only affects `pvtr run` (the flag also appears on plugin binaries, which
-share the flag set, but a plugin serving itself ignores it).
+These drive the harness (`pvtr install` / `uninstall` / `publish` / `run` /
+`list`), not a plugin serving itself. Their flags sit on the CLI root, except
+`--concurrency`, which only affects `pvtr run` (the flag also appears on plugin
+binaries, which share the flag set, but a plugin serving itself ignores it).
 
 <!-- markdownlint-disable MD013 -->
 
@@ -83,8 +83,57 @@ config regardless of any target setting.
    token with audience `sigstore` in `SIGSTORE_ID_TOKEN`, or auto-detected in
    GitHub Actions. Resolved by clientkit's `keyless.Identity`.
 
-GitHub Actions needs no extra config beyond `permissions: id-token: write` and
-a `PVTR_TOKEN` secret. CircleCI is unsupported for keyless signing: its OIDC
-audience is locked to the org and cannot be `sigstore`. Provider-specific
-guidance for GitLab, Buildkite and GCP is tracked in
+CircleCI is unsupported for keyless signing: its OIDC audience is locked to the
+org and cannot be `sigstore`. Provider-specific guidance for GitLab, Buildkite
+and GCP is tracked in
 [privateer-sdk#291](https://github.com/privateerproj/privateer-sdk/issues/291).
+
+### GitHub Actions
+
+In GitHub Actions both tokens come from the workflow's OIDC provider, so there
+is no secret to store. Grant `id-token: write` on the publish job only, not at
+the workflow level, so no other job in the workflow can mint tokens for your
+repository.
+
+- `PVTR_TOKEN` is a GitHub OIDC token minted for the hub's CI audience. The hub
+  lists that audience as `ci_audience` at
+  `<hub-url>/.well-known/grc-store-configuration`. The hub accepts the token
+  only if your repository is a trusted publisher for the plugin's namespace
+  (the `Publisher` set in the plugin's `main.go`).
+- The signing token needs no step. When `SIGSTORE_ID_TOKEN` is unset,
+  `pvtr publish` detects GitHub Actions and requests its own token with
+  audience `sigstore`.
+
+The publish job, trimmed to the parts that matter:
+
+```yaml
+permissions: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PVTR_HUB_URL: https://hub.grc.store
+    steps:
+      # checkout, setup-go, install pvtr, goreleaser build
+      - name: publish
+        run: |
+          set -euo pipefail
+          audience=$(curl -fsSL "${PVTR_HUB_URL}/.well-known/grc-store-configuration" | jq -er '.ci_audience // empty')
+          audience_uri=$(jq -rn --arg a "$audience" '$a|@uri')
+          PVTR_TOKEN=$(curl -fsSL \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${audience_uri}" | jq -er '.value // empty')
+          echo "::add-mask::${PVTR_TOKEN}"
+          export PVTR_TOKEN
+          pvtr publish
+```
+
+Generated plugins ship the full workflow as
+[`publish-plugin.yaml`](https://github.com/privateerproj/plugin-generator-templates/blob/main/.github/workflows/publish-plugin.yaml).
+It runs only on `workflow_dispatch` on purpose: the first successful publish
+pins the plugin's signer identity to that workflow file, so every later
+publish has to come from the same file.

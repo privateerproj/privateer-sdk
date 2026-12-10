@@ -1,10 +1,13 @@
 package command
 
 import (
+	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/privateerproj/privateer-sdk/pluginkit"
+	"github.com/spf13/viper"
 )
 
 var (
@@ -81,6 +84,54 @@ func TestPublishManifestCommand(t *testing.T) {
 	}
 }
 
+// --catalogs-only skips the publish checks, so a plugin with no Publisher or
+// License still reports the catalogs `pvtr install --local` must cache.
+func TestPublishManifestCommand_CatalogsOnly(t *testing.T) {
+	o := &pluginkit.EvaluationOrchestrator{}
+	if err := o.AddCatalogs("openssf/osps-baseline@v2026.08.26"); err != nil {
+		t.Fatal(err)
+	}
+	ActiveEvaluationOrchestrator = o
+	t.Cleanup(func() { ActiveEvaluationOrchestrator = nil })
+
+	cmd := publishManifestCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"--" + pluginkit.CatalogsOnlyFlag})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("got %v, want nil", err)
+	}
+	var m pluginkit.PublishManifest
+	if err := json.Unmarshal(out.Bytes(), &m); err != nil {
+		t.Fatalf("decoding %q: %v", out.String(), err)
+	}
+	if len(m.Catalogs) != 1 || m.Catalogs[0] != "openssf/osps-baseline@v2026.08.26" {
+		t.Fatalf("got catalogs %v", m.Catalogs)
+	}
+}
+
+func TestPublishManifestCommand_SilencesUsageOnError(t *testing.T) {
+	ActiveEvaluationOrchestrator = &pluginkit.EvaluationOrchestrator{}
+	t.Cleanup(func() { ActiveEvaluationOrchestrator = nil })
+
+	cmd := publishManifestCommand()
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{})
+
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "Publisher") {
+		t.Fatalf("expected the command to surface the no-Publisher error, got %v", err)
+	}
+	if strings.Contains(stdout.String(), "Usage:") || strings.Contains(stderr.String(), "Usage:") {
+		t.Fatalf("expected no Cobra usage text on error, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "Publisher") {
+		t.Fatalf("expected concise error message on stderr, got %q", stderr.String())
+	}
+}
+
 func TestVersionCommand(t *testing.T) {
 	cmd := versionCommand(buildVersion, buildGitCommitHash, buildTime)
 	if cmd.Use != "version" {
@@ -91,5 +142,22 @@ func TestVersionCommand(t *testing.T) {
 	}
 	if cmd.Run == nil {
 		t.Error("Expected cmd.Run to be set")
+	}
+}
+
+func TestVersionCommandVerboseFlag(t *testing.T) {
+	defer viper.Reset()
+	cmd := versionCommand(buildVersion, buildGitCommitHash, buildTime)
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"-v"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("version -v returned an error: %v", err)
+	}
+	for _, want := range []string{"Commit:", buildGitCommitHash, "Build Time:", buildTime} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("verbose output %q does not contain %q", out.String(), want)
+		}
 	}
 }

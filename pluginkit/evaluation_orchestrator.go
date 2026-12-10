@@ -7,10 +7,10 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
-	"unsafe"
 
 	"github.com/gemaraproj/go-gemara"
 	"github.com/gemaraproj/go-gemara/gemaraconv"
@@ -63,6 +63,7 @@ type EvaluationOrchestrator struct {
 	requiredVars       []string
 	config             *config.Config
 	loader             DataLoader
+	changeManager      *ChangeManager
 	targetBuilder      TargetBuilder
 	benchmark          *BenchmarkReport
 	// sarifConverter replaces SARIF conversion in tests. We can't force a
@@ -90,6 +91,19 @@ type TargetBuilder func(*config.Config) gemara.Resource
 // this shared payload.
 func (v *EvaluationOrchestrator) AddLoader(loader DataLoader) {
 	v.loader = loader
+}
+
+// AddChangeManager registers the changes this plugin's steps may apply to the
+// target. Mobilize attaches it to every suite it runs, and only when the run
+// sets invasive: otherwise Apply refuses every change, even after the
+// deprecated ChangeManager.Allow. Changes applied during a suite are reverted
+// when the suite ends, and a failed revert marks the suite corrupted. Steps
+// reach the change manager through the plugin's own reference.
+func (v *EvaluationOrchestrator) AddChangeManager(cm *ChangeManager) {
+	if cm != nil {
+		cm.registered = true
+	}
+	v.changeManager = cm
 }
 
 // AddTargetBuilder sets the function that identifies the evaluated resource
@@ -409,6 +423,22 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	}
 	for _, suite := range v.possibleSuites {
 		v.resolveImports(suite)
+		v.warnRequirementIdConflicts(suite)
+	}
+
+	// Decide which suites run before loading any payload, so a loader that
+	// belongs only to an unrequested suite never runs.
+	// Report a run with nothing to evaluate before any loader can fail and
+	// hide that as a runtime error.
+	if len(v.possibleSuites) == 0 {
+		return NO_EVALUATION_SUITES("mob50")
+	}
+	planned, availableCatalogIDs := v.planSuites()
+	if len(planned) == 0 {
+		return NO_MATCHING_CATALOGS(v.config.Policy.ControlCatalogs, availableCatalogIDs, "mob60")
+	}
+	if err := v.checkApplicability(planned); err != nil {
+		return err
 	}
 
 	// Init before loadPayload so retrieval is timed; nil when off.
@@ -422,7 +452,7 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 		}
 	}
 
-	err := v.loadPayload()
+	err := v.loadPayload(planned)
 	if err != nil {
 		return BAD_LOADER(v.PluginName, err, "mob30")
 	}
@@ -439,36 +469,21 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	}
 
 	v.config.Logger.Trace("Mobilization beginning")
-	if len(v.possibleSuites) == 0 {
-		return NO_EVALUATION_SUITES("mob50")
+
+	if v.changeManager != nil {
+		v.changeManager.logger = v.config.Logger
+		if v.changeManager.Allowed && !v.config.Invasive {
+			v.changeManager.warnOnce("ChangeManager.Allow or Allowed has no effect on a change manager registered with AddChangeManager, and invasive is off, so its changes are refused; drop the Allow call or the Allowed setting")
+		}
 	}
 
-	availableCatalogIDs := make([]string, 0, len(v.possibleSuites))
-	for _, suite := range v.possibleSuites {
-		availableCatalogIDs = append(availableCatalogIDs, suite.CatalogId)
-	}
-
-	ran := map[*EvaluationSuite]bool{}
-	for _, catalog := range v.config.Policy.ControlCatalogs {
-		matches := v.matchSuites(catalog)
-		if len(matches) == 0 {
-			v.config.Logger.Warn("requested catalog did not match any available suite", "requested", catalog, "available", availableCatalogIDs)
-			continue
+	// corrupted halts the run: once a revert fails, no later suite may touch
+	// the target.
+	var corrupted error
+	for _, suite := range planned {
+		if v.changeManager != nil {
+			suite.AddChangeManager(v.changeManager)
 		}
-		if len(matches) > 1 {
-			ids := make([]string, len(matches))
-			for i, s := range matches {
-				ids[i] = s.CatalogId
-			}
-			v.config.Logger.Warn("requested catalog is ambiguous; name the full <namespace>/<id>@<version> coordinate", "requested", catalog, "matched", ids)
-			continue
-		}
-		suite := matches[0]
-		if ran[suite] {
-			v.config.Logger.Warn("requested catalog names a suite that already ran under another entry; skipping", "requested", catalog, "suite", suite.CatalogId)
-			continue
-		}
-		ran[suite] = true
 		err := suite.Evaluate(v.ServiceName)
 		if err != nil {
 			v.config.Logger.Error(err.Error())
@@ -483,24 +498,61 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 		}
 		v.stampEvaluationLog(suite)
 		v.Evaluation_Suites = append(v.Evaluation_Suites, suite)
-	}
-
-	if len(v.Evaluation_Suites) == 0 {
-		return NO_MATCHING_CATALOGS(v.config.Policy.ControlCatalogs, availableCatalogIDs, "mob60")
+		if suite.CorruptedState {
+			corrupted = err
+			v.config.Logger.Error("skipping the remaining catalogs", "after", suite.CatalogId)
+			break
+		}
 	}
 
 	v.config.Logger.Trace("Mobilization complete")
 
 	if !v.config.Write {
 		// Do not write results if the user has blocked it
-		return v.finalizeBenchmark(benchmarkStart)
+		return errors.Join(corrupted, v.finalizeBenchmark(benchmarkStart))
 	}
 	err = v.WriteResults()
 	benchErr := v.finalizeBenchmark(benchmarkStart) // before exiting, append benchmark results if present
 	if err != nil {
-		return err
+		return errors.Join(corrupted, err)
 	}
-	return benchErr
+	return errors.Join(corrupted, benchErr)
+}
+
+// planSuites resolves policy.catalogs to the suites this run evaluates, in
+// policy.catalogs order and each once. An entry that matches no suite, or more
+// than one, is logged and skipped. It also returns every registered suite id
+// for those messages and the no-match error.
+func (v *EvaluationOrchestrator) planSuites() (planned []*EvaluationSuite, available []string) {
+	available = make([]string, 0, len(v.possibleSuites))
+	for _, suite := range v.possibleSuites {
+		available = append(available, suite.CatalogId)
+	}
+
+	seen := map[*EvaluationSuite]bool{}
+	for _, catalog := range v.config.Policy.ControlCatalogs {
+		matches := v.matchSuites(catalog)
+		if len(matches) == 0 {
+			v.config.Logger.Warn("requested catalog did not match any available suite", "requested", catalog, "available", available)
+			continue
+		}
+		if len(matches) > 1 {
+			ids := make([]string, len(matches))
+			for i, s := range matches {
+				ids[i] = s.CatalogId
+			}
+			v.config.Logger.Warn("requested catalog is ambiguous; name the full <namespace>/<id>@<version> coordinate", "requested", catalog, "matched", ids)
+			continue
+		}
+		suite := matches[0]
+		if seen[suite] {
+			v.config.Logger.Warn("requested catalog names a suite that already ran under another entry; skipping", "requested", catalog, "suite", suite.CatalogId)
+			continue
+		}
+		seen[suite] = true
+		planned = append(planned, suite)
+	}
+	return planned, available
 }
 
 // matchSuites resolves a policy.catalogs entry to registered suites. An exact
@@ -738,28 +790,27 @@ func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result [
 	return nil
 }
 
-// loaderKey returns a comparable identifier for a DataLoader value, or nil if
-// loader is nil. Two loaders get the same key only when they are the same
-// function value: the same top-level function, or the same closure.
-//
-// It cannot use reflect.Value.Pointer, which returns the function's code
-// pointer. Every closure built from one function literal shares that code, so
-// loaders for different targets made in a loop or by a helper would collide,
-// and every suite after the first would silently get the first one's payload.
-// A func value is a pointer to its closure record, which holds the captured
-// variables and is distinct for each closure, so it is read as the key instead.
-func loaderKey(loader DataLoader) unsafe.Pointer {
+// loaderKey returns a unique comparable identifier for a DataLoader based on its
+// function pointer. Returns 0 if loader is nil.
+func loaderKey(loader DataLoader) uintptr {
 	if loader == nil {
-		return nil
+		return 0
 	}
-	return *(*unsafe.Pointer)(unsafe.Pointer(&loader))
+	return reflect.ValueOf(loader).Pointer()
 }
 
-// loadPayload loads the payload data to be referenced in assessments.
-// If multiple suites (or the orchestrator and a suite) use the same DataLoader,
-// the loader is only executed once and the resulting payload is reused.
-func (v *EvaluationOrchestrator) loadPayload() (err error) {
-	cache := make(map[unsafe.Pointer]any)
+// loadPayload loads the payload data to be referenced in assessments by the
+// given suites, the ones this run evaluates. A suite's own loader runs only if
+// that suite is in the list. If multiple suites (or the orchestrator and a
+// suite) use the same DataLoader, the loader is only executed once and the
+// resulting payload is reused.
+func (v *EvaluationOrchestrator) loadPayload(suites []*EvaluationSuite) (err error) {
+	cache := make(map[uintptr]any)
+	// A suite not in this run keeps no payload, including one from an earlier
+	// Mobilize, so apiCallsReported counts only what this run loaded.
+	for _, suite := range v.possibleSuites {
+		suite.payload = nil
+	}
 
 	if v.loader != nil {
 		key := loaderKey(v.loader)
@@ -772,7 +823,7 @@ func (v *EvaluationOrchestrator) loadPayload() (err error) {
 		v.Payload = data
 		cache[key] = data
 	}
-	for _, suite := range v.possibleSuites {
+	for _, suite := range suites {
 		if suite.loader != nil {
 			key := loaderKey(suite.loader)
 			if cached, ok := cache[key]; ok {

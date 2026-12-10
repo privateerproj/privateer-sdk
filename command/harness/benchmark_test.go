@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/go-hclog"
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/command"
@@ -263,6 +264,43 @@ func TestBenchmarkRunError(t *testing.T) {
 			}
 			if !tc.wantErr && err != nil {
 				t.Errorf("expected exit code %d to succeed, got: %v", tc.exitCode, err)
+			}
+		})
+	}
+}
+
+// The benchmark judges a plugin's Start result the way pvtr run does: an
+// unknown code, or TestPass with an error, fails the benchmark even when the
+// plugin wrote a report.
+func TestSettleBenchmarkStart(t *testing.T) {
+	boom := errors.New("boom")
+	for _, tc := range []struct {
+		name     string
+		code     int
+		err      error
+		wantCode int
+		wantLog  string
+	}{
+		{"passing run", TestPass, nil, TestPass, ""},
+		{"failed controls", TestFail, nil, TestFail, ""},
+		{"unknown code", 42, nil, InternalError, "unknown exit code 42"},
+		{"pass with error", TestPass, boom, InternalError, "plugin run returned an error: boom"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := hclog.New(&hclog.LoggerOptions{Output: &buf, Level: hclog.Error})
+			got := settleBenchmarkStart(logger, tc.code, tc.err)
+			if got != tc.wantCode {
+				t.Errorf("code = %d, want %d", got, tc.wantCode)
+			}
+			if failed := benchmarkRunError(got) != nil; failed != (tc.wantCode == InternalError) {
+				t.Errorf("benchmarkRunError(%d) failed = %v", got, failed)
+			}
+			if tc.wantLog == "" && buf.Len() > 0 {
+				t.Errorf("unexpected log: %s", buf.String())
+			}
+			if !strings.Contains(buf.String(), tc.wantLog) {
+				t.Errorf("log %q does not contain %q", buf.String(), tc.wantLog)
 			}
 		})
 	}

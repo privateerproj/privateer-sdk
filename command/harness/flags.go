@@ -3,8 +3,6 @@ package harness
 import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
-
-	"github.com/privateerproj/privateer-sdk/internal/oci"
 )
 
 // SetHarnessFlags registers the harness-global flags on a harness's root command
@@ -20,9 +18,9 @@ import (
 // first): flag > PVTR_* env > config.yml > the default shown here.
 func SetHarnessFlags(cmd *cobra.Command) {
 	// hub-url: the single configured grc.store endpoint; the OCI registry host is
-	// discovered from it (see oci.HubURL / clientkit hub.Discover). Also settable via the
+	// discovered from it (see HubURL / clientkit hub.Discover). Also settable via the
 	// hub-url config.yml key or the PVTR_HUB_URL environment variable.
-	cmd.PersistentFlags().String("hub-url", oci.DefaultHubURL, "grc.store hub base URL; the registry host is discovered from it")
+	cmd.PersistentFlags().String("hub-url", DefaultHubURL, "grc.store hub base URL; the registry host is discovered from it")
 	_ = viper.BindPFlag("hub-url", cmd.PersistentFlags().Lookup("hub-url"))
 
 	// autoinstall: when true, a `pvtr run` first installs any config-requested
