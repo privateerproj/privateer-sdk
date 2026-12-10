@@ -12,6 +12,7 @@ import (
 	"text/template"
 
 	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
 	hclog "github.com/hashicorp/go-hclog"
 	"github.com/spf13/viper"
 	"gopkg.in/yaml.v3"
@@ -21,13 +22,29 @@ import (
 	"github.com/privateerproj/privateer-sdk/utils"
 )
 
+// defaultTemplatesRepo is the upstream repo that plugin scaffolding is
+// generated from. Package-level var (not const) so tests can point it at a
+// local fixture repo instead of cloning over the network, the same pattern
+// execCommand below uses.
+var defaultTemplatesRepo = "https://github.com/privateerproj/plugin-generator-templates.git"
+
+// templatesRefEnvVar lets the templates ref be pinned without a bound CLI
+// flag, since pvtr (not this SDK) owns flag registration for this command.
+const templatesRefEnvVar = "PRIVATEER_TEMPLATES_REF"
+
 // PluginConfig holds the validated configuration for plugin generation.
 type PluginConfig struct {
 	TemplatesDir string
-	SourcePath   string
-	OutputDir    string
-	ServiceName  string
-	Organization string
+	// TemplatesRef is the branch, tag, or commit SHA to pin the templates
+	// clone to. Empty means "whatever is on the default branch right now".
+	TemplatesRef string
+	// TemplatesCommit is the commit SHA actually checked out, recorded for
+	// provenance. Empty when --local-templates was used instead of cloning.
+	TemplatesCommit string
+	SourcePath      string
+	OutputDir       string
+	ServiceName     string
+	Organization    string
 }
 
 // CatalogData extends gemara.ControlCatalog with additional fields for plugin generation.
@@ -113,6 +130,12 @@ func generatePlugin(logger hclog.Logger, cfg PluginConfig) (exitCode int) {
 		return InternalError
 	}
 
+	if cfg.TemplatesCommit != "" {
+		if err := writeTemplatesProvenance(cfg); err != nil {
+			logger.Warn(fmt.Sprintf("plugin generated, but recording templates provenance failed: %s", err))
+		}
+	}
+
 	if renderFailures > 0 {
 		logger.Error(fmt.Sprintf("%d template(s) failed to render", renderFailures))
 		return TestFail
@@ -187,11 +210,18 @@ func setupTemplatingEnvironment(logger hclog.Logger) (PluginConfig, int) {
 	if viper.GetString("local-templates") != "" {
 		cfg.TemplatesDir = viper.GetString("local-templates")
 	} else {
+		cfg.TemplatesRef = viper.GetString("templates-ref")
+		if cfg.TemplatesRef == "" {
+			cfg.TemplatesRef = os.Getenv(templatesRefEnvVar)
+		}
+
 		cfg.TemplatesDir = filepath.Join(os.TempDir(), "privateer-templates")
-		if err := setupTemplatesDir(cfg.TemplatesDir, logger); err != nil {
+		commit, err := setupTemplatesDir(cfg.TemplatesDir, cfg.TemplatesRef, logger)
+		if err != nil {
 			logger.Error(fmt.Sprintf("error setting up templates directory: %s", err))
 			return cfg, InternalError
 		}
+		cfg.TemplatesCommit = commit
 	}
 
 	cfg.OutputDir = viper.GetString("output-dir")
@@ -205,20 +235,79 @@ func setupTemplatingEnvironment(logger hclog.Logger) (PluginConfig, int) {
 	return cfg, TestPass
 }
 
-func setupTemplatesDir(templatesDir string, logger hclog.Logger) error {
+// setupTemplatesDir clones the plugin templates repo into templatesDir and
+// returns the resolved commit SHA that was checked out, so the caller can
+// record which exact templates a plugin was generated from.
+//
+// When ref is empty, the repo's default branch HEAD is used -- today that
+// is the only option, since the templates repo has not cut a tagged
+// release yet. When ref is a branch, tag, or commit SHA, that exact
+// revision is checked out instead, making the generated plugin's scaffold
+// reproducible and auditable later.
+func setupTemplatesDir(templatesDir string, ref string, logger hclog.Logger) (string, error) {
 	// Remove any old templates
-	err := os.RemoveAll(templatesDir)
-	if err != nil {
+	if err := os.RemoveAll(templatesDir); err != nil {
 		logger.Error("Failed to remove templates directory: %s", err)
 	}
 
-	// Pull latest templates from git
 	logger.Trace(fmt.Sprintf("Cloning templates repo to: %s", templatesDir))
-	_, err = git.PlainClone(templatesDir, false, &git.CloneOptions{
-		URL:      "https://github.com/privateerproj/plugin-generator-templates.git",
+	repo, err := git.PlainClone(templatesDir, false, &git.CloneOptions{
+		URL:      defaultTemplatesRepo,
 		Progress: os.Stdout,
 	})
-	return err
+	if err != nil {
+		return "", fmt.Errorf("error cloning templates repo: %w", err)
+	}
+
+	if ref != "" {
+		hash, err := resolveTemplatesRef(repo, ref)
+		if err != nil {
+			return "", fmt.Errorf("error resolving templates ref %q: %w", ref, err)
+		}
+		worktree, err := repo.Worktree()
+		if err != nil {
+			return "", fmt.Errorf("error getting templates worktree: %w", err)
+		}
+		if err := worktree.Checkout(&git.CheckoutOptions{Hash: *hash}); err != nil {
+			return "", fmt.Errorf("error checking out templates ref %q: %w", ref, err)
+		}
+	}
+
+	head, err := repo.Head()
+	if err != nil {
+		return "", fmt.Errorf("error reading templates HEAD: %w", err)
+	}
+	return head.Hash().String(), nil
+}
+
+// resolveTemplatesRef resolves a branch name, tag name, or commit SHA to a commit hash.
+func resolveTemplatesRef(repo *git.Repository, ref string) (*plumbing.Hash, error) {
+	candidates := []plumbing.Revision{
+		plumbing.Revision(ref),
+		plumbing.Revision("refs/tags/" + ref),
+		plumbing.Revision("refs/remotes/origin/" + ref),
+	}
+	for _, rev := range candidates {
+		if hash, err := repo.ResolveRevision(rev); err == nil {
+			return hash, nil
+		}
+	}
+	return nil, fmt.Errorf("could not resolve %q to a commit, tag, or branch", ref)
+}
+
+// writeTemplatesProvenance records which commit of the templates repo this
+// plugin was scaffolded from, so a generated plugin's starting point stays
+// reproducible and auditable after the fact. It is informational only;
+// nothing reads this file back at runtime.
+func writeTemplatesProvenance(cfg PluginConfig) error {
+	content := fmt.Sprintf(
+		"# Records the exact template source this plugin was generated from.\n"+
+			"source: %s\n"+
+			"commit: %s\n",
+		defaultTemplatesRepo, cfg.TemplatesCommit,
+	)
+	path := filepath.Join(cfg.OutputDir, ".privateer-templates-version")
+	return os.WriteFile(path, []byte(content), 0644)
 }
 
 func generateFileFromTemplate(data CatalogData, templatePath, templatesDir, outputDir string, logger hclog.Logger) error {
