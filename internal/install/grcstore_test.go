@@ -243,7 +243,7 @@ func TestCommitVerifiedInstall_CatalogsFirstThenBinaryAndEntry(t *testing.T) {
 		t.Errorf("expected a signed manifest entry, got %+v", entry)
 	}
 	out := w.String()
-	if !strings.Contains(out, "Successfully installed ossf/scanner:1.0.0") || !strings.Contains(out, "Warning: catalog openssf/old@1 is not published") {
+	if !strings.Contains(out, "Successfully installed ossf/scanner:1.0.0") || !strings.Contains(out, "Note: catalog openssf/old@1 is not published; using the copy bundled in the plugin") {
 		t.Errorf("unexpected output:\n%s", out)
 	}
 }
