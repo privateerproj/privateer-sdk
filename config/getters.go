@@ -2,8 +2,10 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 
 	"github.com/spf13/pflag"
@@ -241,7 +243,9 @@ func (c *Config) GetStringSlice(key string) []string {
 }
 
 // GetIntSlice retrieves the value associated with the given key as a slice of integers.
-// If the value is not a list of integers, it returns nil.
+// A JSON or TOML config decodes numbers as float64 or int64, so any whole
+// number that fits in an int is accepted. If the value is not a list of
+// whole numbers, it returns nil.
 //
 // Parameters:
 //   - key: The key name in the config vars.
@@ -251,7 +255,47 @@ func (c *Config) GetStringSlice(key string) []string {
 //   - nil: If the value is not a list of integers or the key does not exist.
 func (c *Config) GetIntSlice(key string) []int {
 	val, _ := c.GetVar(key)
-	return sliceOf[int](val)
+	if ints := sliceOf[int](val); ints != nil {
+		return ints
+	}
+	// Viper picks the decoder from the config file's extension: JSON decodes
+	// numbers as float64 and TOML as int64, so accept any whole number that
+	// fits in an int.
+	items, ok := val.([]interface{})
+	if !ok {
+		return nil
+	}
+	out := make([]int, 0, len(items))
+	for _, item := range items {
+		n, ok := toInt(item)
+		if !ok {
+			return nil
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// toInt converts a decoded config number to an int. It accepts any integer
+// kind and a float64 with no fractional part, and fails for a value that does
+// not fit in an int.
+func toInt(v interface{}) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int8, int16, int32, int64:
+		i := reflect.ValueOf(n).Int()
+		return int(i), int64(int(i)) == i
+	case uint, uint8, uint16, uint32, uint64:
+		u := reflect.ValueOf(n).Uint()
+		return int(u), u <= math.MaxInt
+	case float64:
+		if n != math.Trunc(n) || n < math.MinInt || n >= math.MaxInt {
+			return 0, false
+		}
+		return int(n), true
+	}
+	return 0, false
 }
 
 // GetBoolSlice retrieves a slice of boolean values from the configuration
