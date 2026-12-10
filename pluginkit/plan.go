@@ -99,11 +99,7 @@ func planRequirement(control *gemara.ControlEvaluation, assessment *gemara.Asses
 		Requirement:   assessment.Requirement.EntryId,
 		Applicability: assessment.Applicability,
 	}
-	for _, step := range assessment.Steps {
-		if step != nil {
-			p.Steps = append(p.Steps, step.String())
-		}
-	}
+	p.Steps = stepNames(assessment.Steps)
 
 	switch {
 	case invalidReason != "":
@@ -157,10 +153,26 @@ func (e *EvaluationSuite) planCatalog(requested string, configured []string) Cat
 	}
 	for _, evaluation := range evalLog.Evaluations {
 		for _, assessment := range evaluation.AssessmentLogs {
-			p.Requirements = append(p.Requirements, planRequirement(evaluation, assessment, e.invalid[assessment.Requirement.EntryId], configured))
+			id := assessment.Requirement.EntryId
+			plan := planRequirement(evaluation, assessment, e.invalid[id], configured)
+			// In benchmark mode the evaluation log holds timing wrappers;
+			// name the steps the plugin registered.
+			plan.Steps = stepNames(e.steps[id])
+			p.Requirements = append(p.Requirements, plan)
 		}
 	}
 	return p
+}
+
+// stepNames returns the names of the steps, skipping nil ones.
+func stepNames(steps []gemara.AssessmentStep) []string {
+	var names []string
+	for _, step := range steps {
+		if step != nil {
+			names = append(names, step.String())
+		}
+	}
+	return names
 }
 
 // Plan works out what Mobilize would evaluate for the configured target,

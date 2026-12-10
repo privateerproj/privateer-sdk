@@ -101,3 +101,18 @@ func TestPlanCatalog_ErrorsMatchEvaluate(t *testing.T) {
 		})
 	}
 }
+
+// In benchmark mode the run wraps each step to time it; a plan still names
+// the steps the plugin registered.
+func TestPlanCatalog_BenchmarkKeepsStepNames(t *testing.T) {
+	suite := planCatalogSuite(map[string][]gemara.AssessmentStep{"C01.TR01": {gemara.NamedStep("check", step_Pass), gemara.NamedStep("verify", step_Pass)}})
+	suite.config = setBasicConfig()
+	suite.config.Benchmark = true
+	p := suite.planCatalog("cat", []string{"a"})
+	if got := p.Requirements[0].Steps; len(got) != 2 || got[0] != "check" || got[1] != "verify" {
+		t.Errorf("steps = %v, want the registered names", got)
+	}
+	if p.Requirements[0].Status != PlanRuns {
+		t.Errorf("status = %s", p.Requirements[0].Status)
+	}
+}
