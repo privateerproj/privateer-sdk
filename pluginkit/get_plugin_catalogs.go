@@ -131,7 +131,7 @@ func checkAliases(data []byte) error {
 		return anchors.err
 	}
 	for _, anchor := range anchors.nodes {
-		name := anchor.Name.String()
+		name := anchorName(anchor.Name)
 		finder := &aliasFinder{name: name}
 		ast.Walk(finder, anchor.Value)
 		if finder.found != nil {
@@ -154,6 +154,13 @@ func checkAliases(data []byte) error {
 	return nil
 }
 
+// anchorName is the name the decoder files an anchor or alias under: the token's
+// value. The node's String() can spell it differently, which would let two
+// spellings of one name pass as two names.
+func anchorName(n ast.Node) string {
+	return n.GetToken().Value
+}
+
 // anchorCollector gathers anchors in document order. It records the first
 // anchor name defined twice, or the first alias with no anchor of its name
 // before it, in err.
@@ -169,7 +176,7 @@ func (c *anchorCollector) Visit(n ast.Node) ast.Visitor {
 	}
 	switch n := n.(type) {
 	case *ast.AnchorNode:
-		name, line := n.Name.String(), n.GetToken().Position.Line
+		name, line := anchorName(n.Name), n.GetToken().Position.Line
 		if first, ok := c.defined[name]; ok {
 			c.err = fmt.Errorf("malformed catalog YAML: anchor &%q at line %d is already defined at line %d", name, line, first)
 			return nil
@@ -180,9 +187,9 @@ func (c *anchorCollector) Visit(n ast.Node) ast.Visitor {
 		if n.Value == nil {
 			return c
 		}
-		if _, ok := c.defined[n.Value.String()]; !ok {
+		if _, ok := c.defined[anchorName(n.Value)]; !ok {
 			c.err = fmt.Errorf("malformed catalog YAML: alias *%q at line %d refers to an anchor not defined before it",
-				n.Value.String(), n.GetToken().Position.Line)
+				anchorName(n.Value), n.GetToken().Position.Line)
 			return nil
 		}
 	}
@@ -198,7 +205,7 @@ func (f *aliasFinder) Visit(n ast.Node) ast.Visitor {
 	if f.found != nil {
 		return nil
 	}
-	if a, ok := n.(*ast.AliasNode); ok && a.Value != nil && a.Value.String() == f.name {
+	if a, ok := n.(*ast.AliasNode); ok && a.Value != nil && anchorName(a.Value) == f.name {
 		f.found = a
 		return nil
 	}
@@ -227,11 +234,11 @@ func (c *nodeCounter) Visit(n ast.Node) ast.Visitor {
 	case *ast.AnchorNode:
 		inner := &nodeCounter{sizes: c.sizes}
 		ast.Walk(inner, n.Value)
-		c.sizes[n.Name.String()] = inner.total
+		c.sizes[anchorName(n.Name)] = inner.total
 		c.add(1 + inner.total)
 		return nil
 	case *ast.AliasNode:
-		size, ok := c.sizes[n.Value.String()]
+		size, ok := c.sizes[anchorName(n.Value)]
 		if !ok {
 			size = 1
 		}

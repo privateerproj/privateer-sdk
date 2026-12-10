@@ -72,6 +72,11 @@ func TestParseCatalogRefusesMalformedAliases(t *testing.T) {
 			wantErr: `anchor &"a" at line 3 is already defined at line 1`,
 		},
 		{
+			name:    "anchor name redefined with a different spelling",
+			yaml:    "x: &a [1]\ny: &b [*a]\nz: &'a' [*b]\n",
+			wantErr: `anchor &"a" at line 3 is already defined at line 1`,
+		},
+		{
 			name:    "expansion hidden by redefined anchors",
 			yaml:    redefinedLadder(8, 9),
 			wantErr: "is already defined at line",
