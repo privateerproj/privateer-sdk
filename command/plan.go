@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"time"
 
 	hclog "github.com/hashicorp/go-hclog"
 	"github.com/spf13/viper"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/privateerproj/privateer-sdk/config"
 	"github.com/privateerproj/privateer-sdk/pluginkit"
@@ -110,7 +112,8 @@ func lastLines(s string, n int) string {
 // PlanTargets plans every target pvtr run would run: the requested
 // targets, or only the one config.TargetName names, chosen and checked by
 // the same planRun as Run, so a missing plugin stops it the same way. It
-// plans the targets one at a time and returns their plans in config order.
+// plans as many targets at once as the concurrency setting allows, as Run
+// does, and returns their plans in config order.
 // The exit code is TestPass when every target has a plan its run would carry
 // out, and BadUsage when a run would stop or a plugin gave no plan.
 func PlanTargets(logger hclog.Logger, getPlugins func() []*PluginPkg) (plans []TargetPlan, exitCode int) {
@@ -123,13 +126,32 @@ func PlanTargets(logger hclog.Logger, getPlugins func() []*PluginPkg) (plans []T
 		logger.Error(errMsg)
 		return nil, BadUsage
 	}
+	limit, err := concurrencyLimit()
+	if err != nil {
+		logger.Error(err.Error())
+		return nil, BadUsage
+	}
+	if limit <= 0 {
+		limit = runtime.NumCPU()
+	}
+	limit = min(limit, max(maxConcurrency, runtime.NumCPU()))
+
+	plans = make([]TargetPlan, len(toRun))
+	var g errgroup.Group
+	g.SetLimit(limit)
+	for i, pluginPkg := range toRun {
+		g.Go(func() error {
+			plans[i] = planOne(pluginPkg)
+			return nil
+		})
+	}
+	_ = g.Wait() // planOne never returns an error; Wait is only the barrier
+
 	exitCode = TestPass
-	for _, pluginPkg := range toRun {
-		tp := planOne(pluginPkg)
+	for _, tp := range plans {
 		if tp.Error != "" || (tp.Plan != nil && tp.Plan.Error != "") {
 			exitCode = BadUsage
 		}
-		plans = append(plans, tp)
 	}
 	return plans, exitCode
 }

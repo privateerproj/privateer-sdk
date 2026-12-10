@@ -208,3 +208,34 @@ func TestPlanTargets_ExitCode(t *testing.T) {
 func hclogFor(r *processRun) hclog.Logger {
 	return hclog.New(&hclog.LoggerOptions{Output: &r.log, Level: hclog.Error})
 }
+
+// With concurrency, targets are planned at once and still come back in
+// config order.
+func TestPlanTargets_Concurrency(t *testing.T) {
+	r := planProcessRun(t, processPlugin,
+		processTarget{name: "a", mode: processPlugin, vars: outcome("pass")},
+		processTarget{name: "b", mode: processPlugin, vars: outcome("pass")},
+		processTarget{name: "c", mode: processPlugin, vars: outcome("pass")},
+	)
+	viper.Set("concurrency", 3)
+	plans, code := PlanTargets(hclogFor(r), func() []*PluginPkg { return r.pkgs })
+	if code != TestPass || len(plans) != 3 {
+		t.Fatalf("exit %d, plans %+v", code, plans)
+	}
+	for i, want := range []string{"a", "b", "c"} {
+		if plans[i].Target != want || plans[i].Plan == nil {
+			t.Errorf("plan %d = %+v, want target %s", i, plans[i], want)
+		}
+	}
+}
+
+func TestPlanTargets_BadConcurrency(t *testing.T) {
+	r := planProcessRun(t, processPlugin, processTarget{name: "a", mode: processPlugin, vars: outcome("pass")})
+	viper.Set("concurrency", "many")
+	if plans, code := PlanTargets(hclogFor(r), func() []*PluginPkg { return r.pkgs }); code != BadUsage || plans != nil {
+		t.Errorf("exit %d, plans %v", code, plans)
+	}
+	if !strings.Contains(r.log.String(), `concurrency must be a non-negative integer, got "many"`) {
+		t.Errorf("log:\n%s", r.log.String())
+	}
+}
