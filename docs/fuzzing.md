@@ -36,11 +36,12 @@ so the seeds act as ordinary regression tests.
 | --- | --- | --- |
 | `FuzzParseCatalog` | `pluginkit` | A catalog decodes or errors; it never panics or exhausts the stack or memory |
 | `FuzzParseCatalogCoordinate` | `pluginkit` | Accepted coordinates round-trip, and their cache paths stay under `catalogs/` |
-| `FuzzParseCoordinate` | `internal/install` | Accepted plugin coordinates are valid, not reserved, round-trip, and stay inside the binaries dir |
+| `FuzzParseCoordinate` | `internal/install` | Accepted plugin coordinates are valid, not reserved, round-trip, and their namespace/plugin-id path stays inside the binaries dir (the version is guarded at install time, in `pullVerifyInstall`) |
 | `FuzzNormalizeVersion` | `internal/install` | Normalizing is idempotent and only strips a leading `v` |
 | `FuzzPathInBinariesDir` | `internal/install` | Every accepted path resolves inside the binaries dir |
 | `FuzzLoad` | `internal/manifest` | `plugins.json` loads or errors, and is stable across save and reload |
 | `FuzzCompareVersions` | `internal/manifest` | Version ordering is reflexive, antisymmetric and transitive |
+| `FuzzGetPluginDetails` | `internal/oci` | A hub response is accepted only when it is for the coordinate that was requested |
 | `FuzzResolveRelease` | `internal/oci` | A hub response never resolves to a version other than the one asked for |
 | `FuzzCatalogRelease` | `internal/oci` | A catalog release is matched by its exact tag |
 | `FuzzVerifySignature` | `internal/verify` | No generated bundle passes the production signature check |
@@ -53,14 +54,20 @@ so the seeds act as ordinary regression tests.
 two semver versions as semver and anything else lexically, so a mix such as
 `10.0.0`, `5-bad!` and `9.0.0` has no consistent order.
 `FuzzCompareVersions` skips mixed triples, and
-`TestCompareVersionsMixedKindsNotTransitive` records the gap.
+`TestCompareVersionsMixedKindsNotTransitive` records the gap, which is tracked
+in #459.
 
 ## In CI
 
-The `Fuzz` workflow runs every target for 15 seconds on pull requests that
-change Go code, and for 5 minutes each in a weekly scheduled run. It can also
-be started by hand with a custom duration. When a target fails, the workflow
-uploads the failing inputs as the `fuzz-failures` artifact.
+The `Fuzz` workflow runs every target for 10 seconds on pull requests that
+change Go code, as a smoke pass, and for 5 minutes each in a weekly scheduled
+run. It can also be started by hand, choosing 1, 2 or 5 minutes per target.
+When a target fails, or the job runs out of time, the workflow uploads the
+failing inputs as the `fuzz-failures` artifact.
+
+The pull request job is not meant to be a required check: its paths filter
+skips pull requests that change no Go code, so a required check would stay
+pending on them.
 
 ## When a target fails
 

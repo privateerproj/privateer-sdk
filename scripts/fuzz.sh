@@ -15,7 +15,10 @@ pattern="${1:-./...}"
 failed=()
 ran=0
 while read -r pkg dir; do
-  targets=$(cd "$dir" && go test -list '^Fuzz' . | grep '^Fuzz' || true)
+  # A package whose tests do not build stops the script here (set -e), rather
+  # than being skipped as if it had no targets.
+  list=$(cd "$dir" && go test -list '^Fuzz' .)
+  targets=$(grep '^Fuzz' <<<"$list" || true)
   for target in $targets; do
     if ! grep -Eq -- "$filter" <<<"$target"; then
       continue

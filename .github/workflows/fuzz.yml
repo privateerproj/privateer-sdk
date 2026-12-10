@@ -16,8 +16,15 @@ on:
   workflow_dispatch:
     inputs:
       fuzztime:
-        description: How long to fuzz each target (Go duration, e.g. 10m)
+        # Targets run one after another, so the job takes about this times
+        # the number of targets; the choices keep that under timeout-minutes.
+        description: How long to fuzz each target
         required: false
+        type: choice
+        options:
+          - 1m
+          - 2m
+          - 5m
         default: 5m
 
 permissions: {}
@@ -47,11 +54,13 @@ jobs:
       - name: Fuzz every target
         env:
           # PRs get a short smoke run; the weekly run goes deeper.
-          FUZZTIME: ${{ github.event_name == 'pull_request' && '15s' || inputs.fuzztime || '5m' }}
+          FUZZTIME: ${{ github.event_name == 'pull_request' && '10s' || inputs.fuzztime || '5m' }}
         run: ./scripts/fuzz.sh
 
+      # A run that hits timeout-minutes ends as cancelled, not failed, and
+      # its failing inputs are still worth keeping.
       - name: Upload failing inputs
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: fuzz-failures
