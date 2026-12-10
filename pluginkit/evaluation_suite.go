@@ -44,11 +44,12 @@ type EvaluationSuite struct {
 	stepTimings []StepTiming // benchmark mode only
 }
 
-// AddChangeManager sets up the change manager for the evaluation suite.
+// AddChangeManager sets up the change manager for the evaluation suite. It
+// attaches and permits it only when the run sets invasive.
 func (e *EvaluationSuite) AddChangeManager(cm *ChangeManager) {
 	if e.config.Invasive && cm != nil {
 		e.changeManager = cm
-		e.changeManager.Allow()
+		e.changeManager.permit()
 	}
 }
 
