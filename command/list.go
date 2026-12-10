@@ -155,12 +155,12 @@ func renderPluginDetails(writer io.Writer, plugins []*PluginPkg) {
 	_, _ = fmt.Fprintln(writer, "| Plugin \t | Version \t | Installed \t| In Current Config \t|")
 	seen := make(map[string]bool)
 	for _, pluginPkg := range plugins {
-		rowKey := pluginPkg.Name + "@" + pluginPkg.Version
+		version := resolvedVersion(pluginPkg)
+		rowKey := pluginPkg.Name + "@" + version
 		if seen[rowKey] {
 			continue
 		}
 		seen[rowKey] = true
-		version := pluginPkg.Version
 		if version == "" {
 			version = "-" // unpinned (latest) or not installed
 		}
@@ -222,18 +222,36 @@ func getLocalPlugins() []*PluginPkg {
 	return plugins
 }
 
+// resolvedVersion returns the installed version from p.entry when available,
+// falling back to p.Version. Using this for inventory deduplication and display
+// avoids mutating an unpinned request's public Version ("").
+func resolvedVersion(p *PluginPkg) string {
+	if p.entry != nil && p.entry.Version != "" {
+		return p.entry.Version
+	}
+	return p.Version
+}
+
 // GetPlugins returns a combined list of all plugins (requested and local).
 // Used by Run to determine which plugins to execute.
 //
 // Requested plugins already carry their resolved binary path and Installed state
 // from NewPluginPkg (which consults the manifest by name+version), so they are
-// taken as-is. Installed plugins not requested in the config are then appended
-// for visibility in `list`.
+// taken as-is. Additional installed versions not already represented in the
+// requested set (matched by name+resolvedVersion) are then appended for
+// visibility in `list`.
 func GetPlugins() []*PluginPkg {
 	output := make([]*PluginPkg, 0)
 	output = append(output, getRequestedPlugins()...)
+
+	seen := make(map[string]bool, len(output))
+	for _, plugin := range output {
+		seen[plugin.Name+"@"+resolvedVersion(plugin)] = true
+	}
 	for _, plugin := range getLocalPlugins() {
-		if !Contains(output, plugin.Name) {
+		key := plugin.Name + "@" + resolvedVersion(plugin)
+		if !seen[key] {
+			seen[key] = true
 			output = append(output, plugin)
 		}
 	}
