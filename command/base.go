@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 )
 
 // SetBase sets the flags that are universal to every command. These are safe to
@@ -94,11 +95,15 @@ func ReadConfig() {
 		}
 	}
 
-	if err := viper.ReadInConfig(); err != nil {
-		var notFound viper.ConfigFileNotFoundError
-		if errors.As(err, &notFound) && configPath == "" {
-			return
-		}
+	err := viper.ReadInConfig()
+	var notFound viper.ConfigFileNotFoundError
+	if errors.As(err, &notFound) && configPath == "" {
+		err = nil
+	}
+	// Recorded for what must not run on a config that failed to load, such as
+	// pvtr update --prune.
+	configload.Record(err)
+	if err != nil {
 		log.Print("[ERROR] " + err.Error())
 	}
 }
