@@ -9,14 +9,21 @@ import (
 	"github.com/spf13/viper"
 )
 
+// providerNone is the ai_provider value that turns AI off, like an empty one.
+const providerNone = "none"
+
 // ConfigFromSDKConfig extracts the ai_* settings into a provider-neutral
-// Config. The configured return is false only when none are set,
-// distinguishing "intentionally disabled" from "misconfigured" (a non-nil
-// error, e.g. an unparseable ai_timeout).
+// Config. ai_provider alone decides whether AI is on: when it is unset, empty
+// or "none" the configured return is false and the other ai_* settings are
+// ignored, so a leftover value cannot turn AI on, and a target can opt out of
+// settings it inherits. A non-nil error means AI is on and misconfigured.
 func ConfigFromSDKConfig(config sdkconfig.Config) (Config, bool, error) {
 	providerText, err := getSDKConfigString(config, "ai_provider")
 	if err != nil {
 		return Config{}, true, err
+	}
+	if providerText == "" || strings.EqualFold(providerText, providerNone) {
+		return Config{}, false, nil
 	}
 	provider := Provider(providerText)
 	model, err := getSDKConfigString(config, "ai_model")
@@ -39,10 +46,6 @@ func ConfigFromSDKConfig(config sdkconfig.Config) (Config, bool, error) {
 	if err != nil {
 		return Config{}, true, err
 	}
-	if provider == "" && model == "" && apiKey == "" && baseURL == "" && timeoutText == "" && maxTokens == 0 {
-		return Config{}, false, nil
-	}
-
 	aiConfig := Config{
 		Provider:  provider,
 		Model:     model,
@@ -60,6 +63,22 @@ func ConfigFromSDKConfig(config sdkconfig.Config) (Config, bool, error) {
 	}
 
 	return aiConfig.Normalized(), true, nil
+}
+
+// IgnoredSettings returns the ai_* settings that have a value although
+// ai_provider is unset, so a caller can say they do nothing. An explicit
+// opt-out, an empty or "none" ai_provider, returns none.
+func IgnoredSettings(config sdkconfig.Config) []string {
+	if _, kind := config.GetVar("ai_provider"); kind != "missing" || viper.IsSet("ai_provider") {
+		return nil
+	}
+	var ignored []string
+	for _, key := range []string{"ai_model", "ai_api_key", "ai_base_url", "ai_timeout", "ai_max_tokens"} {
+		if value, kind := config.GetVar(key); (kind != "missing" && value != "") || viper.GetString(key) != "" {
+			ignored = append(ignored, key)
+		}
+	}
+	return ignored
 }
 
 // getSDKConfigString resolves on key presence, not value, so an explicit empty

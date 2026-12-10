@@ -15,6 +15,8 @@ import (
 	"github.com/gemaraproj/go-gemara"
 	"github.com/gemaraproj/go-gemara/gemaraconv"
 	"github.com/goccy/go-yaml"
+	"github.com/privateerproj/privateer-sdk/ai"
+	"github.com/privateerproj/privateer-sdk/ai/provider"
 	"github.com/privateerproj/privateer-sdk/config"
 	"github.com/privateerproj/privateer-sdk/utils"
 )
@@ -412,6 +414,15 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	v.setupConfig()
 	if v.config.Error != nil {
 		return BAD_CONFIG(v.config.Error, "mob10")
+	}
+
+	// A bad AI setting stops the run here. Found inside a step, it would only
+	// read as "needs review", the same as AI that was never configured.
+	if err := ai.CheckConfig(*v.config); err != nil {
+		return BAD_CONFIG(err, "mob15")
+	}
+	if ignored := provider.IgnoredSettings(*v.config); len(ignored) > 0 {
+		v.config.Logger.Warn("AI is off because ai_provider is not set; these settings are ignored", "settings", ignored)
 	}
 
 	if len(v.config.Policy.ControlCatalogs) == 0 {

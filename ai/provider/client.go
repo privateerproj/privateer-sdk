@@ -105,7 +105,9 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.Model) == "" {
 		return fmt.Errorf("ai model is required")
 	}
-	if strings.TrimSpace(c.APIKey) == "" {
+	// A custom base URL may be a local model or a gateway that takes no
+	// credential. The vendor's own endpoint always needs one.
+	if strings.TrimSpace(c.APIKey) == "" && strings.TrimSpace(c.BaseURL) == "" {
 		return fmt.Errorf("ai api key is required")
 	}
 	return nil
