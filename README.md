@@ -49,6 +49,17 @@ See the [plugin development guide](https://privateerproj.com/developer-reference
 - **[pkg.go.dev Documentation](https://pkg.go.dev/github.com/privateerproj/privateer-sdk)** - Complete API reference
 - **[SDK Documentation](https://privateerproj.com/developer-reference/)** - Developer guide and tutorials
 
+### Examples
+
+The `config`, `pluginkit` and `shared` packages carry runnable examples in
+their `example_test.go` files. They appear on pkg.go.dev next to the API they
+show, and `go test` runs them and checks their output, so they cannot drift
+from the code. Run only the examples with:
+
+```bash
+go test ./... -run Example
+```
+
 ## Local Development
 
 ### Prerequisites

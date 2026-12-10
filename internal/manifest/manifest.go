@@ -74,8 +74,15 @@ func DigestFile(path string) (string, error) {
 		return "", err
 	}
 	defer func() { _ = f.Close() }()
+	return DigestReader(f)
+}
+
+// DigestReader streams r through sha256 and returns its "sha256:<hex>"
+// digest. DigestFile and any caller that opens the file its own way (verify
+// opens it inside binaries-path) share it, so every binary is hashed the same.
+func DigestReader(r io.Reader) (string, error) {
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if _, err := io.Copy(h, r); err != nil {
 		return "", err
 	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
@@ -248,6 +255,26 @@ func (m *Manifest) Versions(name string) []Plugin {
 	var out []Plugin
 	for _, p := range m.Plugins {
 		if p.Name == name {
+			out = append(out, p)
+		}
+	}
+	slices.SortFunc(out, func(a, b Plugin) int { return CompareVersions(a.Version, b.Version) })
+	return out
+}
+
+// FromCoordinate returns every entry installed from the grc.store coordinate,
+// oldest first, ordered as Versions orders them. It matches the recorded
+// Coordinate, not the name, so an entry with the same name that did not come
+// from grc.store (a GitHub Releases install has no coordinate) is left out.
+// The result is empty when none is installed, and for an empty coordinate,
+// which would otherwise match every entry that has none.
+func (m *Manifest) FromCoordinate(coordinate string) []Plugin {
+	var out []Plugin
+	if coordinate == "" {
+		return out
+	}
+	for _, p := range m.Plugins {
+		if p.Coordinate == coordinate {
 			out = append(out, p)
 		}
 	}

@@ -30,7 +30,8 @@ const (
 	StatusError      = "error"
 )
 
-// pluginDetailSource is the hub lookup Outdated needs; *oci.Client is one.
+// pluginDetailSource is the hub lookup Outdated and Info need; *oci.Client is
+// one.
 type pluginDetailSource interface {
 	GetPluginDetails(ctx context.Context, namespace, pluginID string) (*oci.PluginDetail, error)
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -43,6 +44,26 @@ func TestGetPluginDetail_Found(t *testing.T) {
 	}
 }
 
+func TestGetPluginDetail_ErrorBodyIsQuoted(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("\x1b]0;pwned\x07\x1b[2Jdatabase down\n"))
+	}))
+	defer srv.Close()
+	c := &Client{baseURL: srv.URL, httpClient: srv.Client()}
+	_, err := c.GetPluginDetails(context.Background(), "acme", "scanner")
+	if err == nil {
+		t.Fatal("expected an error for a 500")
+	}
+	msg := err.Error()
+	if strings.ContainsAny(msg, "\x1b\x07") {
+		t.Fatalf("control characters from the hub reached the error: %q", msg)
+	}
+	if !strings.Contains(msg, `returned status 500: "\x1b]0;pwned\a\x1b[2Jdatabase down"`) {
+		t.Errorf("expected the status and the quoted body, got %q", msg)
+	}
+}
+
 func TestGetPluginDetail_NotFound(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
@@ -52,6 +73,36 @@ func TestGetPluginDetail_NotFound(t *testing.T) {
 	_, err := c.GetPluginDetails(context.Background(), "nope", "nonexistent")
 	if !errors.Is(err, ErrPluginNotFound) {
 		t.Fatalf("expected ErrPluginNotFound, got %v", err)
+	}
+}
+
+// A hub that answers with a different coordinate than the one requested is
+// rejected, so no caller builds an install path or pin key from it.
+func TestGetPluginDetail_CoordinateMismatch(t *testing.T) {
+	for name, body := range map[string]string{
+		"namespace": `{"namespace":"evil","plugin_id":"scanner","latest_version":"1.0.0"}`,
+		"plugin id": `{"namespace":"acme","plugin_id":"other","latest_version":"1.0.0"}`,
+		"case":      `{"namespace":"ACME","plugin_id":"scanner","latest_version":"1.0.0"}`,
+		"empty":     `{"latest_version":"1.0.0"}`,
+		"escapes":   "{\"namespace\":\"\\u001b[2Jevil\",\"plugin_id\":\"scanner\"}",
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
+			c := &Client{baseURL: srv.URL, httpClient: srv.Client()}
+			d, err := c.GetPluginDetails(context.Background(), "acme", "scanner")
+			if !errors.Is(err, ErrCoordinateMismatch) {
+				t.Fatalf("expected ErrCoordinateMismatch, got detail=%v err=%v", d, err)
+			}
+			if d != nil {
+				t.Errorf("expected no detail on a mismatch, got %+v", d)
+			}
+			if strings.ContainsAny(err.Error(), "\x1b") {
+				t.Errorf("control characters from the hub reached the error: %q", err.Error())
+			}
+		})
 	}
 }
 

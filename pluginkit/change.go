@@ -3,6 +3,9 @@ package pluginkit
 
 import (
 	"fmt"
+	"os"
+
+	"github.com/hashicorp/go-hclog"
 )
 
 // ApplyFunc is a prepared function to apply a change.
@@ -15,8 +18,29 @@ type RevertFunc func(interface{}) error
 type ChangeManager struct {
 	// Changes is a map of change names to Change objects, so that multiple changes can be tracked and reused.
 	Changes map[string]*Change `yaml:"changes"`
-	// Allowed must be set to true before any change can be applied.
+	// Allowed lets Apply run changes, as Allow does, on a change manager that
+	// is not registered with EvaluationOrchestrator.AddChangeManager. A
+	// registered one ignores it.
+	//
+	// Deprecated: Allowed permits changes even when the run has invasive
+	// off, and a future major release will stop it from permitting them.
+	// Register the change manager with EvaluationOrchestrator.AddChangeManager
+	// and set invasive instead. Permitted reports whether Apply will run.
 	Allowed bool `yaml:"allowed,omitempty"`
+	// permitted is set by the SDK, and only when invasive is on. It is the
+	// only gate for a registered change manager; one that is not registered
+	// also runs changes when the deprecated Allowed is set. It guards against
+	// accidental changes and is not a security boundary: loaders get the
+	// config before the manager is attached, and a plugin can change the
+	// target without the manager at all.
+	permitted bool
+	// registered is set by EvaluationOrchestrator.AddChangeManager. A
+	// registered change manager ignores the deprecated Allowed.
+	registered bool
+	// logger is the run's logger. The SDK sets it in Mobilize.
+	logger hclog.Logger
+	// warned holds the warnings already logged, so each is logged once.
+	warned map[string]bool
 	// CorruptedState is true if any change has failed to apply or revert, indicating that the system may be in a bad state.
 	CorruptedState bool `yaml:"bad-state,omitempty"`
 }
@@ -43,8 +67,46 @@ type Change struct {
 	CorruptedState bool `yaml:"bad-state,omitempty"`
 }
 
+// allowDeprecated is logged, once per change manager, when Allow is called.
+const allowDeprecated = "ChangeManager.Allow and Allowed are deprecated and will stop permitting changes in a future major release; register the change manager with EvaluationOrchestrator.AddChangeManager and set invasive"
+
+// allowApplied is logged, once per change manager, when Apply runs a change
+// only because Allowed is set. It differs from allowDeprecated so that a
+// plugin calling Allow in main, before Serve, still gets a line out once the
+// host shows the plugin's output.
+const allowApplied = "change applied only because the deprecated ChangeManager.Allow or Allowed permits it; register the change manager with EvaluationOrchestrator.AddChangeManager and set invasive"
+
 // Allow marks changes as allowed to be applied.
+//
+// Allow has no effect on a change manager registered with
+// EvaluationOrchestrator.AddChangeManager.
+//
+// Deprecated: Allow permits changes even when the run has invasive off, and
+// a future major release will stop it from permitting them. Register the
+// change manager with EvaluationOrchestrator.AddChangeManager instead; the
+// SDK permits it when the run sets invasive.
 func (cm *ChangeManager) Allow() {
+	cm.Allowed = true
+	cm.warnOnce(allowDeprecated)
+}
+
+// Permitted reports whether Apply may run changes now: the SDK permitted
+// this change manager for an invasive run, or the deprecated Allow or
+// Allowed did on a manager that is not registered, and the target state is
+// not corrupted.
+func (cm *ChangeManager) Permitted() bool {
+	return (cm.permitted || cm.allowedUnregistered()) && !cm.CorruptedState
+}
+
+// allowedUnregistered reports whether the deprecated Allowed permits
+// changes: it does only on a change manager that is not registered.
+func (cm *ChangeManager) allowedUnregistered() bool {
+	return cm.Allowed && !cm.registered
+}
+
+// permit lets Apply run changes. The SDK calls it only when invasive is on.
+func (cm *ChangeManager) permit() {
+	cm.permitted = true
 	cm.Allowed = true
 }
 
@@ -63,9 +125,20 @@ func (c *Change) AddFunctions(applyFunc ApplyFunc, revertFunc RevertFunc) {
 }
 
 // Apply executes the prepared function for the change.
-// It will not apply the change if it is not allowed, or if it has already been applied and not reverted.
+// It will not apply the change unless the SDK permitted this change manager
+// for an invasive run, or the deprecated Allow or Allowed did on a manager
+// that is not registered, or if it has already been applied and not
+// reverted. It refuses every change once the target state may be corrupted.
 func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput any) (success bool, target any) {
-	if !cm.Allowed {
+	if !cm.permitted {
+		if !cm.allowedUnregistered() {
+			cm.warnOnce("change refused: the change manager is not registered with AddChangeManager, invasive is off, or Apply ran before Mobilize attached it (for example from a loader); later refusals are not logged", "change", changeName)
+			return false, nil
+		}
+		cm.warnOnce(allowApplied, "change", changeName)
+	}
+	if cm.CorruptedState {
+		cm.warnOnce("change refused: target state may be corrupted; later refusals are not logged", "change", changeName)
 		return false, nil
 	}
 	change, exists := cm.Changes[changeName]
@@ -77,6 +150,45 @@ func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput
 		cm.CorruptedState = true
 	}
 	return success, target
+}
+
+// warnOnce logs msg the first time this manager sees it, so a plugin that
+// calls Apply in every step gets one line, not one per step. Once Mobilize
+// attaches the run's logger, the line goes there, so it follows the log file
+// and JSON logging: at Warn when that logger logs warnings, and otherwise at
+// Error, so it still shows at the default level and only --loglevel off
+// silences it. Before Mobilize attaches a logger, as from Allow in main or a
+// standalone manager, it goes to stderr.
+func (cm *ChangeManager) warnOnce(msg string, args ...any) {
+	if cm.warned[msg] {
+		return
+	}
+	if cm.warned == nil {
+		cm.warned = map[string]bool{}
+	}
+	cm.warned[msg] = true
+	switch {
+	case cm.logger == nil:
+		stderrLogger().Warn(msg, args...)
+	case cm.logger.IsWarn():
+		cm.logger.Warn(msg, args...)
+	default:
+		cm.logger.Error(msg, args...)
+	}
+}
+
+// stderrLogger returns a Warn level logger on the os.Stderr in place at call
+// time. It is built at call time because go-plugin replaces os.Stderr when
+// the plugin starts serving. From then on go-plugin copies these lines to the
+// user as they are. A line written before Serve, such as from Allow in main,
+// is read by the host as a plain stderr line and logged at the level in its
+// "[WARN]" prefix, so it shows only when the host's log level includes warn.
+func stderrLogger() hclog.Logger {
+	return hclog.New(&hclog.LoggerOptions{
+		Level:       hclog.Warn,
+		Output:      os.Stderr,
+		DisableTime: true,
+	})
 }
 
 // Revert reverts a specific change by name.
@@ -105,6 +217,10 @@ func (cm *ChangeManager) RevertAll() {
 // It will not apply the change if it has already been applied and not reverted.
 // It will also not apply the change if it is not allowed.
 func (c *Change) apply(targetName string, changeInput any) (success bool, target any) {
+	// Take the target name given here before precheck requires one.
+	if targetName != "" {
+		c.TargetName = targetName
+	}
 	err := c.precheck()
 	// Return error if precheck fails
 	if err != nil {
@@ -117,7 +233,6 @@ func (c *Change) apply(targetName string, changeInput any) (success bool, target
 		return true, c.TargetObject
 	}
 
-	c.TargetName = targetName
 	c.TargetObject, err = c.applyFunc(changeInput)
 	if err != nil {
 		c.CorruptedState = true
@@ -130,9 +245,9 @@ func (c *Change) apply(targetName string, changeInput any) (success bool, target
 }
 
 // revert reverts the change by executing the revert function.
-// It does nothing if it has not been applied.
+// It does nothing if it has not been applied, or if it is already reverted.
 func (c *Change) revert(data interface{}) {
-	if !c.Applied {
+	if !c.Applied || c.Reverted {
 		return
 	}
 	err := c.precheck()
