@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -131,4 +132,43 @@ func PlanTargets(logger hclog.Logger, getPlugins func() []*PluginPkg) (plans []T
 		plans = append(plans, tp)
 	}
 	return plans, exitCode
+}
+
+// WriteTargetPlansText writes each target's plan as text, one after
+// another, a target with no plan with the reason, and a last line summing
+// the requirements of every plan by status.
+func WriteTargetPlansText(w io.Writer, plans []TargetPlan) error {
+	totals := map[string]int{}
+	for i, tp := range plans {
+		if i > 0 {
+			if _, err := fmt.Fprintln(w); err != nil {
+				return err
+			}
+		}
+		if tp.Plan == nil {
+			if _, err := fmt.Fprintf(w, "%s (%s): no plan: %s\n", tp.Target, tp.Plugin, tp.Error); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := pluginkit.WritePlanText(w, *tp.Plan); err != nil {
+			return err
+		}
+		for _, status := range pluginkit.PlanStatuses {
+			totals[status] += tp.Plan.Count(status)
+		}
+	}
+	parts := make([]string, 0, len(pluginkit.PlanStatuses))
+	for _, status := range pluginkit.PlanStatuses {
+		parts = append(parts, fmt.Sprintf("%d %s", totals[status], strings.ReplaceAll(status, "-", " ")))
+	}
+	_, err := fmt.Fprintf(w, "\n%s: %s\n", pluralTargets(len(plans)), strings.Join(parts, ", "))
+	return err
+}
+
+func pluralTargets(n int) string {
+	if n == 1 {
+		return "1 target"
+	}
+	return fmt.Sprintf("%d targets", n)
 }
