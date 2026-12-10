@@ -64,8 +64,9 @@ func adaptTypedSteps[S ~func(T) (gemara.Result, string, gemara.ConfidenceLevel),
 // step family that consumes a different payload.
 //
 // Pass nil for loader to inherit the shared orchestrator payload configured via AddLoader.
-// A non-nil loader overrides the orchestrator loader for this suite; identical loaders
-// across suites are deduplicated and executed only once.
+// A non-nil loader overrides the orchestrator loader for this suite and runs once
+// for it. To load data once for several suites, pass each the loader returned by
+// one SharedLoader call.
 func AddEvaluationSuiteTyped[S ~func(T) (gemara.Result, string, gemara.ConfidenceLevel), T any](
 	v *EvaluationOrchestrator, catalogId string, loader DataLoader, steps map[string][]S,
 ) error {
@@ -77,8 +78,8 @@ func AddEvaluationSuiteTyped[S ~func(T) (gemara.Result, string, gemara.Confidenc
 // mirroring AddEvaluationSuiteForAllCatalogs.
 //
 // Pass nil for loader to inherit the shared orchestrator payload configured via AddLoader.
-// A non-nil loader overrides the orchestrator loader; identical loaders across suites are
-// deduplicated and executed only once.
+// A non-nil loader overrides the orchestrator loader and is shared by the suites
+// registered here, so it runs once per mobilization however many of them run.
 func AddEvaluationSuiteTypedForAllCatalogs[S ~func(T) (gemara.Result, string, gemara.ConfidenceLevel), T any](
 	v *EvaluationOrchestrator, loader DataLoader, steps map[string][]S,
 ) error {
@@ -87,6 +88,7 @@ func AddEvaluationSuiteTypedForAllCatalogs[S ~func(T) (gemara.Result, string, ge
 		return BAD_CATALOG(v.PluginName, "no catalogs declared or loaded", "aac10")
 	}
 	adapted := adaptTypedSteps[S, T](steps)
+	loader = v.SharedLoader(loader)
 	for _, catalogId := range ids {
 		if err := v.AddEvaluationSuite(catalogId, loader, adapted); err != nil {
 			return err
