@@ -16,6 +16,7 @@ import (
 	"github.com/gemaraproj/go-gemara/gemaraconv"
 
 	"github.com/goccy/go-yaml"
+	"github.com/hashicorp/go-hclog"
 	"github.com/privateerproj/privateer-sdk/config"
 	"github.com/privateerproj/privateer-sdk/shared"
 )
@@ -1640,4 +1641,195 @@ func TestLoadPayload_OnlyGivenSuites(t *testing.T) {
 	if got := o.possibleSuites[2].payload; got != "shared" {
 		t.Errorf("cat-c payload = %v, want the orchestrator payload", got)
 	}
+}
+
+// TestMobilize_ChangeManager runs a step that applies a change through the
+// change manager the plugin registered with AddChangeManager.
+func TestMobilize_ChangeManager(t *testing.T) {
+	type counts struct{ applied, reverted int }
+	type result struct {
+		o   *EvaluationOrchestrator
+		cm  *ChangeManager
+		c   counts
+		err error
+		log string
+	}
+	// runWith runs one or more catalogs whose step applies the "push" change
+	// through cm, which the plugin registered with AddChangeManager.
+	runWith := func(t *testing.T, cm *ChangeManager, invasive bool, revertErr error, catalogs ...string) result {
+		t.Helper()
+		var c counts
+		change := Change{Description: "push a test commit"}
+		change.AddFunctions(
+			func(any) (any, error) { c.applied++; return "commit", nil },
+			func(any) error { c.reverted++; return revertErr },
+		)
+		cm.AddChange("push", change)
+
+		cfg := setBasicConfig()
+		cfg.Write = false
+		cfg.Invasive = invasive
+		cfg.Policy.ControlCatalogs = catalogs
+		// The default level: change manager warnings must still reach the run log.
+		var runLog strings.Builder
+		cfg.Logger = hclog.New(&hclog.LoggerOptions{Output: &runLog, Level: hclog.Error})
+		step := func(_ interface{}) (gemara.Result, string, gemara.ConfidenceLevel) {
+			if ok, _ := cm.Apply("push", "repo", nil); !ok {
+				return gemara.Failed, "change not applied", gemara.High
+			}
+			return gemara.Passed, "change applied", gemara.High
+		}
+		o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg}
+		for _, id := range []string{"cat-a", "cat-b"} {
+			cat := getTestCatalogWithID(id)
+			o.possibleSuites = append(o.possibleSuites, &EvaluationSuite{CatalogId: id, catalog: cat, source: cat, config: cfg, steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step}}})
+		}
+		o.AddChangeManager(cm)
+		var err error
+		if stderr := captureStderr(t, func() { err = o.Mobilize() }); stderr != "" {
+			t.Errorf("a registered manager wrote to stderr:\n%s", stderr)
+		}
+		return result{o, cm, c, err, runLog.String()}
+	}
+	run := func(t *testing.T, invasive bool, revertErr error, catalogs ...string) result {
+		t.Helper()
+		return runWith(t, &ChangeManager{}, invasive, revertErr, catalogs...)
+	}
+
+	t.Run("invasive off refuses the change", func(t *testing.T) {
+		r := run(t, false, nil, "cat-a")
+		if r.err != nil {
+			t.Fatalf("unexpected error: %v", r.err)
+		}
+		if r.c.applied != 0 || r.c.reverted != 0 {
+			t.Errorf("applied=%d reverted=%d, want 0 and 0", r.c.applied, r.c.reverted)
+		}
+		if got := r.o.Evaluation_Suites[0].Result; got != gemara.Failed {
+			t.Errorf("suite result = %v, want Failed from the refused change", got)
+		}
+		if !strings.Contains(r.log, "invasive is off") {
+			t.Errorf("no warning for the refused change; log:\n%s", r.log)
+		}
+	})
+
+	t.Run("invasive on applies and reverts once", func(t *testing.T) {
+		r := run(t, true, nil, "cat-a")
+		if r.err != nil {
+			t.Fatalf("unexpected error: %v", r.err)
+		}
+		if r.c.applied != 1 || r.c.reverted != 1 {
+			t.Errorf("applied=%d reverted=%d, want 1 and 1", r.c.applied, r.c.reverted)
+		}
+		if !r.cm.Changes["push"].Reverted || r.cm.Changes["push"].TargetName != "repo" {
+			t.Errorf("change after run: %+v", r.cm.Changes["push"])
+		}
+		if code := ExitCodeFor(r.o, r.err); code != shared.TestPass {
+			t.Errorf("exit code = %d, want TestPass (%d)", code, shared.TestPass)
+		}
+	})
+
+	t.Run("failed revert halts the run and exits InternalError", func(t *testing.T) {
+		r := run(t, true, errors.New("revert failed"), "cat-a", "cat-b")
+		if !errors.Is(r.err, ErrRuntime) {
+			t.Fatalf("err = %v, want CORRUPTION_FOUND", r.err)
+		}
+		if code := ExitCodeFor(r.o, r.err); code != shared.InternalError {
+			t.Errorf("exit code = %d, want InternalError (%d)", code, shared.InternalError)
+		}
+		if r.c.applied != 1 || r.c.reverted != 1 {
+			t.Errorf("applied=%d reverted=%d, want 1 and 1: cat-b must not run", r.c.applied, r.c.reverted)
+		}
+		if len(r.o.Evaluation_Suites) != 1 || !r.o.Evaluation_Suites[0].CorruptedState {
+			t.Errorf("want only cat-a, marked corrupted; got %d suites", len(r.o.Evaluation_Suites))
+		}
+	})
+
+	t.Run("a registered manager that called Allow is refused with invasive off", func(t *testing.T) {
+		cm := &ChangeManager{}
+		captureStderr(t, cm.Allow)
+		r := runWith(t, cm, false, nil, "cat-a")
+		if r.err != nil {
+			t.Fatalf("unexpected error: %v", r.err)
+		}
+		// A change applied here would never be reverted, since the SDK does
+		// not attach the manager to a run with invasive off.
+		if r.c.applied != 0 || r.c.reverted != 0 {
+			t.Errorf("applied=%d reverted=%d, want 0 and 0", r.c.applied, r.c.reverted)
+		}
+		if got := r.o.Evaluation_Suites[0].Result; got != gemara.Failed {
+			t.Errorf("suite result = %v, want Failed from the refused change", got)
+		}
+		if strings.Count(r.log, "ChangeManager.Allow or Allowed has no effect on a change manager registered with AddChangeManager") != 1 || !strings.Contains(r.log, "drop the Allow call") {
+			t.Errorf("want one line telling the plugin to drop Allow:\n%s", r.log)
+		}
+		if strings.Contains(r.log, "change applied only because") {
+			t.Errorf("the run log says Allow applied a change:\n%s", r.log)
+		}
+	})
+
+	t.Run("a registered manager that called Allow applies and reverts with invasive on", func(t *testing.T) {
+		cm := &ChangeManager{}
+		captureStderr(t, cm.Allow)
+		r := runWith(t, cm, true, nil, "cat-a")
+		if r.err != nil {
+			t.Fatalf("unexpected error: %v", r.err)
+		}
+		if r.c.applied != 1 || r.c.reverted != 1 {
+			t.Errorf("applied=%d reverted=%d, want 1 and 1", r.c.applied, r.c.reverted)
+		}
+		if strings.Contains(r.log, "has no effect") || strings.Contains(r.log, "change applied only because") {
+			t.Errorf("an invasive run warned about Allow:\n%s", r.log)
+		}
+	})
+
+	t.Run("a registered manager that called Allow warns when invasive is off", func(t *testing.T) {
+		cm := &ChangeManager{}
+		captureStderr(t, cm.Allow)
+		cfg := setBasicConfig()
+		cfg.Write = false
+		cfg.Policy.ControlCatalogs = []string{"cat-a"}
+		var runLog strings.Builder
+		cfg.Logger = hclog.New(&hclog.LoggerOptions{Output: &runLog, Level: hclog.Error})
+		cat := getTestCatalogWithID("cat-a")
+		o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
+			{CatalogId: "cat-a", catalog: cat, source: cat, config: cfg, steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step_Pass}}},
+		}}
+		o.AddChangeManager(cm)
+		var err error
+		out := captureStderr(t, func() { err = o.Mobilize() })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if strings.Contains(out, "ChangeManager.Allow or Allowed has no effect on a change manager registered with AddChangeManager") {
+			t.Errorf("warning went to stderr, want the run logger:\n%s", out)
+		}
+		if !strings.Contains(runLog.String(), "[ERROR]") || !strings.Contains(runLog.String(), "ChangeManager.Allow or Allowed has no effect on a change manager registered with AddChangeManager") {
+			t.Errorf("no warning for Allow in the run log at the default level:\n%s", runLog.String())
+		}
+	})
+	t.Run("Mobilize gives the manager the run logger when it logs warnings", func(t *testing.T) {
+		cm := &ChangeManager{}
+		captureStderr(t, cm.Allow)
+		cfg := setBasicConfig()
+		cfg.Write = false
+		cfg.Policy.ControlCatalogs = []string{"cat-a"}
+		var runLog strings.Builder
+		cfg.Logger = hclog.New(&hclog.LoggerOptions{Output: &runLog, Level: hclog.Warn})
+		cat := getTestCatalogWithID("cat-a")
+		o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
+			{CatalogId: "cat-a", catalog: cat, source: cat, config: cfg, steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step_Pass}}},
+		}}
+		o.AddChangeManager(cm)
+		var err error
+		out := captureStderr(t, func() { err = o.Mobilize() })
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if strings.Contains(out, "ChangeManager.Allow or Allowed has no effect on a change manager registered with AddChangeManager") {
+			t.Errorf("warning went to stderr, want the run logger:\n%s", out)
+		}
+		if !strings.Contains(runLog.String(), "ChangeManager.Allow or Allowed has no effect on a change manager registered with AddChangeManager") {
+			t.Errorf("no warning for Allow in the run log:\n%s", runLog.String())
+		}
+	})
 }

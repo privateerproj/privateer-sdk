@@ -63,6 +63,7 @@ type EvaluationOrchestrator struct {
 	requiredVars       []string
 	config             *config.Config
 	loader             DataLoader
+	changeManager      *ChangeManager
 	targetBuilder      TargetBuilder
 	benchmark          *BenchmarkReport
 	// sarifConverter replaces SARIF conversion in tests. We can't force a
@@ -90,6 +91,19 @@ type TargetBuilder func(*config.Config) gemara.Resource
 // this shared payload.
 func (v *EvaluationOrchestrator) AddLoader(loader DataLoader) {
 	v.loader = loader
+}
+
+// AddChangeManager registers the changes this plugin's steps may apply to the
+// target. Mobilize attaches it to every suite it runs, and only when the run
+// sets invasive: otherwise Apply refuses every change, even after the
+// deprecated ChangeManager.Allow. Changes applied during a suite are reverted
+// when the suite ends, and a failed revert marks the suite corrupted. Steps
+// reach the change manager through the plugin's own reference.
+func (v *EvaluationOrchestrator) AddChangeManager(cm *ChangeManager) {
+	if cm != nil {
+		cm.registered = true
+	}
+	v.changeManager = cm
 }
 
 // AddTargetBuilder sets the function that identifies the evaluated resource
@@ -456,7 +470,20 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 
 	v.config.Logger.Trace("Mobilization beginning")
 
+	if v.changeManager != nil {
+		v.changeManager.logger = v.config.Logger
+		if v.changeManager.Allowed && !v.config.Invasive {
+			v.changeManager.warnOnce("ChangeManager.Allow or Allowed has no effect on a change manager registered with AddChangeManager, and invasive is off, so its changes are refused; drop the Allow call or the Allowed setting")
+		}
+	}
+
+	// corrupted halts the run: once a revert fails, no later suite may touch
+	// the target.
+	var corrupted error
 	for _, suite := range planned {
+		if v.changeManager != nil {
+			suite.AddChangeManager(v.changeManager)
+		}
 		err := suite.Evaluate(v.ServiceName)
 		if err != nil {
 			v.config.Logger.Error(err.Error())
@@ -471,20 +498,25 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 		}
 		v.stampEvaluationLog(suite)
 		v.Evaluation_Suites = append(v.Evaluation_Suites, suite)
+		if suite.CorruptedState {
+			corrupted = err
+			v.config.Logger.Error("skipping the remaining catalogs", "after", suite.CatalogId)
+			break
+		}
 	}
 
 	v.config.Logger.Trace("Mobilization complete")
 
 	if !v.config.Write {
 		// Do not write results if the user has blocked it
-		return v.finalizeBenchmark(benchmarkStart)
+		return errors.Join(corrupted, v.finalizeBenchmark(benchmarkStart))
 	}
 	err = v.WriteResults()
 	benchErr := v.finalizeBenchmark(benchmarkStart) // before exiting, append benchmark results if present
 	if err != nil {
-		return err
+		return errors.Join(corrupted, err)
 	}
-	return benchErr
+	return errors.Join(corrupted, benchErr)
 }
 
 // planSuites resolves policy.catalogs to the suites this run evaluates, in

@@ -76,6 +76,36 @@ func TestGetPluginDetail_NotFound(t *testing.T) {
 	}
 }
 
+// A hub that answers with a different coordinate than the one requested is
+// rejected, so no caller builds an install path or pin key from it.
+func TestGetPluginDetail_CoordinateMismatch(t *testing.T) {
+	for name, body := range map[string]string{
+		"namespace": `{"namespace":"evil","plugin_id":"scanner","latest_version":"1.0.0"}`,
+		"plugin id": `{"namespace":"acme","plugin_id":"other","latest_version":"1.0.0"}`,
+		"case":      `{"namespace":"ACME","plugin_id":"scanner","latest_version":"1.0.0"}`,
+		"empty":     `{"latest_version":"1.0.0"}`,
+		"escapes":   "{\"namespace\":\"\\u001b[2Jevil\",\"plugin_id\":\"scanner\"}",
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
+			c := &Client{baseURL: srv.URL, httpClient: srv.Client()}
+			d, err := c.GetPluginDetails(context.Background(), "acme", "scanner")
+			if !errors.Is(err, ErrCoordinateMismatch) {
+				t.Fatalf("expected ErrCoordinateMismatch, got detail=%v err=%v", d, err)
+			}
+			if d != nil {
+				t.Errorf("expected no detail on a mismatch, got %+v", d)
+			}
+			if strings.ContainsAny(err.Error(), "\x1b") {
+				t.Errorf("control characters from the hub reached the error: %q", err.Error())
+			}
+		})
+	}
+}
+
 func TestResolveRelease(t *testing.T) {
 	d := &PluginDetail{
 		Namespace: "ossf", PluginID: "pvtr-github-repo", LatestVersion: "1.4.0",
