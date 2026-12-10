@@ -135,3 +135,30 @@ func listOrNone(values []string) string {
 	}
 	return strings.Join(values, ", ")
 }
+
+// planCatalog plans one suite the run would evaluate. It makes the checks
+// EvaluationSuite.Evaluate makes before running a step, in the same order,
+// and reports the first that fails as the catalog's error; otherwise it
+// plans each requirement of the evaluation log Evaluate would build.
+func (e *EvaluationSuite) planCatalog(requested string, configured []string) CatalogPlan {
+	p := CatalogPlan{Catalog: e.CatalogId, Requested: requested, Requirements: []RequirementPlan{}}
+	if _, err := e.GetAssessmentRequirements(); err != nil {
+		p.Error = BAD_ASSESSMENT_REQS(err, "ev20").Error()
+		return p
+	}
+	evalLog, err := e.setupEvalLog(e.steps)
+	if err != nil {
+		p.Error = BAD_EVAL_LOG(err, "ev30").Error()
+		return p
+	}
+	if len(evalLog.Evaluations) == 0 {
+		p.Error = EVAL_SUITE_CRASHED("ev40").Error()
+		return p
+	}
+	for _, evaluation := range evalLog.Evaluations {
+		for _, assessment := range evaluation.AssessmentLogs {
+			p.Requirements = append(p.Requirements, planRequirement(evaluation, assessment, e.invalid[assessment.Requirement.EntryId], configured))
+		}
+	}
+	return p
+}
