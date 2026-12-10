@@ -1,6 +1,7 @@
 package pluginkit
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -83,4 +84,14 @@ func orDash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+// WritePlanJSON writes the plan as indented JSON, for scripts and for a
+// harness to read back. HTML characters are left as they are, since the
+// output is not for a browser.
+func WritePlanJSON(w io.Writer, p Plan) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false)
+	return enc.Encode(p)
 }
