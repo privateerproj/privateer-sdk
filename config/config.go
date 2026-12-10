@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -74,11 +75,16 @@ func NewConfig(requiredVars []string) Config {
 	benchmark := viper.GetBool("benchmark")                                 // defaults to false
 	benchmarkPayloadOnly := viper.GetBool("benchmark-payload-only")         // defaults to false; loader only, skip steps
 
-	vars := viper.GetStringMap("vars")
+	// viper.GetStringMap returns the map viper holds, not a copy, so the vars
+	// are built in a deep copy: otherwise the target's vars and the
+	// environment's would be written into viper's top-level vars, where the
+	// next NewConfig in the process would read them, and every Config would
+	// share one map.
+	vars := cloneVars(viper.GetStringMap("vars"))
 	localVars := viper.GetStringMap(fmt.Sprintf("%s.%s.vars", svcKey, serviceName))
 	for key, value := range localVars {
 		// Overwrite or add local vars onto the global vars
-		vars[key] = value
+		vars[key] = cloneVar(value)
 	}
 	// AI settings may be declared at the top level so all services inherit them.
 	// Copy them into Vars so SDK consumers that only receive config.Config still
@@ -88,8 +94,7 @@ func NewConfig(requiredVars []string) Config {
 			continue
 		}
 		if viper.IsSet(key) {
-			value := viper.Get(key)
-			vars[key] = value
+			vars[key] = cloneVar(viper.Get(key))
 		}
 	}
 
@@ -133,6 +138,8 @@ func NewConfig(requiredVars []string) Config {
 			serviceName, len(applicability), len(catalogs))
 		if svcKey == "targets" && viper.IsSet("services."+serviceName) {
 			msg += fmt.Sprintf("; %q is defined under the legacy services key, which is ignored because a targets key is present", serviceName)
+		} else {
+			msg += undefinedTargetHint(svcKey, serviceName)
 		}
 		errs = append(errs, errors.New(msg))
 	}
@@ -188,6 +195,26 @@ func NewConfig(requiredVars []string) Config {
 		"output", output,
 	)
 	return config
+}
+
+// undefinedTargetHint explains a policy error that is really a wrong target
+// name: the config defines targets, but none is called name. Viper lowercases
+// config keys, so the match ignores case and the names are listed lowercased.
+// It returns "" when the name is defined or the config defines no targets.
+func undefinedTargetHint(svcKey, name string) string {
+	targets := viper.GetStringMap(svcKey)
+	if len(targets) == 0 {
+		return ""
+	}
+	if _, ok := targets[strings.ToLower(name)]; ok {
+		return ""
+	}
+	defined := make([]string, 0, len(targets))
+	for k := range targets {
+		defined = append(defined, k)
+	}
+	slices.Sort(defined)
+	return fmt.Sprintf("; target %q is not defined under %s (defined: %s)", name, svcKey, strings.Join(defined, ", "))
 }
 
 func printSanitizedVars(logger hclog.Logger, vars map[string]interface{}) {
@@ -416,4 +443,52 @@ func (c *Config) setupLoggingFilesAndDirectories(logFilePath string) io.Writer {
 
 	writer := io.MultiWriter(logFileObj, os.Stderr)
 	return writer
+}
+
+// cloneVars returns a deep copy of vars, so the Config owns its vars and
+// changing them changes neither viper nor another Config.
+func cloneVars(vars map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(vars))
+	for key, value := range vars {
+		out[key] = cloneVar(value)
+	}
+	return out
+}
+
+// cloneVar returns a deep copy of a var. Maps and slices of any type are
+// copied, recursively; every other value is returned as it is, since vars
+// read from a config file or the environment hold no pointers.
+func cloneVar(value interface{}) interface{} {
+	v := reflect.ValueOf(value)
+	switch v.Kind() {
+	case reflect.Map:
+		if v.IsNil() {
+			return value
+		}
+		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		iter := v.MapRange()
+		for iter.Next() {
+			out.SetMapIndex(iter.Key(), cloneValue(iter.Value(), v.Type().Elem()))
+		}
+		return out.Interface()
+	case reflect.Slice:
+		if v.IsNil() {
+			return value
+		}
+		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		for i := range v.Len() {
+			out.Index(i).Set(cloneValue(v.Index(i), v.Type().Elem()))
+		}
+		return out.Interface()
+	}
+	return value
+}
+
+// cloneValue deep copies one element of a map or slice and returns it as a
+// value of the container's element type.
+func cloneValue(v reflect.Value, elem reflect.Type) reflect.Value {
+	if !v.IsValid() || (v.Kind() == reflect.Interface && v.IsNil()) {
+		return reflect.Zero(elem)
+	}
+	return reflect.ValueOf(cloneVar(v.Interface())).Convert(elem)
 }

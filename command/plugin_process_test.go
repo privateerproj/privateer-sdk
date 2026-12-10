@@ -155,9 +155,17 @@ func servePluginProcess(mode string) int {
 	return BadUsage
 }
 
-// outcomeStep reports the result named by the target's outcome var.
+// outcomeStep reports the result named by the target's outcome var. The
+// "reviewers" outcome is a check that reads typed vars: it fails when strict
+// is on and the one reviewer it finds is fewer than min_reviewers.
 func outcomeStep(payload any) (gemara.Result, string, gemara.ConfidenceLevel) {
-	switch outcome := payload.(*config.Config).GetString("outcome"); outcome {
+	cfg := payload.(*config.Config)
+	switch outcome := cfg.GetString("outcome"); outcome {
+	case "reviewers":
+		if cfg.GetBool("strict") && 1 < cfg.GetInt("min_reviewers") {
+			return gemara.Failed, fmt.Sprintf("1 reviewer, %d required", cfg.GetInt("min_reviewers")), gemara.High
+		}
+		return gemara.Passed, fmt.Sprintf("1 reviewer, %d required, strict %v", cfg.GetInt("min_reviewers"), cfg.GetBool("strict")), gemara.High
 	case "pass":
 		return gemara.Passed, "test step passed", gemara.High
 	case "fail":
