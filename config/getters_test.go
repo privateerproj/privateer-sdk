@@ -2,7 +2,9 @@ package config
 
 import (
 	"bytes"
+	"math"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -566,5 +568,96 @@ func BenchmarkGetIntSlice(b *testing.B) {
 func BenchmarkGetString_TypeMismatch(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_ = testConfig.GetString("intKey")
+	}
+}
+
+func TestSliceGettersReadListsFromYAMLConfig(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	viper.SetConfigType("yaml")
+	err := viper.ReadConfig(bytes.NewBufferString(`
+vars:
+  names: [alpha, beta]
+  ports: [80, 443]
+  flags: [true, false]
+  mixed: [alpha, 1]
+  empty: []
+`))
+	if err != nil {
+		t.Fatalf("reading config: %v", err)
+	}
+	c := NewConfig(nil)
+
+	if got, want := c.GetStringSlice("names"), []string{"alpha", "beta"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("GetStringSlice(names) = %v, want %v", got, want)
+	}
+	if got, want := c.GetIntSlice("ports"), []int{80, 443}; !reflect.DeepEqual(got, want) {
+		t.Errorf("GetIntSlice(ports) = %v, want %v", got, want)
+	}
+	if got, want := c.GetBoolSlice("flags"), []bool{true, false}; !reflect.DeepEqual(got, want) {
+		t.Errorf("GetBoolSlice(flags) = %v, want %v", got, want)
+	}
+	if got := c.GetStringSlice("mixed"); got != nil {
+		t.Errorf("GetStringSlice(mixed) = %v, want nil for a list with a non-string element", got)
+	}
+	if got := c.GetIntSlice("names"); got != nil {
+		t.Errorf("GetIntSlice(names) = %v, want nil for a list of strings", got)
+	}
+	if got := c.GetStringSlice("empty"); got == nil || len(got) != 0 {
+		t.Errorf("GetStringSlice(empty) = %#v, want an empty slice", got)
+	}
+}
+
+func TestGetIntSliceReadsJSONAndTOMLNumbers(t *testing.T) {
+	cases := []struct {
+		format string
+		config string
+	}{
+		{"json", `{"vars": {"ports": [80, 443], "fractional": [1.5], "names": ["a"]}}`},
+		{"toml", "[vars]\nports = [80, 443]\nfractional = [1.5]\nnames = [\"a\"]\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.format, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			viper.SetConfigType(tc.format)
+			if err := viper.ReadConfig(bytes.NewBufferString(tc.config)); err != nil {
+				t.Fatalf("reading config: %v", err)
+			}
+			c := NewConfig(nil)
+
+			if got, want := c.GetIntSlice("ports"), []int{80, 443}; !reflect.DeepEqual(got, want) {
+				t.Errorf("GetIntSlice(ports) = %v, want %v", got, want)
+			}
+			if got := c.GetIntSlice("fractional"); got != nil {
+				t.Errorf("GetIntSlice(fractional) = %v, want nil for a non-whole number", got)
+			}
+			if got := c.GetIntSlice("names"); got != nil {
+				t.Errorf("GetIntSlice(names) = %v, want nil for a list of strings", got)
+			}
+		})
+	}
+}
+
+func TestToInt(t *testing.T) {
+	cases := []struct {
+		in   interface{}
+		want int
+		ok   bool
+	}{
+		{7, 7, true},
+		{int64(-3), -3, true},
+		{uint8(9), 9, true},
+		{float64(443), 443, true},
+		{1.5, 0, false},
+		{1e300, 0, false},
+		{uint64(math.MaxUint64), 0, false},
+		{"7", 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := toInt(tc.in)
+		if ok != tc.ok || (ok && got != tc.want) {
+			t.Errorf("toInt(%#v) = %d, %v; want %d, %v", tc.in, got, ok, tc.want, tc.ok)
+		}
 	}
 }
