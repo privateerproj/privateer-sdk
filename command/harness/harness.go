@@ -89,6 +89,12 @@ func GetPublishCmd(writerFn func() Writer) *cobra.Command {
 	return publishCmd(writerFn)
 }
 
+// GetVerifyCmd returns the `pvtr verify` command, which checks installed
+// plugin binaries against the digests recorded at install.
+func GetVerifyCmd(writerFn func() Writer) *cobra.Command {
+	return verifyCmd(writerFn)
+}
+
 // GetLoginCmd returns the `pvtr login` command. Its implementation has already
 // been relocated into this package (see login.go).
 func GetLoginCmd(writerFn func() Writer) *cobra.Command {
