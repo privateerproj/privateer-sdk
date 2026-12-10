@@ -387,8 +387,9 @@ func (c *Config) SetupLogging(name string, jsonFormat bool) {
 	}
 
 	writer := io.Writer(os.Stderr)
+	var logFileErr error
 	if c.Write && name != defaultServiceName {
-		writer = c.setupLoggingFilesAndDirectories(logFilePath)
+		writer, logFileErr = c.setupLoggingFilesAndDirectories(logFilePath)
 	}
 
 	logger := hclog.New(&hclog.LoggerOptions{
@@ -398,22 +399,30 @@ func (c *Config) SetupLogging(name string, jsonFormat bool) {
 	})
 	log.SetOutput(logger.StandardWriter(&hclog.StandardLoggerOptions{InferLevels: false, InferLevelsWithTimestamp: false}))
 	c.Logger = logger
+
+	if logFileErr != nil {
+		// Log at Error so the fallback shows at the default log level. Also
+		// record it on the config: results are written to the same directory,
+		// so Mobilize fails on config.Error before running any evaluation
+		// rather than failing at write time after all of them have run.
+		logger.Error("could not write the log file, logging to stderr only", "path", logFilePath, "error", logFileErr)
+		c.Error = errors.Join(c.Error, fmt.Errorf("cannot write to %s (set write: false to run without writing results): %w", path.Dir(logFilePath), logFileErr))
+	}
 }
 
-func (c *Config) setupLoggingFilesAndDirectories(logFilePath string) io.Writer {
-	// Create log file and directory if it doesn't exist
-	if _, err := os.Stat(logFilePath); os.IsNotExist(err) {
-		// mkdir all directories from filepath
-		_ = os.MkdirAll(path.Dir(logFilePath), utils.DirPermissions)
-		_, _ = os.Create(logFilePath)
+// setupLoggingFilesAndDirectories returns a writer to both the log file and
+// stderr. If the log file can't be created or opened, for example because the
+// write directory isn't writable, it returns stderr alone and the error, so
+// the plugin keeps running and logging instead of panicking.
+func (c *Config) setupLoggingFilesAndDirectories(logFilePath string) (io.Writer, error) {
+	if err := os.MkdirAll(path.Dir(logFilePath), utils.DirPermissions); err != nil {
+		return os.Stderr, fmt.Errorf("creating log directory: %w", err)
 	}
 
 	logFileObj, err := os.OpenFile(logFilePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0640)
-
 	if err != nil {
-		log.Panic(err) // TODO: handle this error better
+		return os.Stderr, fmt.Errorf("opening log file: %w", err)
 	}
 
-	writer := io.MultiWriter(logFileObj, os.Stderr)
-	return writer
+	return io.MultiWriter(logFileObj, os.Stderr), nil
 }
