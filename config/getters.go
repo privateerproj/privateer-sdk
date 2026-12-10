@@ -2,8 +2,11 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/pflag"
@@ -177,35 +180,118 @@ func (c *Config) GetString(key string) string {
 }
 
 // GetInt retrieves the value associated with the given key as an integer.
-// If the value is not of type int, it returns 0.
+// The type a number arrives as depends on where it was set: a YAML config
+// gives an int, a JSON config a float64, a TOML config an int64, and a var set
+// only through the environment (PVTR_VARS_<KEY> or
+// PVTR_TARGETS_<TARGET>_VARS_<KEY>) a string. GetInt reads a whole number from
+// any of them. If the value is not a whole number that fits in an int, it
+// returns 0.
 //
 // Parameters:
 //   - key: The key name in the config vars.
 //
 // Returns:
-//   - int: The value associated with the key, or 0 if the value is not of type int.
+//   - int: The value associated with the key, or 0 if it is missing or not a
+//     whole number that fits in an int.
 func (c *Config) GetInt(key string) int {
-	val, valType := c.GetVar(key)
-	if valType != "int" {
-		return 0
-	}
-	return val.(int)
+	i, _ := c.LookupInt(key)
+	return i
+}
+
+// LookupInt reads the value associated with the given key as an integer, the
+// way GetInt does, and reports whether it could: ok is false when the key is
+// missing or its value is not a whole number that fits in an int. Use it to
+// tell an explicit 0 from a missing or malformed value.
+func (c *Config) LookupInt(key string) (value int, ok bool) {
+	val, _ := c.GetVar(key)
+	return intValue(val)
 }
 
 // GetBool retrieves the value associated with the given key as a boolean.
-// If the value is not of type boolean, it returns false.
+// A var set only through the environment arrives as a string, so a string
+// that strconv.ParseBool accepts ("true", "false", "1", "0", "t", "f" and
+// their upper case forms) is read as the boolean it names. If the value is
+// neither, it returns false.
 //
 // Parameters:
 //   - key: The key name in the config vars.
 //
 // Returns:
-//   - bool: The boolean value associated with the key, or false if the value is not a boolean.
+//   - bool: The boolean value associated with the key, or false if it is
+//     missing or not a boolean.
 func (c *Config) GetBool(key string) bool {
-	val, valType := c.GetVar(key)
-	if valType != "bool" {
-		return false
+	b, _ := c.LookupBool(key)
+	return b
+}
+
+// LookupBool reads the value associated with the given key as a boolean, the
+// way GetBool does, and reports whether it could: ok is false when the key is
+// missing or its value is not a boolean. Use it to tell an explicit false from
+// a missing or malformed value.
+func (c *Config) LookupBool(key string) (value bool, ok bool) {
+	val, _ := c.GetVar(key)
+	return boolValue(val)
+}
+
+// intValue converts a var to an int. Every integer and floating point kind is
+// accepted when it holds a whole number in range, and a string when
+// strconv.Atoi parses it after trimming spaces. A fraction, an out of range
+// number, NaN, an infinity or any other type is refused, rather than rounded
+// or wrapped, so a malformed setting reads as missing instead of as a
+// different number.
+func intValue(val interface{}) (int, bool) {
+	if s, ok := val.(string); ok {
+		// Atoi returns the clamped bound along with a range error.
+		i, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil {
+			return 0, false
+		}
+		return i, true
 	}
-	return val.(bool)
+	v := reflect.ValueOf(val)
+	switch v.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n := v.Int()
+		if n < math.MinInt || n > math.MaxInt {
+			return 0, false
+		}
+		return int(n), true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		n := v.Uint()
+		if n > math.MaxInt {
+			return 0, false
+		}
+		return int(n), true
+	case reflect.Float32, reflect.Float64:
+		f := v.Float()
+		// -2^63 and 2^63 are exact in a float64, unlike math.MaxInt64, so the
+		// bounds are compared as floats before converting.
+		if f != math.Trunc(f) || f < -(1<<63) || f >= 1<<63 {
+			return 0, false
+		}
+		n := int64(f)
+		if n < math.MinInt || n > math.MaxInt {
+			return 0, false
+		}
+		return int(n), true
+	}
+	return 0, false
+}
+
+// boolValue converts a var to a bool: a bool, or a string strconv.ParseBool
+// accepts after trimming spaces.
+func boolValue(val interface{}) (bool, bool) {
+	switch v := val.(type) {
+	case bool:
+		return v, true
+	case string:
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return false, false
+		}
+		return b, true
+	}
+	return false, false
 }
 
 // GetMap retrieves a value from the configuration as a map[string]interface{}.
