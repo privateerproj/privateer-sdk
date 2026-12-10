@@ -13,6 +13,7 @@ import (
 
 	hclog "github.com/hashicorp/go-hclog"
 	hcplugin "github.com/hashicorp/go-plugin"
+	"github.com/privateerproj/privateer-sdk/config"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 
@@ -191,6 +192,9 @@ func runBenchmark(binPath, service, writeDir string, payloadOnly bool) (*plugink
 	// precedence without adding harness-only instrumentation to the flag set in
 	// base.go — which every plugin would then advertise in its --help.
 	pluginCmd.Env = append(os.Environ(), "PVTR_BENCHMARK=true")
+	if config.ReadOnly() {
+		pluginCmd.Env = append(pluginCmd.Env, "PVTR_READ_ONLY=true")
+	}
 	if payloadOnly {
 		pluginCmd.Env = append(pluginCmd.Env, "PVTR_BENCHMARK_PAYLOAD_ONLY=true")
 	}

@@ -65,6 +65,9 @@ func SetRunFlags(cmd *cobra.Command) {
 
 	// Only meaningful to harnesses running multiple plugins; a plugin binary
 	// carrying this flag simply ignores it.
+	cmd.PersistentFlags().Bool("read-only", false, "Refuse every change to the target, whatever the config's invasive setting says")
+	_ = viper.BindPFlag("read-only", cmd.PersistentFlags().Lookup("read-only"))
+
 	cmd.PersistentFlags().Int("concurrency", 1, "Max plugins to run in parallel; 0 means one per CPU; capped at 100 or the CPU count, whichever is larger; must not be negative")
 	_ = viper.BindPFlag("concurrency", cmd.PersistentFlags().Lookup("concurrency"))
 }

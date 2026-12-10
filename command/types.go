@@ -304,6 +304,11 @@ func (p *PluginPkg) queueCmd() {
 		"PVTR_WRITE="+strconv.FormatBool(viper.GetBool("write")),
 		"PVTR_INCLUDE_PAYLOAD="+strconv.FormatBool(viper.GetBool("include-payload")),
 	)
+	// Set only when on, so the harness never turns off a PVTR_READ_ONLY the
+	// plugin would otherwise inherit.
+	if config.ReadOnly() {
+		cmd.Env = append(cmd.Env, "PVTR_READ_ONLY=true")
+	}
 	p.Command = cmd
 }
 

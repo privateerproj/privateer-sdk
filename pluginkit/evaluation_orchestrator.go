@@ -507,16 +507,25 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 
 	v.config.Logger.Trace("Mobilization complete")
 
+	// A blocked change fails the run, after the results are written, so a
+	// plugin that tried to write cannot report a clean pass.
+	var blocked error
+	if v.changeManager != nil {
+		if names := v.changeManager.Blocked(); len(names) > 0 {
+			blocked = CHANGES_BLOCKED(names, "mob70")
+		}
+	}
+
 	if !v.config.Write {
 		// Do not write results if the user has blocked it
-		return errors.Join(corrupted, v.finalizeBenchmark(benchmarkStart))
+		return errors.Join(corrupted, blocked, v.finalizeBenchmark(benchmarkStart))
 	}
 	err = v.WriteResults()
 	benchErr := v.finalizeBenchmark(benchmarkStart) // before exiting, append benchmark results if present
 	if err != nil {
-		return errors.Join(corrupted, err)
+		return errors.Join(corrupted, blocked, err)
 	}
-	return errors.Join(corrupted, benchErr)
+	return errors.Join(corrupted, blocked, benchErr)
 }
 
 // planSuites resolves policy.catalogs to the suites this run evaluates, in

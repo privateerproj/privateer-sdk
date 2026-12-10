@@ -7,6 +7,7 @@ package pluginkit
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // ErrRuntime classifies failures during plugin execution that aren't the
@@ -67,6 +68,9 @@ var (
 	}
 	NO_MATCHING_CATALOGS = func(requested []string, available []string, mod string) error {
 		return wrap(ErrDevBug, fmt.Sprintf("no requested catalogs matched available suites. requested=%v available=%v", requested, available), mod)
+	}
+	CHANGES_BLOCKED = func(names []string, mod string) error {
+		return wrap(ErrRuntime, fmt.Sprintf("read-only run: the plugin tried to change the target and was blocked: %s", strings.Join(names, ", ")), mod)
 	}
 	UNKNOWN_APPLICABILITY = func(catalog string, configured []string, inUse []string, mod string) error {
 		return wrap(ErrDevBug, fmt.Sprintf("applicability %q matches no requirement in catalog %q; its requirements use %q", configured, catalog, inUse), mod)

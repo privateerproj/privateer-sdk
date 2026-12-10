@@ -36,6 +36,14 @@ func AutoInstall() bool {
 	return viper.GetBool("autoinstall")
 }
 
+// ReadOnly reports whether this run must not change its target (the
+// "read-only" config key, also settable with the PVTR_READ_ONLY environment
+// variable or the --read-only flag). It overrides invasive, wherever invasive
+// was set, and the deprecated ChangeManager.Allow.
+func ReadOnly() bool {
+	return viper.GetBool("read-only")
+}
+
 // RequireSignedPlugins reports whether only signature-verified plugins may be
 // installed and run (the "require-signed-plugins" config key, also settable via
 // the PVTR_REQUIRE_SIGNED_PLUGINS environment variable or the
