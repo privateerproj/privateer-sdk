@@ -1,5 +1,13 @@
 package pluginkit
 
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/gemaraproj/go-gemara"
+)
+
 // A Plan is what a run of the plugin would evaluate for the configured
 // target, worked out without running it: which catalogs it would evaluate,
 // and for each requirement whether its steps would run or what result it
@@ -75,4 +83,55 @@ type SkippedCatalog struct {
 	// Matches are the catalogs an ambiguous entry matched, or the one a
 	// duplicate entry repeats.
 	Matches []string `json:"matches,omitempty"`
+}
+
+// planRequirement predicts what a run does with one assessment, in the order
+// the run decides it. An invalid catalog entry is Failed whatever else holds
+// (EvaluationSuite.failInvalid). Otherwise gemara's ControlEvaluation.Evaluate
+// marks a requirement that applies to none of the configured values Not
+// Applicable without running it, and AssessmentLog.Run's precheck makes an
+// applicable one with no steps, or a nil step, Unknown. Every other
+// requirement runs its steps.
+func planRequirement(control *gemara.ControlEvaluation, assessment *gemara.AssessmentLog, invalidReason string, configured []string) RequirementPlan {
+	p := RequirementPlan{
+		Control:       control.Control.EntryId,
+		ControlTitle:  control.Name,
+		Requirement:   assessment.Requirement.EntryId,
+		Applicability: assessment.Applicability,
+	}
+	for _, step := range assessment.Steps {
+		if step != nil {
+			p.Steps = append(p.Steps, step.String())
+		}
+	}
+
+	switch {
+	case invalidReason != "":
+		p.Status, p.Result, p.Reason = PlanInvalid, gemara.Failed.String(), invalidReason
+	case !appliesTo(assessment.Applicability, configured):
+		p.Status, p.Result = PlanNotApplicable, gemara.NotApplicable.String()
+		p.Reason = fmt.Sprintf("applies to %s; the run requests %s", listOrNone(assessment.Applicability), listOrNone(configured))
+	case len(assessment.Steps) == 0:
+		p.Status, p.Result, p.Reason = PlanNoSteps, gemara.Unknown.String(), "the plugin has no steps for this requirement"
+	case slices.ContainsFunc(assessment.Steps, func(step gemara.AssessmentStep) bool { return step == nil }):
+		p.Status, p.Result, p.Reason = PlanNoSteps, gemara.Unknown.String(), "one of the plugin's steps for this requirement is nil"
+	default:
+		p.Status = PlanRuns
+	}
+	return p
+}
+
+// appliesTo reports whether a requirement with these applicability values
+// applies to a run configured with these, as ControlEvaluation.Evaluate
+// decides it: when they share a value.
+func appliesTo(requirement, configured []string) bool {
+	return slices.ContainsFunc(requirement, func(value string) bool { return slices.Contains(configured, value) })
+}
+
+// listOrNone formats a list of values for a reason, or says it is empty.
+func listOrNone(values []string) string {
+	if len(values) == 0 {
+		return "nothing"
+	}
+	return strings.Join(values, ", ")
 }
