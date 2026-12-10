@@ -152,7 +152,8 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 	}
 
 	switch e.Result {
-	case gemara.Passed:
+	case gemara.Passed, gemara.NotApplicable:
+		// Nothing applying is not a problem to report as an error.
 		e.config.Logger.Info(output)
 	case gemara.NotRun:
 		e.config.Logger.Trace(output)

@@ -186,7 +186,7 @@ func commitVerifiedInstall(w io.Writer, destDir, coordinate, relPath string, ver
 	// An older plugin's evaluates can name a catalog it embeds itself and never
 	// published, so a missing one is reported, not fatal.
 	for _, e := range unpublished {
-		_, _ = fmt.Fprintf(w, "Note: %v; using the copy bundled in the plugin\n", e)
+		_, _ = fmt.Fprintf(w, "Note: %v; not cached. This is fine if the plugin bundles its own copy; otherwise pvtr run will fail\n", e)
 	}
 	return nil
 }
