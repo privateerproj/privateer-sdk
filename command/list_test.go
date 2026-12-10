@@ -3,6 +3,8 @@ package command
 import (
 	"strings"
 	"testing"
+
+	"github.com/privateerproj/privateer-sdk/internal/manifest"
 )
 
 func TestContains(t *testing.T) {
@@ -80,6 +82,21 @@ func TestRenderPluginDetails(t *testing.T) {
 		renderPluginDetails(&b, plugins)
 		if n := countRows(b.String(), "acme/unpinned", "-"); n != 1 {
 			t.Errorf("expected unpinned plugin to render version as '-', got:\n%s", b.String())
+		}
+	})
+
+	t.Run("renders resolved version for unpinned installed request", func(t *testing.T) {
+		plugins := []*PluginPkg{{
+			Name:      "acme/unpinned",
+			Version:   "",
+			Installed: true,
+			Requested: true,
+			entry:     &manifest.Plugin{Name: "acme/unpinned", Version: "2.0.0"},
+		}}
+		var b strings.Builder
+		renderPluginDetails(&b, plugins)
+		if n := countRows(b.String(), "acme/unpinned", "2.0.0"); n != 1 {
+			t.Errorf("expected unpinned resolved plugin to render '2.0.0', got:\n%s", b.String())
 		}
 	})
 }
