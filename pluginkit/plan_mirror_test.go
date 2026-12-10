@@ -65,12 +65,26 @@ func mirrorOrchestrator(seed uint64) *EvaluationOrchestrator {
 			}
 			cat.Controls = append(cat.Controls, control)
 		}
+		// Sometimes import a control from a shared reference catalog, with
+		// steps for its requirement, so imports go through the comparison too.
+		if r.IntN(3) == 0 {
+			cat.Imports = []gemara.MultiEntryMapping{{ReferenceId: "shared", Entries: []gemara.ArtifactMapping{{ReferenceId: "S01"}}}}
+			if r.IntN(2) == 0 {
+				steps["S01.TR01"] = []gemara.AssessmentStep{pass}
+			}
+		}
 		if len(steps) == 0 {
 			steps["unused"] = []gemara.AssessmentStep{pass}
 		}
 		cfg.Policy.ControlCatalogs = append(cfg.Policy.ControlCatalogs, id)
 		o.possibleSuites = append(o.possibleSuites, &EvaluationSuite{CatalogId: id, catalog: cat, source: cat, config: cfg, steps: steps})
 	}
+	o.referenceCatalogs = map[string]*gemara.ControlCatalog{"shared": {
+		Metadata: gemara.Metadata{Id: "shared"},
+		Controls: []gemara.Control{{Id: "S01", Title: "Shared", Objective: "shared", AssessmentRequirements: []gemara.AssessmentRequirement{
+			{Id: "S01.TR01", Text: "shared", Applicability: randomSubset(r, mirrorValues)},
+		}}},
+	}}
 	o.AddLoader(func(c *config.Config) (any, error) { return c, nil })
 	return o
 }
@@ -81,7 +95,7 @@ func mirrorOrchestrator(seed uint64) *EvaluationOrchestrator {
 // no step run, and the reason as its message where the SDK sets one. Where
 // the plan says the run stops, Mobilize stops with the same error.
 func TestPlan_MatchesMobilize(t *testing.T) {
-	var ran, notApplicable, noSteps, invalid, stopped int
+	var ran, notApplicable, noSteps, invalid, stopped, imported int
 	for seed := uint64(0); seed < 300; seed++ {
 		plan, planErr := mirrorOrchestrator(seed).Plan()
 		run := mirrorOrchestrator(seed)
@@ -111,6 +125,9 @@ func TestPlan_MatchesMobilize(t *testing.T) {
 			}
 			for _, req := range catalog.Requirements {
 				planned++
+				if req.Control == "S01" {
+					imported++
+				}
 				key := catalog.Catalog + "/" + req.Requirement
 				log, ok := actual[key]
 				if !ok {
@@ -148,7 +165,8 @@ func TestPlan_MatchesMobilize(t *testing.T) {
 	}
 	// Every kind of prediction must be exercised, or the test proves little.
 	t.Logf("checked: %d run, %d not applicable, %d no steps, %d invalid; %d seeds stopped before running", ran, notApplicable, noSteps, invalid, stopped)
-	for name, n := range map[string]int{"runs": ran, "not applicable": notApplicable, "no steps": noSteps, "invalid": invalid, "stopped": stopped} {
+	t.Logf("%d planned requirements came from an imported control", imported)
+	for name, n := range map[string]int{"runs": ran, "not applicable": notApplicable, "no steps": noSteps, "invalid": invalid, "stopped": stopped, "imported": imported} {
 		if n == 0 {
 			t.Errorf("no seed produced a %q case", name)
 		}
