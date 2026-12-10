@@ -40,6 +40,8 @@ type EvaluationSuite struct {
 	evalFailures  int // failures is the number of failed evaluations
 	evalWarnings  int // warnings is the number of evaluations that need review
 
+	evalNotApplicable int // evaluations the configured applicability left out
+
 	durationNs  int64        // benchmark mode only
 	stepTimings []StepTiming // benchmark mode only
 }
@@ -122,6 +124,8 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 			e.evalSuccesses += 1
 		} else if evaluation.Result == gemara.Failed {
 			e.evalFailures += 1
+		} else if evaluation.Result == gemara.NotApplicable {
+			e.evalNotApplicable += 1
 		} else if evaluation.Result != gemara.NotRun {
 			e.evalWarnings += 1
 		}
@@ -130,7 +134,8 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 		}
 	}
 
-	output := fmt.Sprintf("> %s: %v Passed, %v Warnings, %v Failed, %v Possible", e.Name, e.evalSuccesses, e.evalWarnings, e.evalFailures, len(evalLog.Evaluations))
+	// Not Applicable has its own count: it is not something to look into.
+	output := fmt.Sprintf("> %s: %v Passed, %v Warnings, %v Failed, %v Not Applicable, %v Possible", e.Name, e.evalSuccesses, e.evalWarnings, e.evalFailures, e.evalNotApplicable, len(evalLog.Evaluations))
 
 	e.restoreSteps()
 
@@ -147,7 +152,8 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 	}
 
 	switch e.Result {
-	case gemara.Passed:
+	case gemara.Passed, gemara.NotApplicable:
+		// Nothing applying is not a problem to report as an error.
 		e.config.Logger.Info(output)
 	case gemara.NotRun:
 		e.config.Logger.Trace(output)

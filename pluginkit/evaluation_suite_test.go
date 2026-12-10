@@ -635,6 +635,17 @@ func TestEvaluate_MalformedRequirements(t *testing.T) {
 				t.Fatalf("Evaluate: unexpected error: %v", err)
 			}
 
+			// Not Applicable controls are counted apart from warnings.
+			wantNotApplicable := 0
+			for _, result := range tt.wantControls {
+				if result == gemara.NotApplicable {
+					wantNotApplicable++
+				}
+			}
+			if suite.evalNotApplicable != wantNotApplicable {
+				t.Errorf("not applicable count: got = %d, want = %d", suite.evalNotApplicable, wantNotApplicable)
+			}
+
 			gotControls := make(map[string]gemara.Result, len(suite.EvaluationLog.Evaluations))
 			for _, evaluation := range suite.EvaluationLog.Evaluations {
 				gotControls[evaluation.Control.EntryId] = evaluation.Result
