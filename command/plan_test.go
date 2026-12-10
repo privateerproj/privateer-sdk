@@ -1,0 +1,129 @@
+package command
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/spf13/viper"
+
+	"github.com/privateerproj/privateer-sdk/pluginkit"
+)
+
+// planProcessRun sets up targets as newProcessRun does, and makes the plugin
+// processes planOne starts serve the given mode.
+func planProcessRun(t *testing.T, mode string, targets ...processTarget) *processRun {
+	t.Helper()
+	r := newProcessRun(t, targets...)
+	t.Setenv(pluginProcessEnv, mode)
+	return r
+}
+
+// setFileApplicability rewrites the target's applicability in the config
+// file newProcessRun wrote, which is what the plugin process reads.
+func setFileApplicability(t *testing.T, target string, values ...string) {
+	t.Helper()
+	path := viper.GetString("config")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg["targets"].(map[string]any)[target].(map[string]any)["policy"].(map[string]any)["applicability"] = values
+	if data, err = json.Marshal(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPlanOne(t *testing.T) {
+	r := planProcessRun(t, processPlugin, processTarget{name: "svc", mode: processPlugin, vars: outcome("panic")})
+	tp := planOne(r.pkgs[0])
+	if tp.Error != "" || tp.Plan == nil {
+		t.Fatalf("target plan = %+v", tp)
+	}
+	if tp.Target != "svc" || tp.Plugin != "test/"+processPlugin || tp.Plan.Target != "svc" {
+		t.Errorf("target plan = %+v", tp)
+	}
+	if got := tp.Plan.Catalogs[0].Requirements[0]; got.Status != pluginkit.PlanRuns {
+		t.Errorf("requirement = %+v", got)
+	}
+	if strings.Contains(r.log.String(), "panicked") {
+		t.Errorf("a step ran:\n%s", r.log.String())
+	}
+}
+
+// A run that would stop still has a plan; the plugin's non-zero exit is
+// not an error here.
+func TestPlanOne_RunWouldStop(t *testing.T) {
+	r := planProcessRun(t, processPlugin, processTarget{name: "svc", mode: processPlugin, vars: outcome("pass")})
+	setFileApplicability(t, "svc", "maturity-9")
+	tp := planOne(r.pkgs[0])
+	if tp.Error != "" || tp.Plan == nil || !strings.Contains(tp.Plan.Error, "maturity-9") {
+		t.Errorf("target plan = %+v", tp)
+	}
+}
+
+func TestPlanOne_PluginPrintsNoPlan(t *testing.T) {
+	r := planProcessRun(t, crashPlugin, processTarget{name: "svc", mode: crashPlugin})
+	tp := planOne(r.pkgs[0])
+	if tp.Plan != nil || !strings.Contains(tp.Error, "its plugin failed") || !strings.Contains(tp.Error, "crash plugin exiting before the handshake") {
+		t.Errorf("target plan = %+v", tp)
+	}
+}
+
+func TestPlanOne_MissingBinary(t *testing.T) {
+	r := planProcessRun(t, processPlugin, processTarget{name: "svc", mode: processPlugin})
+	r.pkgs[0].Path = "/nonexistent/plugin"
+	tp := planOne(r.pkgs[0])
+	if tp.Plan != nil || tp.Error == "" {
+		t.Errorf("target plan = %+v", tp)
+	}
+}
+
+func TestRunWithin(t *testing.T) {
+	t.Run("finishes", func(t *testing.T) {
+		err := runWithin(func() error { return nil }, func() error { return errors.New("exit 1") }, func() { t.Error("killed") }, time.Second)
+		if err == nil || err.Error() != "exit 1" {
+			t.Errorf("err = %v", err)
+		}
+	})
+	t.Run("does not start", func(t *testing.T) {
+		err := runWithin(func() error { return errors.New("no such file") }, func() error { t.Error("waited"); return nil }, func() {}, time.Second)
+		if err == nil || err.Error() != "no such file" {
+			t.Errorf("err = %v", err)
+		}
+	})
+	t.Run("runs too long", func(t *testing.T) {
+		release := make(chan struct{})
+		killed := false
+		err := runWithin(func() error { return nil }, func() error { <-release; return errors.New("killed") }, func() { killed = true; close(release) }, 20*time.Millisecond)
+		if !killed || err == nil || !strings.Contains(err.Error(), "did not finish within 20ms") {
+			t.Errorf("killed %v, err %v", killed, err)
+		}
+	})
+}
+
+func TestPlanFailure(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		stderr string
+		want   string
+	}{
+		{nil, "", "it printed no plan"},
+		{errors.New("exit status 1"), "", "its plugin failed: exit status 1"},
+		{errors.New("exit status 4"), "\nline one\n\nline two\nline three\nline four\n", "its plugin failed: exit status 4: line two; line three; line four"},
+	} {
+		if got := planFailure(tc.err, tc.stderr); got != tc.want {
+			t.Errorf("planFailure = %q, want %q", got, tc.want)
+		}
+	}
+}
