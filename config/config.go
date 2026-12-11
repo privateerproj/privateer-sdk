@@ -138,6 +138,8 @@ func NewConfig(requiredVars []string) Config {
 			serviceName, len(applicability), len(catalogs))
 		if svcKey == "targets" && viper.IsSet("services."+serviceName) {
 			msg += fmt.Sprintf("; %q is defined under the legacy services key, which is ignored because a targets key is present", serviceName)
+		} else {
+			msg += undefinedTargetHint(svcKey, serviceName)
 		}
 		errs = append(errs, errors.New(msg))
 	}
@@ -193,6 +195,26 @@ func NewConfig(requiredVars []string) Config {
 		"output", output,
 	)
 	return config
+}
+
+// undefinedTargetHint explains a policy error that is really a wrong target
+// name: the config defines targets, but none is called name. Viper lowercases
+// config keys, so the match ignores case and the names are listed lowercased.
+// It returns "" when the name is defined or the config defines no targets.
+func undefinedTargetHint(svcKey, name string) string {
+	targets := viper.GetStringMap(svcKey)
+	if len(targets) == 0 {
+		return ""
+	}
+	if _, ok := targets[strings.ToLower(name)]; ok {
+		return ""
+	}
+	defined := make([]string, 0, len(targets))
+	for k := range targets {
+		defined = append(defined, k)
+	}
+	slices.Sort(defined)
+	return fmt.Sprintf("; target %q is not defined under %s (defined: %s)", name, svcKey, strings.Join(defined, ", "))
 }
 
 func printSanitizedVars(logger hclog.Logger, vars map[string]interface{}) {
