@@ -74,8 +74,8 @@ func TestGetCatalogDetails_CoordinateMismatch(t *testing.T) {
 			defer srv.Close()
 			c := &Client{baseURL: srv.URL, httpClient: srv.Client()}
 			d, err := c.GetCatalogDetails(context.Background(), "openssf", "osps-baseline")
-			if !errors.Is(err, ErrCoordinateMismatch) {
-				t.Fatalf("expected ErrCoordinateMismatch, got detail=%v err=%v", d, err)
+			if !errors.Is(err, ErrCatalogCoordinateMismatch) {
+				t.Fatalf("expected ErrCatalogCoordinateMismatch, got detail=%v err=%v", d, err)
 			}
 			if d != nil {
 				t.Errorf("expected no detail on a mismatch, got %+v", d)

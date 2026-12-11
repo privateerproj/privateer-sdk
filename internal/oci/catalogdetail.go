@@ -31,6 +31,10 @@ func (d *CatalogDetail) Coordinate() string { return d.Namespace + "/" + d.Catal
 // version of it.
 var ErrCatalogNotFound = errors.New("catalog not found on grc.store")
 
+// ErrCatalogCoordinateMismatch is returned when the hub answers a catalog
+// lookup with a record for a different coordinate than the one requested.
+var ErrCatalogCoordinateMismatch = errors.New("grc.store answered for a different catalog")
+
 // Release returns the release tagged version. The tag is matched verbatim: it
 // is the OCI tag to pull. There is no "latest" fallback — a catalog is always
 // fetched at a pinned version, and Fetch rejects an empty one before it gets
@@ -48,9 +52,9 @@ func (d *CatalogDetail) Release(version string) (*CatalogRelease, error) {
 // GetCatalogDetails fetches GET /v1/catalogs/<ns>/<id> from the configured hub
 // (anonymous). A 404 yields ErrCatalogNotFound.
 //
-// Callers use the returned SignerIdentity to seed the local catalog TOFU pin
-// and cross-check ManifestDigest, so a record for any coordinate other than
-// the one requested is rejected with ErrCoordinateMismatch. The hub matches
+// A record for any coordinate other than the one requested is rejected with
+// ErrCatalogCoordinateMismatch, catching a misrouted or buggy hub answer
+// before callers read its SignerIdentity or ManifestDigest. The hub matches
 // coordinates exactly, so an honest answer always echoes the request.
 func (c *Client) GetCatalogDetails(ctx context.Context, namespace, catalogID string) (*CatalogDetail, error) {
 	var d CatalogDetail
@@ -58,10 +62,8 @@ func (c *Client) GetCatalogDetails(ctx context.Context, namespace, catalogID str
 	if err := c.getJSONOr404(ctx, fmt.Sprintf("/v1/catalogs/%s/%s", namespace, catalogID), &d, notFound); err != nil {
 		return nil, err
 	}
-	if d.Namespace != namespace || d.CatalogID != catalogID {
-		// The hub URL is configurable, so its values are quoted before they
-		// reach a terminal.
-		return nil, fmt.Errorf("%w: requested %s/%s, got %q", ErrCoordinateMismatch, namespace, catalogID, d.Coordinate())
+	if err := checkCoordinate(ErrCatalogCoordinateMismatch, namespace, catalogID, d.Namespace, d.CatalogID); err != nil {
+		return nil, err
 	}
 	return &d, nil
 }

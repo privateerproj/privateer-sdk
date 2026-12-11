@@ -56,7 +56,7 @@ func (d *PluginDetail) ResolveRelease(requestedVersion string) (*PluginRelease, 
 			return &d.Releases[i], nil
 		}
 	}
-	return nil, fmt.Errorf("plugin %s has no version %q (latest is %s)", d.Coordinate(), requestedVersion, d.LatestVersion)
+	return nil, fmt.Errorf("plugin %q has no version %q (latest is %q)", d.Coordinate(), requestedVersion, d.LatestVersion)
 }
 
 // ErrPluginNotFound is returned when the hub has no such plugin coordinate.
@@ -75,9 +75,20 @@ func (c *Client) getJSONOr404(ctx context.Context, path string, dst any, notFoun
 	return err
 }
 
-// ErrCoordinateMismatch is returned when the hub answers a plugin or catalog
-// lookup with a record for a different coordinate than the one requested.
-var ErrCoordinateMismatch = errors.New("grc.store answered for a different coordinate")
+// checkCoordinate verifies that the hub echoed the requested coordinate. Both
+// detail endpoints share it so the check and quoting cannot drift apart.
+func checkCoordinate(sentinel error, wantNamespace, wantID, gotNamespace, gotID string) error {
+	if gotNamespace != wantNamespace || gotID != wantID {
+		// The hub URL is configurable, so its values are quoted before they
+		// reach a terminal.
+		return fmt.Errorf("%w: requested %s/%s, got %q", sentinel, wantNamespace, wantID, gotNamespace+"/"+gotID)
+	}
+	return nil
+}
+
+// ErrCoordinateMismatch is returned when the hub answers a plugin lookup with
+// a record for a different coordinate than the one requested.
+var ErrCoordinateMismatch = errors.New("grc.store answered for a different plugin")
 
 // GetPluginDetails fetches GET /v1/plugins/<ns>/<id> from the configured hub
 // (anonymous). A 404 yields ErrPluginNotFound (a clear "no such plugin").
@@ -92,10 +103,8 @@ func (c *Client) GetPluginDetails(ctx context.Context, namespace, pluginID strin
 	if err := c.getJSONOr404(ctx, fmt.Sprintf("/v1/plugins/%s/%s", namespace, pluginID), &d, notFound); err != nil {
 		return nil, err
 	}
-	if d.Namespace != namespace || d.PluginID != pluginID {
-		// The hub URL is configurable, so its values are quoted before they
-		// reach a terminal.
-		return nil, fmt.Errorf("%w: requested %s/%s, got %q", ErrCoordinateMismatch, namespace, pluginID, d.Coordinate())
+	if err := checkCoordinate(ErrCoordinateMismatch, namespace, pluginID, d.Namespace, d.PluginID); err != nil {
+		return nil, err
 	}
 	return &d, nil
 }

@@ -149,8 +149,8 @@ func TestFetcher_CoordinateMismatchStopsBeforePull(t *testing.T) {
 	}
 
 	_, err := f.Fetch(context.Background(), pluginkit.CatalogCoordinate{Namespace: "acme", ID: "other-catalog", Version: "v1"})
-	if !errors.Is(err, oci.ErrCoordinateMismatch) {
-		t.Fatalf("got %v, want ErrCoordinateMismatch", err)
+	if !errors.Is(err, oci.ErrCatalogCoordinateMismatch) {
+		t.Fatalf("got %v, want ErrCatalogCoordinateMismatch", err)
 	}
 	if pulled {
 		t.Error("must not pull when the hub answered for a different catalog")
@@ -180,6 +180,9 @@ func TestCheckHubDigest(t *testing.T) {
 	}
 	if err := checkHubDigest(&w, c, "sha256:aa", "sha256:bb"); err == nil || !strings.Contains(err.Error(), "diverged") {
 		t.Fatalf("mismatch: got %v, want a diverged error", err)
+	}
+	if err := checkHubDigest(&w, c, "\x1b[2Jsha256:aa", "sha256:bb"); err == nil || strings.ContainsAny(err.Error(), "\x1b") {
+		t.Fatalf("control characters from hub digest reached error: %v", err)
 	}
 	w.Reset()
 	if err := checkHubDigest(&w, c, "", "sha256:bb"); err != nil || !strings.Contains(w.String(), "no manifest digest") {
