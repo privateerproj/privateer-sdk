@@ -1,4 +1,4 @@
-.PHONY: all build quick test test-race testcov test-cov tidy bench
+.PHONY: all build quick test test-race testcov test-cov tidy bench fuzz
 .DEFAULT_GOAL := all
 
 all: tidy build test
@@ -33,3 +33,10 @@ test-cov:
 bench:
 	@echo "  >  Running benchmarks ..."
 	go test -bench=. -benchmem -run=^$$ ./...
+
+# Run every fuzz target for FUZZTIME each (default 30s). FUZZ narrows the run
+# to targets matching a regular expression, e.g. make fuzz FUZZ=Catalog FUZZTIME=5m
+FUZZTIME ?= 30s
+fuzz:
+	@echo "  >  Fuzzing (FUZZTIME=$(FUZZTIME)) ..."
+	FUZZTIME=$(FUZZTIME) FUZZ="$(FUZZ)" ./scripts/fuzz.sh
