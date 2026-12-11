@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"path/filepath"
 	"sync"
 
 	"github.com/gemaraproj/go-gemara"
@@ -21,6 +22,9 @@ import (
 // This is necessary when packaging the catalog files into a binary, which is not supported by the Gemara loader.
 // If a catalog imports another, both should be in the same directory.
 func getPluginCatalogs(dataDir string, files fs.FS) (catalogs []*gemara.ControlCatalog, err error) {
+	// fs.FS paths use forward slashes on every OS, but plugins usually build
+	// dataDir with filepath.Join, which gives data\catalogs on Windows.
+	dataDir = filepath.ToSlash(dataDir)
 	dir, err := fs.ReadDir(files, dataDir)
 	// Check if files are in the right place
 	if err != nil || len(dir) == 0 {
