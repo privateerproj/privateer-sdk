@@ -73,12 +73,13 @@ func walkVerifiedCatalog(ctx context.Context, fetched *oci.FetchedIndex, signerI
 	// Bind the verified bytes to the requested catalog id and version, as the
 	// plugin walk does with its config blob. The namespace is not checked
 	// against metadata.author.id because a catalog can be published under an
-	// org namespace that differs from author.id; the OCI repository and pinned
-	// signer identity anchor the namespace. A grc.store catalog id is
-	// slug(metadata.id) (e.g. metadata.id CCC.ObjStor.CN publishes as
-	// finos-ccc/ccc.objstor.cn), so a validly signed catalog for some other id
-	// or version must not install under this one, whether or not the hub
-	// recorded a manifest digest to cross-check.
+	// org namespace that differs from author.id; the per-namespace signer pin
+	// anchors the namespace after first install (on first install the hub's
+	// declared signer is trusted). A grc.store catalog id is slug(metadata.id)
+	// (e.g. metadata.id CCC.ObjStor.CN publishes as finos-ccc/ccc.objstor.cn),
+	// so a validly signed catalog for some other id or version must not
+	// install under this one, whether or not the hub recorded a manifest
+	// digest to cross-check.
 	parsed, err := pluginkit.ParseCatalog(data)
 	if err != nil {
 		return nil, fmt.Errorf("%w: parse catalog layer: %v", ErrMalformedCatalog, err)
