@@ -660,6 +660,75 @@ services:
 	}
 }
 
+func TestNewConfig_ErrorListsDefinedTargetsWhenNameIsNotOne(t *testing.T) {
+	const cfgYAML = `
+targets:
+  myService1:
+    vars:
+      owner: example
+    policy:
+      catalogs: ["FINOS-CCC"]
+      applicability: ["tlp_green"]
+  other-target:
+    vars:
+      owner: example
+`
+	tests := []struct {
+		name     string
+		running  string
+		wantHint bool
+	}{
+		{name: "name not in targets", running: "my-target", wantHint: true},
+		// other-target has no policy, so these reach the invalid-policy
+		// branch where undefinedTargetHint runs.
+		{name: "name matches a policy-less target", running: "other-target"},
+		{name: "name matches a policy-less target ignoring case", running: "OTHER-TARGET"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			viper.SetConfigType("yaml")
+			if err := viper.ReadConfig(bytes.NewBufferString(cfgYAML)); err != nil {
+				t.Fatalf("failed to read config: %v", err)
+			}
+			viper.Set("target", tt.running)
+
+			cfg := NewConfig(nil)
+			if tt.wantHint {
+				want := `target "my-target" is not defined under targets (defined: myservice1, other-target)`
+				if cfg.Error == nil || !strings.Contains(cfg.Error.Error(), want) {
+					t.Fatalf("error = %v, want it to contain %q", cfg.Error, want)
+				}
+				return
+			}
+			if cfg.Error == nil {
+				t.Fatal("error = nil, want the invalid policy error for the policy-less target")
+			}
+			want := "invalid policy for service " + tt.running + ". applicability=0 catalogs=0"
+			if cfg.Error.Error() != want {
+				t.Errorf("error = %q, want %q", cfg.Error, want)
+			}
+		})
+	}
+}
+
+func TestNewConfig_NoTargetHintWhenConfigDefinesNoTargets(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	viper.SetConfigType("yaml")
+	if err := viper.ReadConfig(bytes.NewBufferString("loglevel: debug\n")); err != nil {
+		t.Fatalf("failed to read config: %v", err)
+	}
+	viper.Set("target", "my-target")
+
+	cfg := NewConfig(nil)
+	want := "invalid policy for service my-target. applicability=0 catalogs=0"
+	if cfg.Error == nil || cfg.Error.Error() != want {
+		t.Fatalf("error = %v, want %q", cfg.Error, want)
+	}
+}
+
 func TestNewConfig_DoesNotInheritBoundFlagDefaultIntoVars(t *testing.T) {
 	viper.Reset()
 	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)

@@ -74,9 +74,9 @@ func ExampleNewConfig_invalid() {
 	// bad output type, allowed output types are json, yaml, sarif, gemara, or markdown
 }
 
-// The typed getters return the zero value when a var is missing or has a
-// different type, so a plugin can read optional settings without type
-// assertions.
+// The typed getters return the zero value when a var is missing or can't be
+// read as the requested type, so a plugin can read optional settings without
+// type assertions.
 func ExampleConfig_GetString() {
 	cfg := config.Config{Vars: map[string]any{
 		"owner": "privateerproj",
@@ -103,10 +103,10 @@ func ExampleConfig_GetInt() {
 func ExampleConfig_GetBool() {
 	cfg := config.Config{Vars: map[string]any{"verbose": true, "dry_run": "true"}}
 	fmt.Println(cfg.GetBool("verbose"))
-	fmt.Println(cfg.GetBool("dry_run")) // a string, so it reads as false
+	fmt.Println(cfg.GetBool("dry_run")) // the string "true" is parsed as a bool
 	// Output:
 	// true
-	// false
+	// true
 }
 
 func ExampleConfig_GetMap() {
