@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -999,6 +1000,40 @@ func TestSetupLoggingFilesAndDirectories(t *testing.T) {
 
 	if writer == nil {
 		t.Error("expected writer to be set")
+	}
+}
+
+func TestSetupLoggingFilesAndDirectories_NoExtraFDLeak(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("/proc/self/fd is only available on Linux")
+	}
+
+	tmpDir := t.TempDir()
+	logFilePath := filepath.Join(tmpDir, "nested", "service.log")
+
+	entriesBefore, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("failed to read /proc/self/fd: %v", err)
+	}
+
+	c := Config{
+		WriteDirectory: tmpDir,
+		Write:          true,
+		LogLevel:       "Error",
+	}
+	writer := c.setupLoggingFilesAndDirectories(logFilePath)
+	if writer == nil {
+		t.Fatal("expected writer to be set")
+	}
+
+	entriesAfter, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("failed to read /proc/self/fd: %v", err)
+	}
+
+	// Only 1 file descriptor should be opened (for logFileObj), not 2 from a leaked os.Create.
+	if diff := len(entriesAfter) - len(entriesBefore); diff != 1 {
+		t.Errorf("expected exactly 1 new open file descriptor, got %d (before=%d, after=%d)", diff, len(entriesBefore), len(entriesAfter))
 	}
 }
 
