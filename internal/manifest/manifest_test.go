@@ -351,10 +351,10 @@ func TestCompareVersions(t *testing.T) {
 	}{
 		{"1.10.0", "1.9.0", 1},
 		{"v1.2.0", "1.2.0", 0},
-		{"1.0.0", "local", -1},
-		{"v1.0.0", "local", -1},
+		{"1.0.0", "local", 1},
+		{"v1.0.0", "local", 1},
 		{"local", "local", 0},
-		{"2-bad", "10.0.0", 1},
+		{"2-bad", "10.0.0", -1},
 		{"2-bad", "local", -1},
 	}
 	for _, tt := range tests {
@@ -390,8 +390,21 @@ func TestLatest_MixedVersionKinds(t *testing.T) {
 		for _, v := range []string{"10.0.0", "9.0.0", "2-bad"} {
 			m.Add(Plugin{Name: "x/y", Version: v, BinaryPath: v})
 		}
-		if got := m.Latest("x/y"); got == nil || got.Version != "2-bad" {
-			t.Fatalf("expected the non-semver entry to rank highest, got %+v", got)
+		if got := m.Latest("x/y"); got == nil || got.Version != "10.0.0" {
+			t.Fatalf("expected the highest semver entry, got %+v", got)
+		}
+	}
+}
+
+func TestLatest_SemverEqualKeys(t *testing.T) {
+	// 1.2 and 1.2.0 are equal as semver but are distinct manifest keys.
+	for range 20 {
+		m := &Manifest{}
+		for _, v := range []string{"1.2", "1.2.0", "v1.2.0"} {
+			m.Add(Plugin{Name: "x/y", Version: v, BinaryPath: v})
+		}
+		if got := m.Latest("x/y"); got == nil || got.Version != "v1.2.0" {
+			t.Fatalf("expected a stable pick among semver-equal versions, got %+v", got)
 		}
 	}
 }

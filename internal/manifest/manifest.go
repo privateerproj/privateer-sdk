@@ -231,8 +231,8 @@ func (m *Manifest) FindVersion(name, version string) *Plugin {
 // Latest returns the highest installed version of a plugin by name, or nil if
 // none is installed. Versions are compared as semver (a leading "v" is supplied
 // since manifests store bare versions like "1.4.0"); entries whose versions are
-// not valid semver (e.g. local installs at version "local") rank above every
-// semver version and compare lexically among themselves (see CompareVersions).
+// not valid semver rank below every semver version and compare lexically among
+// themselves (see CompareVersions).
 func (m *Manifest) Latest(name string) *Plugin {
 	var best *Plugin
 	for k := range m.Plugins {
@@ -240,7 +240,7 @@ func (m *Manifest) Latest(name string) *Plugin {
 		if p.Name != name {
 			continue
 		}
-		if best == nil || CompareVersions(p.Version, best.Version) > 0 {
+		if best == nil || sortVersions(p.Version, best.Version) > 0 {
 			entry := p
 			best = &entry
 		}
@@ -258,7 +258,7 @@ func (m *Manifest) Versions(name string) []Plugin {
 			out = append(out, p)
 		}
 	}
-	slices.SortFunc(out, func(a, b Plugin) int { return CompareVersions(a.Version, b.Version) })
+	slices.SortFunc(out, func(a, b Plugin) int { return sortVersions(a.Version, b.Version) })
 	return out
 }
 
@@ -278,7 +278,7 @@ func (m *Manifest) FromCoordinate(coordinate string) []Plugin {
 			out = append(out, p)
 		}
 	}
-	slices.SortFunc(out, func(a, b Plugin) int { return CompareVersions(a.Version, b.Version) })
+	slices.SortFunc(out, func(a, b Plugin) int { return sortVersions(a.Version, b.Version) })
 	return out
 }
 
@@ -297,11 +297,12 @@ func (m *Manifest) FindByBinary(entrypoint string) []Plugin {
 }
 
 // CompareVersions orders two version strings, with or without a leading "v".
-// Semver versions compare as semver and sort before every non-semver version
-// (such as "local"), which compare lexically among themselves. Keeping the two
-// groups apart makes this a total order, so sorts and Latest do not depend on
-// map iteration order. It is the one version ordering used for installed
-// plugins.
+// Semver versions compare as semver and sort after every non-semver version,
+// which compare lexically among themselves, so a stray non-semver tag never
+// outranks a real release. Versions that semver treats as equal ("v1.2.0" and
+// "1.2.0", or "1.2" and "1.2.0") compare as 0, which callers rely on to match
+// a pinned version; use sortVersions where a deterministic order is needed.
+// It is the one version ordering used for installed plugins.
 func CompareVersions(a, b string) int {
 	av, bv := semverize(a), semverize(b)
 	aValid, bValid := semver.IsValid(av), semver.IsValid(bv)
@@ -309,9 +310,19 @@ func CompareVersions(a, b string) int {
 	case aValid && bValid:
 		return semver.Compare(av, bv)
 	case aValid:
-		return -1
-	case bValid:
 		return 1
+	case bValid:
+		return -1
+	}
+	return strings.Compare(a, b)
+}
+
+// sortVersions is CompareVersions with ties broken by the raw string, so
+// distinct manifest keys never compare equal and Latest and the sorted lists
+// do not depend on map iteration order.
+func sortVersions(a, b string) int {
+	if c := CompareVersions(a, b); c != 0 {
+		return c
 	}
 	return strings.Compare(a, b)
 }
