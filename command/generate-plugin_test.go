@@ -29,8 +29,6 @@ func TestResolveSourcePath(t *testing.T) {
 			expected: "file:///path/to/catalog.yaml",
 			unixOnly: true,
 		},
-		// Relative paths are tested separately in TestResolveSourcePathRelative
-		// since the expected value depends on the current working directory.
 		{
 			name:     "https URL passed through",
 			input:    "https://example.com/catalog.yaml",
@@ -69,10 +67,6 @@ func TestResolveSourcePath(t *testing.T) {
 	}
 }
 
-// TestResolveSourcePathRelative verifies relative paths are resolved against
-// the current working directory. Without this resolution, "catalog.yaml" would
-// become "file://catalog.yaml" -- which url.Parse interprets as host=catalog.yaml
-// and an empty path, silently breaking the fetcher.
 func TestResolveSourcePathRelative(t *testing.T) {
 	tmp := t.TempDir()
 	cwd, err := os.Getwd()
@@ -90,9 +84,6 @@ func TestResolveSourcePathRelative(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// Compute the expected value using the same cross-platform logic as
-	// resolveSourcePath: forward slashes, with a leading slash so Windows
-	// drive paths become file:///C:/... rather than file://C:/...
 	expectedAbs, err := filepath.Abs("catalog.yaml")
 	if err != nil {
 		t.Fatalf("filepath.Abs: %v", err)
@@ -312,26 +303,26 @@ func TestSetupTemplatesDir(t *testing.T) {
 	withFixtureTemplatesRepo(t, repoURL)
 
 	t.Run("no ref uses the default branch HEAD", func(t *testing.T) {
-		dest := filepath.Join(t.TempDir(), "templates")
-		got, err := setupTemplatesDir(dest, "", hclog.NewNullLogger())
+		dir, got, err := setupTemplatesDir("", hclog.NewNullLogger())
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
 		if got != secondCommit {
 			t.Errorf("expected HEAD commit %s, got %s", secondCommit, got)
 		}
 	})
 
 	t.Run("ref pins to a tag", func(t *testing.T) {
-		dest := filepath.Join(t.TempDir(), "templates")
-		got, err := setupTemplatesDir(dest, tagName, hclog.NewNullLogger())
+		dir, got, err := setupTemplatesDir(tagName, hclog.NewNullLogger())
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
 		if got != firstCommit {
 			t.Errorf("expected tagged commit %s, got %s", firstCommit, got)
 		}
-		content, err := os.ReadFile(filepath.Join(dest, "main.go.tmpl"))
+		content, err := os.ReadFile(filepath.Join(dir, "main.go.tmpl"))
 		if err != nil {
 			t.Fatalf("ReadFile: %v", err)
 		}
@@ -341,23 +332,63 @@ func TestSetupTemplatesDir(t *testing.T) {
 	})
 
 	t.Run("ref pins to a commit SHA", func(t *testing.T) {
-		dest := filepath.Join(t.TempDir(), "templates")
-		got, err := setupTemplatesDir(dest, firstCommit, hclog.NewNullLogger())
+		dir, got, err := setupTemplatesDir(firstCommit, hclog.NewNullLogger())
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
 		if got != firstCommit {
 			t.Errorf("expected pinned commit %s, got %s", firstCommit, got)
 		}
 	})
 
 	t.Run("unresolvable ref errors", func(t *testing.T) {
-		dest := filepath.Join(t.TempDir(), "templates")
-		_, err := setupTemplatesDir(dest, "no-such-ref", hclog.NewNullLogger())
+		_, _, err := setupTemplatesDir("no-such-ref", hclog.NewNullLogger())
 		if err == nil {
 			t.Fatal("expected an error for an unresolvable ref, got nil")
 		}
 	})
+
+	t.Run("each call gets its own directory", func(t *testing.T) {
+		dirA, _, err := setupTemplatesDir("", hclog.NewNullLogger())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dirA) })
+
+		dirB, _, err := setupTemplatesDir("", hclog.NewNullLogger())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dirB) })
+
+		if dirA == dirB {
+			t.Errorf("expected distinct directories, both calls got %s", dirA)
+		}
+	})
+}
+
+func TestIsFullCommitSHA(t *testing.T) {
+	tests := []struct {
+		name string
+		ref  string
+		want bool
+	}{
+		{"full lowercase hex SHA", "0123456789abcdef0123456789abcdef01234567", true},
+		{"full uppercase hex SHA", "0123456789ABCDEF0123456789ABCDEF01234567", true},
+		{"short hex-looking tag name", "cafe1234", false},
+		{"branch name", "main", false},
+		{"tag name", "v0.1.0", false},
+		{"40 chars but not all hex", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", false},
+		{"empty string", "", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isFullCommitSHA(tc.ref); got != tc.want {
+				t.Errorf("isFullCommitSHA(%q) = %v, want %v", tc.ref, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestUpdateGeneratedPluginDependencies(t *testing.T) {

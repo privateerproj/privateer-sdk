@@ -29,10 +29,6 @@ import (
 // execCommand below uses.
 var defaultTemplatesRepo = "https://github.com/privateerproj/plugin-generator-templates.git"
 
-// templatesRefEnvVar lets the templates ref be pinned without a bound CLI
-// flag, since pvtr (not this SDK) owns flag registration for this command.
-const templatesRefEnvVar = "PRIVATEER_TEMPLATES_REF"
-
 // PluginConfig holds the validated configuration for plugin generation.
 type PluginConfig struct {
 	TemplatesDir string
@@ -76,6 +72,18 @@ func GeneratePlugin(logger hclog.Logger) (exitCode int) {
 	if exitCode != TestPass {
 		return exitCode
 	}
+
+	// cfg.TemplatesCommit is only set when we cloned the templates ourselves
+	// into a fresh os.MkdirTemp directory (not when --local-templates points
+	// at a directory the caller owns), so only that case gets cleaned up here.
+	if cfg.TemplatesCommit != "" {
+		defer func() {
+			if err := os.RemoveAll(cfg.TemplatesDir); err != nil {
+				logger.Warn(fmt.Sprintf("failed to clean up temporary templates directory %s: %s", cfg.TemplatesDir, err))
+			}
+		}()
+	}
+
 	return generatePlugin(logger, cfg)
 }
 
@@ -213,17 +221,18 @@ func setupTemplatingEnvironment(logger hclog.Logger) (PluginConfig, int) {
 	if viper.GetString("local-templates") != "" {
 		cfg.TemplatesDir = viper.GetString("local-templates")
 	} else {
+		// ReadConfig sets viper's env prefix to PVTR_ with AutomaticEnv, so
+		// this already reads PVTR_TEMPLATES_REF (and will read a future
+		// bound --templates-ref flag once pvtr registers one) without a
+		// second, separate env var namespace.
 		cfg.TemplatesRef = viper.GetString("templates-ref")
-		if cfg.TemplatesRef == "" {
-			cfg.TemplatesRef = os.Getenv(templatesRefEnvVar)
-		}
 
-		cfg.TemplatesDir = filepath.Join(os.TempDir(), "privateer-templates")
-		commit, err := setupTemplatesDir(cfg.TemplatesDir, cfg.TemplatesRef, logger)
+		templatesDir, commit, err := setupTemplatesDir(cfg.TemplatesRef, logger)
 		if err != nil {
 			logger.Error(fmt.Sprintf("error setting up templates directory: %s", err))
 			return cfg, InternalError
 		}
+		cfg.TemplatesDir = templatesDir
 		cfg.TemplatesCommit = commit
 	}
 
@@ -238,19 +247,26 @@ func setupTemplatingEnvironment(logger hclog.Logger) (PluginConfig, int) {
 	return cfg, TestPass
 }
 
-// setupTemplatesDir clones the plugin templates repo into templatesDir and
-// returns the resolved commit SHA that was checked out, so the caller can
-// record which exact templates a plugin was generated from.
+// setupTemplatesDir clones the plugin templates repo into a fresh, unique
+// temporary directory and returns that directory along with the resolved
+// commit SHA that was checked out, so the caller can record which exact
+// templates a plugin was generated from.
 //
-// When ref is empty, the repo's default branch HEAD is used -- today that
-// is the only option, since the templates repo has not cut a tagged
-// release yet. When ref is a branch, tag, or commit SHA, that exact
-// revision is checked out instead, making the generated plugin's scaffold
-// reproducible and auditable later.
-func setupTemplatesDir(templatesDir string, ref string, logger hclog.Logger) (string, error) {
-	// Remove any old templates
-	if err := os.RemoveAll(templatesDir); err != nil {
-		logger.Error("Failed to remove templates directory: %s", err)
+// A fresh directory from os.MkdirTemp is used instead of a fixed, shared
+// path so that another process or user cannot pre-create that path and
+// have stale or substituted templates picked up unnoticed; the caller is
+// responsible for removing the returned directory once it is done with it.
+//
+// When ref is empty, the repo's default branch HEAD is checked out -- today
+// that is the only shorthand available, since the templates repo has not
+// cut a tagged release yet. ref also accepts a branch or tag name, but only
+// a full commit SHA actually pins the result: a branch (and the default
+// branch HEAD) can move, so only a commit SHA makes the generated plugin's
+// scaffold reproducible and auditable later.
+func setupTemplatesDir(ref string, logger hclog.Logger) (dir string, commit string, err error) {
+	templatesDir, err := os.MkdirTemp("", "privateer-templates-")
+	if err != nil {
+		return "", "", fmt.Errorf("error creating templates directory: %w", err)
 	}
 
 	logger.Trace(fmt.Sprintf("Cloning templates repo to: %s", templatesDir))
@@ -259,34 +275,45 @@ func setupTemplatesDir(templatesDir string, ref string, logger hclog.Logger) (st
 		Progress: os.Stdout,
 	})
 	if err != nil {
-		return "", fmt.Errorf("error cloning templates repo: %w", err)
+		return "", "", fmt.Errorf("error cloning templates repo: %w", err)
 	}
 
 	if ref != "" {
 		hash, err := resolveTemplatesRef(repo, ref)
 		if err != nil {
-			return "", fmt.Errorf("error resolving templates ref %q: %w", ref, err)
+			return "", "", fmt.Errorf("error resolving templates ref %q: %w", ref, err)
 		}
 		worktree, err := repo.Worktree()
 		if err != nil {
-			return "", fmt.Errorf("error getting templates worktree: %w", err)
+			return "", "", fmt.Errorf("error getting templates worktree: %w", err)
 		}
 		if err := worktree.Checkout(&git.CheckoutOptions{Hash: *hash}); err != nil {
-			return "", fmt.Errorf("error checking out templates ref %q: %w", ref, err)
+			return "", "", fmt.Errorf("error checking out templates ref %q: %w", ref, err)
 		}
 	}
 
 	head, err := repo.Head()
 	if err != nil {
-		return "", fmt.Errorf("error reading templates HEAD: %w", err)
+		return "", "", fmt.Errorf("error reading templates HEAD: %w", err)
 	}
-	return head.Hash().String(), nil
+	return templatesDir, head.Hash().String(), nil
 }
 
-// resolveTemplatesRef resolves a branch name, tag name, or commit SHA to a commit hash.
+// resolveTemplatesRef resolves a branch name, tag name, or full commit SHA
+// to a commit hash. ref is only treated as a literal commit hash when it is
+// a full 40-character hex string and actually names a commit in repo;
+// anything else is resolved strictly as a tag or branch. This avoids
+// go-git's ResolveRevision matching a short, all-hex tag or branch name as
+// a hash prefix instead of the ref it actually names.
 func resolveTemplatesRef(repo *git.Repository, ref string) (*plumbing.Hash, error) {
+	if isFullCommitSHA(ref) {
+		hash := plumbing.NewHash(ref)
+		if _, err := repo.CommitObject(hash); err == nil {
+			return &hash, nil
+		}
+	}
+
 	candidates := []plumbing.Revision{
-		plumbing.Revision(ref),
 		plumbing.Revision("refs/tags/" + ref),
 		plumbing.Revision("refs/remotes/origin/" + ref),
 	}
@@ -296,6 +323,23 @@ func resolveTemplatesRef(repo *git.Repository, ref string) (*plumbing.Hash, erro
 		}
 	}
 	return nil, fmt.Errorf("could not resolve %q to a commit, tag, or branch", ref)
+}
+
+// isFullCommitSHA reports whether ref looks like a full, 40-character
+// hexadecimal commit hash. Anything shorter, longer, or non-hex is resolved
+// as a tag or branch name instead, so a short or all-hex tag/branch name is
+// never mistaken for a commit hash prefix.
+func isFullCommitSHA(ref string) bool {
+	if len(ref) != 40 {
+		return false
+	}
+	for _, c := range ref {
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
 }
 
 // writeTemplatesProvenance records which commit of the templates repo this
