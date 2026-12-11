@@ -77,18 +77,19 @@ func getSDKConfigString(config sdkconfig.Config, key string) (string, error) {
 }
 
 // getSDKConfigInt resolves on key presence, not value, so an explicit 0 in
-// per-service Vars is honored over viper. A non-int value is an error.
+// per-service Vars is honored over viper. The value is read the way
+// Config.GetInt reads it, so a whole number from a JSON or TOML config or a
+// numeric string from the environment works; anything else is an error.
 func getSDKConfigInt(config sdkconfig.Config, key string) (int, error) {
-	value, valType := config.GetVar(key)
-	switch valType {
-	case "missing":
+	_, valType := config.GetVar(key)
+	if valType == "missing" {
 		if viper.IsSet(key) {
 			return viper.GetInt(key), nil
 		}
 		return 0, nil
-	case "int":
-		return value.(int), nil
-	default:
-		return 0, fmt.Errorf("%s must be an int, got %s", key, valType)
 	}
+	if value, ok := config.LookupInt(key); ok {
+		return value, nil
+	}
+	return 0, fmt.Errorf("%s must be an int, got %s", key, valType)
 }

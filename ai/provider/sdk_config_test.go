@@ -110,14 +110,26 @@ func TestConfigFromSDKConfig_RejectsWrongTypedVars(t *testing.T) {
 			wantErrText: "ai_provider must be a string, got int",
 		},
 		{
-			name: "int field with string value",
+			// A numeric string, as the environment gives, is read; a string
+			// that is not a whole number is still an error.
+			name: "int field with a string that is not a number",
 			vars: map[string]interface{}{
 				"ai_provider":   "openai",
 				"ai_model":      "gpt-4o-mini",
 				"ai_api_key":    "test-key",
-				"ai_max_tokens": "512",
+				"ai_max_tokens": "lots",
 			},
 			wantErrText: "ai_max_tokens must be an int, got string",
+		},
+		{
+			name: "int field with a fraction",
+			vars: map[string]interface{}{
+				"ai_provider":   "openai",
+				"ai_model":      "gpt-4o-mini",
+				"ai_api_key":    "test-key",
+				"ai_max_tokens": 512.5,
+			},
+			wantErrText: "ai_max_tokens must be an int, got float64",
 		},
 	}
 
