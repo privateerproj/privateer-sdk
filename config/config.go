@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -407,10 +406,10 @@ func (c *Config) SetupLogging(name string, jsonFormat bool) {
 	logFile := name + ".log"
 	if name == defaultServiceName {
 		// if this is not a plugin, do not nest within a directory
-		logFilePath = path.Join(c.WriteDirectory, logFile)
+		logFilePath = filepath.Join(c.WriteDirectory, logFile)
 	} else {
 		// otherwise, nest within a directory with the same name as the plugin
-		logFilePath = path.Join(c.WriteDirectory, name, logFile)
+		logFilePath = filepath.Join(c.WriteDirectory, name, logFile)
 	}
 
 	writer := io.Writer(os.Stderr)
@@ -428,11 +427,9 @@ func (c *Config) SetupLogging(name string, jsonFormat bool) {
 }
 
 func (c *Config) setupLoggingFilesAndDirectories(logFilePath string) io.Writer {
-	// Create log file and directory if it doesn't exist
+	// Create log directory if it doesn't exist
 	if _, err := os.Stat(logFilePath); os.IsNotExist(err) {
-		// mkdir all directories from filepath
-		_ = os.MkdirAll(path.Dir(logFilePath), utils.DirPermissions)
-		_, _ = os.Create(logFilePath)
+		_ = os.MkdirAll(filepath.Dir(logFilePath), utils.DirPermissions)
 	}
 
 	logFileObj, err := os.OpenFile(logFilePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0640)
