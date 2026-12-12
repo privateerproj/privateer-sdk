@@ -88,6 +88,40 @@ requested but not installed are reported together in a single error; with
 that fails to install. `pvtr install --from-config` always installs the whole
 config regardless of any target setting.
 
+## Results output
+
+`output` (`--output`, `PVTR_OUTPUT`, default `yaml`) picks the format a plugin
+writes its results in, to `<write-directory>/<target>/<target>.<ext>`:
+
+| `output` | File | Contents |
+| --- | --- | --- |
+| `yaml` | `.yaml` | The run's results, every catalog in one document. |
+| `json` | `.json` | The same, as JSON. |
+| `gemara` | `.yaml` | A list of gemara `EvaluationLog`s, one per catalog. |
+| `sarif` | `.sarif` | SARIF 2.1.0, one run per catalog. |
+| `junit` | `.xml` | JUnit XML, for CI systems that show test reports. |
+
+In `junit` output each catalog is a `<testsuite>` and each requirement a
+`<testcase>`, named after the requirement, with the control as its classname.
+Failed and Needs Review are a `<failure>`, Unknown is an `<error>`, Not
+Applicable and Not Run are `<skipped>`, and Passed is a plain testcase. So the
+report shows a failure or an error exactly when the run exits with a test
+failure. Each case carries the requirement's text from the catalog, the step
+message, the steps that ran, the recommendation and any evidence. A catalog
+that left its target in a corrupted state gets a `corrupted-state` property
+and a `<system-err>` line.
+
+For example, GitLab reads the report with:
+
+```yaml
+pvtr:
+  script: pvtr run --output junit
+  artifacts:
+    when: always
+    reports:
+      junit: evaluation_results/*/*.xml
+```
+
 ## Publishing from CI
 
 `pvtr publish` needs two independent tokens:
