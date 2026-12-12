@@ -83,6 +83,48 @@ func TestExitCodeFor(t *testing.T) {
 			want: shared.TestFail,
 		},
 		{
+			name: "nil error, Passed suite with CorruptedState returns InternalError",
+			orchestrator: &EvaluationOrchestrator{
+				Evaluation_Suites: []*EvaluationSuite{
+					{Result: gemara.Passed, CorruptedState: true},
+				},
+			},
+			err:  nil,
+			want: shared.InternalError,
+		},
+		{
+			name: "nil error, Failed suite with CorruptedState still returns InternalError",
+			orchestrator: &EvaluationOrchestrator{
+				Evaluation_Suites: []*EvaluationSuite{
+					{Result: gemara.Failed, CorruptedState: true},
+				},
+			},
+			err:  nil,
+			want: shared.InternalError,
+		},
+		{
+			name: "corruption outranks a failing suite earlier in the order",
+			orchestrator: &EvaluationOrchestrator{
+				Evaluation_Suites: []*EvaluationSuite{
+					{Result: gemara.Failed},
+					{Result: gemara.Passed, CorruptedState: true},
+				},
+			},
+			err:  nil,
+			want: shared.InternalError,
+		},
+		{
+			name: "failing suite still fails when a later suite is merely corrupted-not-set",
+			orchestrator: &EvaluationOrchestrator{
+				Evaluation_Suites: []*EvaluationSuite{
+					{Result: gemara.Failed},
+					{Result: gemara.Passed},
+				},
+			},
+			err:  nil,
+			want: shared.TestFail,
+		},
+		{
 			name:         "BAD_LOADER returns InternalError",
 			orchestrator: &EvaluationOrchestrator{},
 			err:          BAD_LOADER("svc", errors.New("connection refused"), "mob30"),

@@ -491,7 +491,9 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 			// NotRun when it fails before the assessment loop, and the error is
 			// logged rather than returned, so without this the whole run exits
 			// TestPass. Only fill an unset Result: a late failure (corrupted state)
-			// happens after the loop, and that aggregate is the more specific answer.
+			// happens after the loop, and that aggregate is the more specific
+			// written result — the exit code for it comes from suite.CorruptedState
+			// in ExitCodeFor, which outranks any Result.
 			if suite.Result == gemara.NotRun {
 				suite.Result = gemara.Unknown
 			}
