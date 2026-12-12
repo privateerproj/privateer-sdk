@@ -74,6 +74,9 @@ var (
 	CATALOG_NOT_INSTALLED = func(coordinate string, mod string) error {
 		return wrap(ErrRuntime, fmt.Sprintf("catalog %s is not installed; run `pvtr install` for this plugin", coordinate), mod)
 	}
+	CATALOG_DIGEST_INVALID = func(coordinate, detail, mod string) error {
+		return wrap(ErrRuntime, fmt.Sprintf("cached catalog %s failed digest verification (%s); remove the cached catalog and re-run `pvtr install`", coordinate, detail), mod)
+	}
 	BENCHMARK_WRITE_FAILED = func(err error, mod string) error {
 		return wrap(ErrRuntime, fmt.Sprintf("failed to write benchmark report: %s", err), mod)
 	}

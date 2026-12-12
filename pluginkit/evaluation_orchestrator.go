@@ -208,6 +208,9 @@ func (v *EvaluationOrchestrator) loadDeclaredCatalogs() error {
 		if err != nil {
 			return BAD_CATALOG(v.PluginName, fmt.Sprintf("reading %s: %s", path, err), "mob16")
 		}
+		if err := verifyCachedCatalogDigest(CatalogDigestPath(binariesDir, c), data, key); err != nil {
+			return err
+		}
 		catalog, err := ParseCatalog(data)
 		if err != nil {
 			return BAD_CATALOG(v.PluginName, fmt.Sprintf("parsing %s: %s", path, err), "mob17")
@@ -228,6 +231,28 @@ func (v *EvaluationOrchestrator) loadDeclaredCatalogs() error {
 			suite.catalog = v.referenceCatalogs[suite.CatalogId]
 			suite.source = suite.catalog
 		}
+	}
+	return nil
+}
+
+// verifyCachedCatalogDigest checks cached catalog bytes against the .sha256
+// sidecar recorded at install. A missing sidecar is allowed so caches created
+// by older pvtr versions keep working; an unreadable, malformed, or mismatched
+// sidecar fails closed.
+func verifyCachedCatalogDigest(digestPath string, data []byte, coordinate string) error {
+	raw, err := os.ReadFile(digestPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return CATALOG_DIGEST_INVALID(coordinate, fmt.Sprintf("reading %s: %s", digestPath, err), "mob16a")
+	}
+	want, err := ParseCatalogDigest(raw)
+	if err != nil {
+		return CATALOG_DIGEST_INVALID(coordinate, fmt.Sprintf("parsing %s: %s", digestPath, err), "mob16b")
+	}
+	if got := CatalogDigestBytes(data); got != want {
+		return CATALOG_DIGEST_INVALID(coordinate, fmt.Sprintf("got %s, want %s", got, want), "mob16c")
 	}
 	return nil
 }

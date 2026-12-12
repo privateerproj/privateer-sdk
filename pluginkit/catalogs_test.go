@@ -274,3 +274,66 @@ func TestMobilize_RejectsUnreadableCachedCatalog(t *testing.T) {
 		})
 	}
 }
+
+func TestMobilize_CachedCatalogDigestVerification(t *testing.T) {
+	c := CatalogCoordinate{"openssf", "osps-baseline", "v1"}
+
+	t.Run("matching digest succeeds", func(t *testing.T) {
+		dir := t.TempDir()
+		cachedCatalog(t, dir, c)
+		raw, err := os.ReadFile(CatalogCachePath(dir, c))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(CatalogDigestPath(dir, c), []byte(CatalogDigestBytes(raw)+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		catalogTestConfig(t, dir, []string{c.String()})
+		orch := &EvaluationOrchestrator{PluginName: "p"}
+		if err := orch.AddCatalogs(c.String()); err != nil {
+			t.Fatal(err)
+		}
+		if err := orch.AddEvaluationSuite(c.String(), nil, map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step_Pass}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := orch.Mobilize(); err != nil {
+			t.Fatalf("Mobilize: %v", err)
+		}
+	})
+
+	for name, setupDigest := range map[string]func(t *testing.T, dir string){
+		"tampered yaml": func(t *testing.T, dir string) {
+			if err := os.WriteFile(CatalogDigestPath(dir, c), []byte(CatalogDigestBytes([]byte("original"))+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"malformed digest file": func(t *testing.T, dir string) {
+			if err := os.WriteFile(CatalogDigestPath(dir, c), []byte("not-a-digest\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"unreadable digest file": func(t *testing.T, dir string) {
+			if err := os.MkdirAll(CatalogDigestPath(dir, c), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			cachedCatalog(t, dir, c)
+			setupDigest(t, dir)
+			catalogTestConfig(t, dir, []string{c.String()})
+			orch := &EvaluationOrchestrator{PluginName: "p"}
+			if err := orch.AddCatalogs(c.String()); err != nil {
+				t.Fatal(err)
+			}
+			err := orch.Mobilize()
+			if err == nil || !strings.Contains(err.Error(), "failed digest verification") {
+				t.Fatalf("expected digest verification error, got %v", err)
+			}
+			if got := ExitCodeFor(orch, err); got != shared.InternalError {
+				t.Errorf("exit code = %d, want InternalError (%d)", got, shared.InternalError)
+			}
+		})
+	}
+}

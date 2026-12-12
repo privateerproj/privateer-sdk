@@ -38,9 +38,13 @@ var ErrVerifyFailed = errors.New("plugin verification failed")
 
 // VerifyOptions controls VerifyInstalledPlugins.
 type VerifyOptions struct {
-	// Plugins limits the check to these installed plugins, each a name (every
-	// installed version) or name@version; empty checks every installed plugin.
+	// Plugins limits the check to these installed plugins (or cached catalogs
+	// when Catalogs is set), each a name (every version) or name@version; empty
+	// checks every entry.
 	Plugins []string
+	// Catalogs checks cached control catalogs under binaries-path instead of
+	// installed plugin binaries.
+	Catalogs bool
 	// JSON prints the results as JSON instead of a table.
 	JSON bool
 }
@@ -90,6 +94,9 @@ func (r VerifyResult) Failed() bool {
 // catches accidental or out-of-band changes to a binary, not someone who can
 // also rewrite plugins.json.
 func VerifyInstalledPlugins(w io.Writer, opts VerifyOptions) error {
+	if opts.Catalogs {
+		return verifyCachedCatalogs(w, opts)
+	}
 	binDir := config.GetBinariesPath()
 	m, err := manifest.Load(binDir)
 	if err != nil {
