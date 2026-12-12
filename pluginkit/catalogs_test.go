@@ -312,6 +312,11 @@ func TestMobilize_CachedCatalogDigestVerification(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
+		"oversized digest file": func(t *testing.T, dir string) {
+			if err := os.WriteFile(CatalogDigestPath(dir, c), []byte(strings.Repeat("a", maxCatalogDigestBytes+10)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
 		"unreadable digest file": func(t *testing.T, dir string) {
 			if err := os.MkdirAll(CatalogDigestPath(dir, c), 0o755); err != nil {
 				t.Fatal(err)
@@ -328,8 +333,8 @@ func TestMobilize_CachedCatalogDigestVerification(t *testing.T) {
 				t.Fatal(err)
 			}
 			err := orch.Mobilize()
-			if err == nil || !strings.Contains(err.Error(), "failed digest verification") {
-				t.Fatalf("expected digest verification error, got %v", err)
+			if err == nil || !strings.Contains(err.Error(), "failed digest verification") || !strings.Contains(err.Error(), CatalogCachePath(dir, c)) {
+				t.Fatalf("expected digest verification error naming %s, got %v", CatalogCachePath(dir, c), err)
 			}
 			if got := ExitCodeFor(orch, err); got != shared.InternalError {
 				t.Errorf("exit code = %d, want InternalError (%d)", got, shared.InternalError)

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -208,7 +209,7 @@ func (v *EvaluationOrchestrator) loadDeclaredCatalogs() error {
 		if err != nil {
 			return BAD_CATALOG(v.PluginName, fmt.Sprintf("reading %s: %s", path, err), "mob16")
 		}
-		if err := verifyCachedCatalogDigest(CatalogDigestPath(binariesDir, c), data, key); err != nil {
+		if err := verifyCachedCatalogDigest(path, CatalogDigestPath(binariesDir, c), data, key); err != nil {
 			return err
 		}
 		catalog, err := ParseCatalog(data)
@@ -235,24 +236,34 @@ func (v *EvaluationOrchestrator) loadDeclaredCatalogs() error {
 	return nil
 }
 
+const maxCatalogDigestBytes = 4096
+
 // verifyCachedCatalogDigest checks cached catalog bytes against the .sha256
 // sidecar recorded at install. A missing sidecar is allowed so caches created
-// by older pvtr versions keep working; an unreadable, malformed, or mismatched
-// sidecar fails closed.
-func verifyCachedCatalogDigest(digestPath string, data []byte, coordinate string) error {
-	raw, err := os.ReadFile(digestPath)
+// by older pvtr versions keep working; an unreadable, malformed, oversized, or
+// mismatched sidecar fails closed.
+func verifyCachedCatalogDigest(catalogPath, digestPath string, data []byte, coordinate string) error {
+	f, err := os.Open(digestPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return CATALOG_DIGEST_INVALID(coordinate, fmt.Sprintf("reading %s: %s", digestPath, err), "mob16a")
+		return CATALOG_DIGEST_INVALID(coordinate, catalogPath, fmt.Sprintf("reading %s: %s", digestPath, err), "mob16a")
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, maxCatalogDigestBytes+1))
+	if err != nil {
+		return CATALOG_DIGEST_INVALID(coordinate, catalogPath, fmt.Sprintf("reading %s: %s", digestPath, err), "mob16a")
+	}
+	if len(raw) > maxCatalogDigestBytes {
+		return CATALOG_DIGEST_INVALID(coordinate, catalogPath, fmt.Sprintf("%s exceeds %d bytes", digestPath, maxCatalogDigestBytes), "mob16b")
 	}
 	want, err := ParseCatalogDigest(raw)
 	if err != nil {
-		return CATALOG_DIGEST_INVALID(coordinate, fmt.Sprintf("parsing %s: %s", digestPath, err), "mob16b")
+		return CATALOG_DIGEST_INVALID(coordinate, catalogPath, fmt.Sprintf("parsing %s: %s", digestPath, err), "mob16b")
 	}
 	if got := CatalogDigestBytes(data); got != want {
-		return CATALOG_DIGEST_INVALID(coordinate, fmt.Sprintf("got %s, want %s", got, want), "mob16c")
+		return CATALOG_DIGEST_INVALID(coordinate, catalogPath, fmt.Sprintf("got %s, want %s", got, want), "mob16c")
 	}
 	return nil
 }

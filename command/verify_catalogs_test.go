@@ -131,8 +131,8 @@ func TestVerifyCatalogs_ModifiedAndMissing(t *testing.T) {
 	}
 
 	results, err := runVerifyCatalogsJSON(t, VerifyOptions{})
-	if !errors.Is(err, ErrVerifyFailed) {
-		t.Fatalf("expected ErrVerifyFailed, got %v", err)
+	if !errors.Is(err, ErrVerifyFailed) || !strings.Contains(err.Error(), "catalog verification failed:") {
+		t.Fatalf("expected catalog verification failure wrapping ErrVerifyFailed, got %v", err)
 	}
 	if len(results) != 2 {
 		t.Fatalf("got %d results, want 2", len(results))
@@ -190,12 +190,12 @@ func TestVerifyCatalogs_InvalidMetadataFailsClosed(t *testing.T) {
 	}
 
 	results, err := runVerifyCatalogsJSON(t, VerifyOptions{})
-	if !errors.Is(err, ErrVerifyFailed) {
-		t.Fatalf("expected ErrVerifyFailed, got %v", err)
+	if !errors.Is(err, ErrVerifyFailed) || !strings.Contains(err.Error(), "catalog verification failed:") {
+		t.Fatalf("expected catalog verification failure wrapping ErrVerifyFailed, got %v", err)
 	}
 	for _, r := range results {
-		if r.Status != VerifyStatusError {
-			t.Errorf("expected error status, got %+v", r)
+		if r.Status != VerifyStatusError || r.ActualDigest != pluginkit.CatalogDigestBytes([]byte("ok")) {
+			t.Errorf("expected error status with ActualDigest, got %+v", r)
 		}
 	}
 }
@@ -209,6 +209,9 @@ func TestVerifyCatalogs_FilterAndEmpty(t *testing.T) {
 	}
 	if _, err := runVerifyCatalogsJSON(t, VerifyOptions{Plugins: []string{"openssf/osps-baseline"}}); err == nil || !strings.Contains(err.Error(), "not cached") {
 		t.Fatalf("missing requested catalog: got %v", err)
+	}
+	if _, err := runVerifyCatalogsJSON(t, VerifyOptions{Plugins: []string{"not-a-coord"}}); err == nil || !strings.Contains(err.Error(), "not a grc.store catalog coordinate") {
+		t.Fatalf("invalid coordinate with missing binDir: got %v", err)
 	}
 
 	c1 := pluginkit.CatalogCoordinate{Namespace: "openssf", ID: "osps-baseline", Version: "v1"}

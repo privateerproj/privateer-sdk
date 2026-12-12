@@ -81,18 +81,18 @@ func (r VerifyResult) Failed() bool {
 }
 
 // VerifyInstalledPlugins re-checks installed plugins against plugins.json
-// without running them: each binary must be on disk and match the digest
-// recorded at install, and each entry must pass require-signed-plugins when
-// it is on. That is the check `pvtr run` applies just before it starts a
-// plugin (verifyInstalledBinary), so a CI step can catch a modified or
-// missing plugin before a run. verify also reads every binary inside
-// binaries-path, so one that resolves outside it, through its recorded path
-// or a symlink, fails; pvtr run does not check that. It writes a report to w and returns an
-// error wrapping ErrVerifyFailed when any plugin fails. It only reads.
+// without running them (or cached control catalogs under binaries-path/catalogs
+// when opts.Catalogs is set, emitting CatalogVerifyResult entries): each file
+// must be on disk inside binaries-path (symlinks included) and match the digest
+// recorded at install, and each entry must pass require-signed-plugins when it
+// is on. For plugins, that matches the check `pvtr run` applies just before it
+// starts a plugin (verifyInstalledBinary), so a CI step can catch a modified or
+// missing plugin or catalog before a run. It writes a report to w and returns
+// an error wrapping ErrVerifyFailed when any entry fails. It only reads.
 //
-// The recorded digests live in plugins.json next to the binaries, so this
-// catches accidental or out-of-band changes to a binary, not someone who can
-// also rewrite plugins.json.
+// The recorded digests live alongside the binaries and catalogs, so this
+// catches accidental or out-of-band changes, not someone who can also rewrite
+// binaries-path.
 func VerifyInstalledPlugins(w io.Writer, opts VerifyOptions) error {
 	if opts.Catalogs {
 		return verifyCachedCatalogs(w, opts)
