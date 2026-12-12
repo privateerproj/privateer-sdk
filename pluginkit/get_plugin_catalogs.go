@@ -9,6 +9,8 @@ import (
 
 	"github.com/gemaraproj/go-gemara"
 	"github.com/goccy/go-yaml"
+	"github.com/goccy/go-yaml/ast"
+	"github.com/goccy/go-yaml/parser"
 )
 
 // TODO: When loading the catalogs, queue them all up
@@ -72,12 +74,181 @@ func readYAMLFile(filePath string, files fs.FS) (*gemara.ControlCatalog, error) 
 // ParseCatalog decodes one Gemara control catalog from YAML. It is the single
 // decoder for catalogs the SDK reads, whether embedded in a plugin, read from
 // the install cache, or pulled from grc.store at publish time.
-func ParseCatalog(data []byte) (*gemara.ControlCatalog, error) {
-	var catalog gemara.ControlCatalog
-	// Use goccy/go-yaml (not gopkg.in/yaml.v3) so gemara enum types like EntityType
-	// are unmarshaled via their UnmarshalYAML([]byte) methods.
-	if err := yaml.Unmarshal(data, &catalog); err != nil {
+//
+// Catalog bytes can come from a registry, so ParseCatalog treats them as
+// untrusted: a malformed document is returned as an error, never as a panic.
+func ParseCatalog(data []byte) (catalog *gemara.ControlCatalog, err error) {
+	// An alias cycle makes the decoder recurse until the goroutine stack
+	// overflows, which is fatal and cannot be recovered, so it has to be
+	// refused before decoding.
+	if err := checkAliases(data); err != nil {
 		return nil, err
 	}
-	return &catalog, nil
+	defer func() {
+		if r := recover(); r != nil {
+			catalog, err = nil, fmt.Errorf("malformed catalog YAML: %v", r)
+		}
+	}()
+	var c gemara.ControlCatalog
+	// Use goccy/go-yaml (not gopkg.in/yaml.v3) so gemara enum types like EntityType
+	// are unmarshaled via their UnmarshalYAML([]byte) methods.
+	if err := yaml.Unmarshal(data, &c); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// maxAliasExpansion bounds how many extra nodes aliases may add to a catalog
+// when the decoder copies each aliased node into place. Real catalogs use few
+// aliases, if any; the bound exists so a few hundred bytes of nested aliases
+// (a "billion laughs" document) cannot make the decoder allocate gigabytes.
+const maxAliasExpansion = 1 << 16
+
+// checkAliases refuses the alias shapes the decoder cannot survive. goccy
+// resolves an alias to the last anchor of that name anywhere in the document,
+// not to the nearest one before it, so it first refuses documents where those
+// differ:
+//
+//   - an anchor name defined twice, as in "x: &a [1]\nz: &a [*b]";
+//   - an alias before any anchor of its name, as in "x: &b [*a]\ny: &a [*b]".
+//
+// With every alias naming exactly one earlier anchor, document order is what
+// the decoder follows, and it refuses:
+//
+//   - an alias inside the node its own anchor marks, as in "a: &a [*a]". That
+//     is then the only way aliases can form a cycle, and the decoder follows a
+//     cycle until the goroutine stack overflows, which no recover can catch;
+//   - aliases that, once expanded, add more than maxAliasExpansion nodes.
+//
+// Names come from the catalog, so errors quote them to keep control bytes
+// inert. Documents that do not parse are left for yaml.Unmarshal to report.
+func checkAliases(data []byte) error {
+	file, err := parser.ParseBytes(data, 0)
+	if err != nil {
+		return nil
+	}
+	anchors := &anchorCollector{defined: map[string]int{}}
+	for _, doc := range file.Docs {
+		ast.Walk(anchors, doc)
+	}
+	if anchors.err != nil {
+		return anchors.err
+	}
+	for _, anchor := range anchors.nodes {
+		name := anchorName(anchor.Name)
+		finder := &aliasFinder{name: name}
+		ast.Walk(finder, anchor.Value)
+		if finder.found != nil {
+			return fmt.Errorf("malformed catalog YAML: alias *%q at line %d refers to the anchor that contains it",
+				name, finder.found.GetToken().Position.Line)
+		}
+	}
+	if len(anchors.nodes) == 0 {
+		return nil
+	}
+	literal := &nodeCounter{}
+	expanded := &nodeCounter{sizes: map[string]int{}}
+	for _, doc := range file.Docs {
+		ast.Walk(literal, doc)
+		ast.Walk(expanded, doc)
+	}
+	if expanded.total-literal.total > maxAliasExpansion {
+		return fmt.Errorf("malformed catalog YAML: aliases expand to more than %d extra nodes", maxAliasExpansion)
+	}
+	return nil
+}
+
+// anchorName is the name the decoder files an anchor or alias under: the token's
+// value. The node's String() can spell it differently, which would let two
+// spellings of one name pass as two names.
+func anchorName(n ast.Node) string {
+	return n.GetToken().Value
+}
+
+// anchorCollector gathers anchors in document order. It records the first
+// anchor name defined twice, or the first alias with no anchor of its name
+// before it, in err.
+type anchorCollector struct {
+	nodes   []*ast.AnchorNode
+	defined map[string]int // anchor name -> line of its definition
+	err     error
+}
+
+func (c *anchorCollector) Visit(n ast.Node) ast.Visitor {
+	if c.err != nil {
+		return nil
+	}
+	switch n := n.(type) {
+	case *ast.AnchorNode:
+		name, line := anchorName(n.Name), n.GetToken().Position.Line
+		if first, ok := c.defined[name]; ok {
+			c.err = fmt.Errorf("malformed catalog YAML: anchor &%q at line %d is already defined at line %d", name, line, first)
+			return nil
+		}
+		c.defined[name] = line
+		c.nodes = append(c.nodes, n)
+	case *ast.AliasNode:
+		if n.Value == nil {
+			return c
+		}
+		if _, ok := c.defined[anchorName(n.Value)]; !ok {
+			c.err = fmt.Errorf("malformed catalog YAML: alias *%q at line %d refers to an anchor not defined before it",
+				anchorName(n.Value), n.GetToken().Position.Line)
+			return nil
+		}
+	}
+	return c
+}
+
+type aliasFinder struct {
+	name  string
+	found ast.Node
+}
+
+func (f *aliasFinder) Visit(n ast.Node) ast.Visitor {
+	if f.found != nil {
+		return nil
+	}
+	if a, ok := n.(*ast.AliasNode); ok && a.Value != nil && anchorName(a.Value) == f.name {
+		f.found = a
+		return nil
+	}
+	return f
+}
+
+// nodeCounter counts AST nodes. With sizes set, it also counts what each alias
+// stands for: the size of its anchor (checkAliases has made names unique), recorded in
+// document order, so nested aliases cost one walk rather than an expansion.
+// Totals saturate just past the limit so they cannot overflow.
+type nodeCounter struct {
+	sizes map[string]int
+	total int
+}
+
+func (c *nodeCounter) add(n int) {
+	c.total = min(c.total+n, 2*maxAliasExpansion+1)
+}
+
+func (c *nodeCounter) Visit(n ast.Node) ast.Visitor {
+	if c.sizes == nil {
+		c.add(1)
+		return c
+	}
+	switch n := n.(type) {
+	case *ast.AnchorNode:
+		inner := &nodeCounter{sizes: c.sizes}
+		ast.Walk(inner, n.Value)
+		c.sizes[anchorName(n.Name)] = inner.total
+		c.add(1 + inner.total)
+		return nil
+	case *ast.AliasNode:
+		size, ok := c.sizes[anchorName(n.Value)]
+		if !ok {
+			size = 1
+		}
+		c.add(size)
+		return nil
+	}
+	c.add(1)
+	return c
 }
