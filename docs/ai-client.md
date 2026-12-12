@@ -17,11 +17,16 @@ the higher-level assessment accelerator built on top of this client, see
 Plugins should use **`ai.NewClient(sdkconfig.Config)`**. It reads the operator's
 `ai_*` settings (see the config table in
 [AI-assisted assessments](ai-assist.md)) and builds the client from them, and
-returns `(nil, nil)` when none are set — so a plugin can treat AI as an optional
+returns `(nil, nil)` when AI is off — so a plugin can treat AI as an optional
 capability without special-casing the unset path. Check the returned client, not
 just the error: a nil client means AI is disabled. This is deliberate — the
 provider, model, and credentials are the *operator's* choice, made in config,
 not something a plugin hardcodes.
+
+`ai_provider` alone turns AI on. When it is unset, empty or `none`, AI is off
+and the other `ai_*` settings are ignored, so a target can opt out of settings
+it inherits. When AI is on and misconfigured, the run stops before evaluation
+begins.
 
 `ai.NewClientWithAIConfig(ai.Config)` is the lower-level primitive that `NewClient`
 builds on. Reach for it directly only when you already hold a hand-built
@@ -45,7 +50,7 @@ responsibility.
 | Field | Purpose | Zero value |
 | --- | --- | --- |
 | `Provider` | Selects which adapter is constructed. | required |
-| `APIKey` | Credential passed to the provider. | required for live calls |
+| `APIKey` | Credential passed to the provider. | required unless `BaseURL` is set |
 | `Model` | Provider model id (e.g. `gpt-4o-mini`). | required |
 | `BaseURL` | Overrides the adapter's default endpoint (proxies, gateways, self-hosted). | adapter default |
 | `Timeout` | Bounds a single `Analyze` call. | `30s` |

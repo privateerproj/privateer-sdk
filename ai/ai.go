@@ -83,6 +83,14 @@ func NewClient(config sdkconfig.Config) (Client, error) {
 	return NewClientWithAIConfig(aiConfig)
 }
 
+// CheckConfig reports why the ai_* settings cannot build a client, or nil when
+// they can or AI is off. It sends nothing, so a run can refuse a bad
+// configuration before it collects any evidence.
+func CheckConfig(config sdkconfig.Config) error {
+	_, err := NewClient(config)
+	return err
+}
+
 // NewClientWithAIConfig builds a client from an explicit provider-neutral Config.
 // It validates the config and dispatches to the adapter registered for
 // config.Provider.

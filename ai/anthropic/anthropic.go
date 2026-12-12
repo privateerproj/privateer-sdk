@@ -98,6 +98,9 @@ func (c *Client) authHeaders() map[string]string {
 	headers := map[string]string{
 		"anthropic-version": apiVersion,
 	}
+	if c.Config.APIKey == "" {
+		return headers
+	}
 	if strings.HasPrefix(c.Config.APIKey, oauthTokenPrefix) {
 		headers["Authorization"] = "Bearer " + c.Config.APIKey
 		headers["anthropic-beta"] = oauthBetaHeader

@@ -156,13 +156,6 @@ func TestNewClient_PartialLiveConfigErrors(t *testing.T) {
 			wantErrText: "ai model is required",
 		},
 		{
-			name: "model only",
-			vars: map[string]interface{}{
-				"ai_model": "gpt-4o-mini",
-			},
-			wantErrText: "ai provider is required",
-		},
-		{
 			name: "provider and model without api key",
 			vars: map[string]interface{}{
 				"ai_provider": "openai",
