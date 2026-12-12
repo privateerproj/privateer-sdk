@@ -3,9 +3,12 @@ package pluginkit
 
 import (
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 
 	"github.com/hashicorp/go-hclog"
+	"github.com/privateerproj/privateer-sdk/config"
 )
 
 // ApplyFunc is a prepared function to apply a change.
@@ -41,6 +44,8 @@ type ChangeManager struct {
 	logger hclog.Logger
 	// warned holds the warnings already logged, so each is logged once.
 	warned map[string]bool
+	// blocked holds the names of changes refused because the run is read-only.
+	blocked map[string]bool
 	// CorruptedState is true if any change has failed to apply or revert, indicating that the system may be in a bad state.
 	CorruptedState bool `yaml:"bad-state,omitempty"`
 }
@@ -95,7 +100,13 @@ func (cm *ChangeManager) Allow() {
 // Allowed did on a manager that is not registered, and the target state is
 // not corrupted.
 func (cm *ChangeManager) Permitted() bool {
-	return (cm.permitted || cm.allowedUnregistered()) && !cm.CorruptedState
+	return !config.ReadOnly() && (cm.permitted || cm.allowedUnregistered()) && !cm.CorruptedState
+}
+
+// Blocked returns, sorted, the names of the changes Apply refused because the
+// run is read-only.
+func (cm *ChangeManager) Blocked() []string {
+	return slices.Sorted(maps.Keys(cm.blocked))
 }
 
 // allowedUnregistered reports whether the deprecated Allowed permits
@@ -130,6 +141,11 @@ func (c *Change) AddFunctions(applyFunc ApplyFunc, revertFunc RevertFunc) {
 // that is not registered, or if it has already been applied and not
 // reverted. It refuses every change once the target state may be corrupted.
 func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput any) (success bool, target any) {
+	// Checked first, so no permission set earlier or by the plugin beats it.
+	if config.ReadOnly() {
+		cm.block(changeName)
+		return false, nil
+	}
 	if !cm.permitted {
 		if !cm.allowedUnregistered() {
 			cm.warnOnce("change refused: the change manager is not registered with AddChangeManager, invasive is off, or Apply ran before Mobilize attached it (for example from a loader); later refusals are not logged", "change", changeName)
@@ -150,6 +166,23 @@ func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput
 		cm.CorruptedState = true
 	}
 	return success, target
+}
+
+// block records a change refused by a read-only run and logs it, once per
+// change, at Error so it shows at the default level.
+func (cm *ChangeManager) block(changeName string) {
+	if cm.blocked[changeName] {
+		return
+	}
+	if cm.blocked == nil {
+		cm.blocked = map[string]bool{}
+	}
+	cm.blocked[changeName] = true
+	logger := cm.logger
+	if logger == nil {
+		logger = stderrLogger()
+	}
+	logger.Error("change blocked: the run is read-only", "change", changeName)
 }
 
 // warnOnce logs msg the first time this manager sees it, so a plugin that

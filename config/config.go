@@ -44,7 +44,10 @@ type Config struct {
 	IncludePayload bool
 	WriteDirectory string
 	Invasive       bool
-	Policy         Policy
+	// ReadOnly reports that the run must not change the target. Invasive is
+	// false whenever it is set.
+	ReadOnly bool
+	Policy   Policy
 	// Vars is never serialized. Plugins often carry the Config in their payload,
 	// and vars hold credentials such as tokens, so --include-payload would
 	// otherwise write them into results files that get shared and published.
@@ -120,6 +123,10 @@ func NewConfig(requiredVars []string) Config {
 	if !invasive && topInvasive {
 		invasive = topInvasive
 	}
+	readOnly := ReadOnly()
+	if readOnly {
+		invasive = false
+	}
 
 	topCatalogs := viper.GetStringSlice("policy.catalogs")
 	catalogs := viper.GetStringSlice(fmt.Sprintf("%s.%s.policy.catalogs", svcKey, serviceName))
@@ -170,6 +177,7 @@ func NewConfig(requiredVars []string) Config {
 		Output:               output,
 		IncludePayload:       includePayload,
 		Invasive:             invasive,
+		ReadOnly:             readOnly,
 		Benchmark:            benchmark,
 		BenchmarkPayloadOnly: benchmarkPayloadOnly,
 		Policy: Policy{
