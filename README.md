@@ -40,6 +40,8 @@ import (
 
 See the [plugin development guide](https://privateerproj.com/developer-reference/build-a-plugin/) for detailed usage examples.
 
+To check what a run would evaluate for a target without running it, every plugin has a `plan` subcommand; see [Planning a run](docs/plan.md).
+
 ## API Reference
 
 - **[pkg.go.dev Documentation](https://pkg.go.dev/github.com/privateerproj/privateer-sdk)** - Complete API reference

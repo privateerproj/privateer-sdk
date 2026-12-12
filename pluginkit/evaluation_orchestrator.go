@@ -524,6 +524,42 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 // than one, is logged and skipped. It also returns every registered suite id
 // for those messages and the no-match error.
 func (v *EvaluationOrchestrator) planSuites() (planned []*EvaluationSuite, available []string) {
+	resolved, available := v.resolveCatalogs()
+	for _, r := range resolved {
+		switch r.problem {
+		case catalogNotFound:
+			v.config.Logger.Warn("requested catalog did not match any available suite", "requested", r.requested, "available", available)
+		case catalogAmbiguous:
+			v.config.Logger.Warn("requested catalog is ambiguous; name the full <namespace>/<id>@<version> coordinate", "requested", r.requested, "matched", r.matched)
+		case catalogDuplicate:
+			v.config.Logger.Warn("requested catalog names a suite that already ran under another entry; skipping", "requested", r.requested, "suite", r.suite.CatalogId)
+		default:
+			planned = append(planned, r.suite)
+		}
+	}
+	return planned, available
+}
+
+// Why a requested catalog was not planned.
+const (
+	catalogNotFound  = "not found"
+	catalogAmbiguous = "ambiguous"
+	catalogDuplicate = "duplicate"
+)
+
+// catalogResolution is what one policy.catalogs entry resolved to: a suite,
+// or the reason none was planned for it.
+type catalogResolution struct {
+	requested string
+	suite     *EvaluationSuite
+	matched   []string // the suites an ambiguous entry matched
+	problem   string   // "" when suite is planned
+}
+
+// resolveCatalogs matches each policy.catalogs entry to a suite, in order,
+// and returns the ids of every suite the plugin offers. An entry matches no
+// suite, more than one, or one an earlier entry already planned.
+func (v *EvaluationOrchestrator) resolveCatalogs() (resolved []catalogResolution, available []string) {
 	available = make([]string, 0, len(v.possibleSuites))
 	for _, suite := range v.possibleSuites {
 		available = append(available, suite.CatalogId)
@@ -531,28 +567,26 @@ func (v *EvaluationOrchestrator) planSuites() (planned []*EvaluationSuite, avail
 
 	seen := map[*EvaluationSuite]bool{}
 	for _, catalog := range v.config.Policy.ControlCatalogs {
+		r := catalogResolution{requested: catalog}
 		matches := v.matchSuites(catalog)
-		if len(matches) == 0 {
-			v.config.Logger.Warn("requested catalog did not match any available suite", "requested", catalog, "available", available)
-			continue
-		}
-		if len(matches) > 1 {
-			ids := make([]string, len(matches))
-			for i, s := range matches {
-				ids[i] = s.CatalogId
+		switch {
+		case len(matches) == 0:
+			r.problem = catalogNotFound
+		case len(matches) > 1:
+			r.problem = catalogAmbiguous
+			for _, s := range matches {
+				r.matched = append(r.matched, s.CatalogId)
 			}
-			v.config.Logger.Warn("requested catalog is ambiguous; name the full <namespace>/<id>@<version> coordinate", "requested", catalog, "matched", ids)
-			continue
+		case seen[matches[0]]:
+			r.problem = catalogDuplicate
+			r.suite = matches[0]
+		default:
+			r.suite = matches[0]
+			seen[r.suite] = true
 		}
-		suite := matches[0]
-		if seen[suite] {
-			v.config.Logger.Warn("requested catalog names a suite that already ran under another entry; skipping", "requested", catalog, "suite", suite.CatalogId)
-			continue
-		}
-		seen[suite] = true
-		planned = append(planned, suite)
+		resolved = append(resolved, r)
 	}
-	return planned, available
+	return resolved, available
 }
 
 // matchSuites resolves a policy.catalogs entry to registered suites. An exact
