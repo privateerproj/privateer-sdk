@@ -64,14 +64,14 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// recordStart creates this plugin process's start marker and then waits at
-// the barrier, when the test asked for one.
+// recordStart creates this plugin process's start marker, holding its PID,
+// and then waits at the barrier, when the test asked for one.
 func recordStart() error {
 	dir := os.Getenv(startedDirEnv)
 	if dir == "" {
 		return nil
 	}
-	if err := os.WriteFile(filepath.Join(dir, os.Getenv(targetEnv)), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, os.Getenv(targetEnv)), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
 		return err
 	}
 	want, _ := strconv.Atoi(os.Getenv(barrierEnv))
@@ -162,6 +162,17 @@ func outcomeStep(payload any) (gemara.Result, string, gemara.ConfidenceLevel) {
 		return gemara.NeedsReview, "test step needs review", gemara.Low
 	case "panic":
 		panic("test step panicked")
+	case "hang":
+		// Longer than any test waits: only a timeout ends it.
+		time.Sleep(10 * time.Minute)
+		return gemara.Unknown, "test step woke from a hang", gemara.Undetermined
+	case "slow":
+		d, err := time.ParseDuration(payload.(*config.Config).GetString("sleep"))
+		if err != nil {
+			return gemara.Unknown, "test step got sleep " + payload.(*config.Config).GetString("sleep"), gemara.Undetermined
+		}
+		time.Sleep(d)
+		return gemara.Passed, "test step passed after " + d.String(), gemara.High
 	default:
 		return gemara.Unknown, "test step got outcome " + outcome, gemara.Undetermined
 	}

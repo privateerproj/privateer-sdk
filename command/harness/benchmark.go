@@ -17,6 +17,7 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/command"
+	"github.com/privateerproj/privateer-sdk/config"
 	"github.com/privateerproj/privateer-sdk/pluginkit"
 	"github.com/privateerproj/privateer-sdk/shared"
 )
@@ -38,6 +39,7 @@ func benchmarkCmd(writerFn func() Writer) *cobra.Command {
 		jsonOut     bool
 		writeDir    string
 		payloadOnly bool
+		timeout     string
 	)
 
 	benchmarkCmd := &cobra.Command{
@@ -64,6 +66,10 @@ func benchmarkCmd(writerFn func() Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			limit, err := benchmarkTimeout(timeout, cmd.Flags().Changed("timeout"), service)
+			if err != nil {
+				return err
+			}
 			// Same gate as `pvtr run`: with require-signed-plugins on, only an
 			// installed, verified binary may be benchmarked, and the installed
 			// path that was hashed is the one exec'd.
@@ -78,7 +84,7 @@ func benchmarkCmd(writerFn func() Writer) *cobra.Command {
 				}
 			}
 
-			report, exitCode, err := runBenchmark(binPath, service, writeDir, payloadOnly)
+			report, exitCode, err := runBenchmark(binPath, service, writeDir, payloadOnly, limit)
 			if err != nil {
 				return err
 			}
@@ -104,7 +110,33 @@ func benchmarkCmd(writerFn func() Writer) *cobra.Command {
 	benchmarkCmd.Flags().BoolVar(&jsonOut, "json", false, "Emit the machine-readable benchmark report as JSON (for diffing runs in CI)")
 	benchmarkCmd.Flags().StringVarP(&writeDir, "write-directory", "w", "", "Directory for the run's results and report (default: a temp directory)")
 	benchmarkCmd.Flags().BoolVar(&payloadOnly, "payload-only", false, "Stop after payload retrieval and time only the loader (skip assessment steps)")
+	benchmarkCmd.Flags().StringVar(&timeout, "timeout", "", "Stop the plugin if it runs longer than this Go duration, such as 30m; 0 means no limit (default: the target's timeout in the config)")
 	return benchmarkCmd
+}
+
+// benchmarkTimeout returns how long the benchmarked plugin may run: the
+// --timeout flag when it was passed, else the target's timeout from the
+// config, as pvtr run reads it.
+func benchmarkTimeout(flagValue string, flagSet bool, service string) (time.Duration, error) {
+	if !flagSet {
+		limit, err := config.GetServiceTimeout(service)
+		if err != nil {
+			return 0, fmt.Errorf("bad timeout for target %s: %w", service, err)
+		}
+		return limit, nil
+	}
+	text := strings.TrimSpace(flagValue)
+	if text == "" {
+		return 0, nil
+	}
+	limit, err := time.ParseDuration(text)
+	if err != nil {
+		return 0, fmt.Errorf("--timeout %q is not a duration such as \"30m\" or \"1h30m\"", flagValue)
+	}
+	if limit < 0 {
+		return 0, fmt.Errorf("--timeout %q must not be negative (0 means no limit)", flagValue)
+	}
+	return limit, nil
 }
 
 // benchmarkRunError fails the benchmark when the plugin itself broke. Failed
@@ -172,7 +204,7 @@ func isPluginSource(dir string) bool {
 // runBenchmark executes the plugin once in benchmark mode and returns the
 // report it wrote. Failed controls are not errors — benchmarking a failing run
 // is valid — so the plugin's exit code is returned alongside the report.
-func runBenchmark(binPath, service, writeDir string, payloadOnly bool) (*pluginkit.BenchmarkReport, int, error) {
+func runBenchmark(binPath, service, writeDir string, payloadOnly bool, timeout time.Duration) (*pluginkit.BenchmarkReport, int, error) {
 	reportPath := filepath.Join(writeDir, service, pluginkit.BenchmarkFileName)
 	// A reused --write-directory may hold an earlier run's report; clear it so a
 	// run that produces none says so instead of presenting the stale file as its own.
@@ -221,8 +253,11 @@ func runBenchmark(binPath, service, writeDir string, payloadOnly bool) (*plugink
 		return nil, InternalError, fmt.Errorf("dispensing plugin RPC client: %w", err)
 	}
 	plugin := rawPlugin.(shared.Pluginer)
-	exitCode, startErr := plugin.Start()
+	exitCode, startErr, timedOut := shared.StartWithin(plugin.Start, timeout, client.Kill)
 	wallClock := time.Since(wallStart)
+	if timedOut {
+		return nil, exitCode, fmt.Errorf("plugin %w; it wrote no benchmark report", startErr)
+	}
 	exitCode = settleBenchmarkStart(logger, exitCode, startErr)
 
 	data, readErr := os.ReadFile(reportPath)

@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
@@ -133,6 +134,51 @@ func GetServicePlugin(serviceName string) string {
 // just a formatting difference.
 func GetServiceVersion(serviceName string) string {
 	return normalizeVersion(viper.GetString(targetsKey() + "." + serviceName + ".version"))
+}
+
+// GetServiceTimeout returns how long the plugin for the given service may run
+// before pvtr run stops it: the target's own "timeout", else the top-level
+// "timeout" (also set by --timeout or PVTR_TIMEOUT). The value is a Go
+// duration such as "30m" or "1h30m"; 0, or none set, means no limit. A target's
+// own timeout wins over the top-level one, as for loglevel, so "timeout: 0" on
+// a target lifts a top-level limit for it.
+// It reads from the same viper state as NewConfig (e.g. after command.ReadConfig()).
+func GetServiceTimeout(serviceName string) (time.Duration, error) {
+	key := targetsKey() + "." + serviceName + ".timeout"
+	if !viper.IsSet(key) {
+		key = "timeout"
+	}
+	return parseTimeout(key, viper.Get(key))
+}
+
+// parseTimeout reads a timeout setting. A string must be a Go duration; a
+// number is read only when it is 0, since a bare number has no unit.
+func parseTimeout(key string, value interface{}) (time.Duration, error) {
+	var text string
+	switch v := value.(type) {
+	case nil:
+		return 0, nil
+	case string:
+		text = strings.TrimSpace(v)
+	case int, int64, float64:
+		if fmt.Sprint(v) == "0" {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("%s is %v, which has no unit; use a duration such as \"%vm\" or \"%vs\"", key, v, v, v)
+	default:
+		return 0, fmt.Errorf("%s is %v, not a duration such as \"30m\"", key, v)
+	}
+	if text == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(text)
+	if err != nil {
+		return 0, fmt.Errorf("%s is %q, not a duration such as \"30m\" or \"1h30m\"", key, text)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("%s is %q; it must not be negative (0 means no limit)", key, text)
+	}
+	return d, nil
 }
 
 // normalizeVersion strips a single leading "v" when it precedes a digit (the

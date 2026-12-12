@@ -20,6 +20,7 @@ binaries, which share the flag set, but a plugin serving itself ignores it).
 | `autoinstall` | `--autoinstall` | `PVTR_AUTOINSTALL` | `false` | Auto-install missing plugins before `pvtr run`. |
 | `require-signed-plugins` | `--require-signed-plugins` | `PVTR_REQUIRE_SIGNED_PLUGINS` | `false` | Refuse local installs, and have `pvtr run` and `pvtr benchmark` refuse plugins not recorded as signature-verified with a binary digest in `plugins.json`. Trusts `plugins.json`: anyone who can edit it can bypass this, so keep the binaries directory writable only by you. "Signed" means a valid signature from some identity: a first install where the hub declares no identity accepts any valid signer. With it on, `pvtr benchmark <path>` only accepts a binary installed in `plugins.json`. |
 | `concurrency` | `pvtr run --concurrency` | `PVTR_CONCURRENCY` | `1` | Max plugins to run at once. `1` is sequential; `0` means one per CPU. Explicit values are capped at `100` or the CPU count, whichever is larger. Negative or non-integer values are rejected as bad usage. Above `1`, plugin console output may interleave. |
+| `timeout` | `pvtr run --timeout` | `PVTR_TIMEOUT` | none | Stop a plugin that runs longer than this Go duration, such as `30m` or `1h30m`. `0` or empty means no limit. A target's own `timeout` wins over this one. See [Timeouts](#timeouts). |
 | `binaries-path` | -- | `PVTR_BINARIES_PATH` | -- | Plugin install directory. Config/env only. |
 | `benchmark` | -- | `PVTR_BENCHMARK` | `false` | Time the loader and every step; write `benchmark.json` next to results. Set by `pvtr benchmark`; env only for direct plugin runs. |
 | `benchmark-payload-only` | -- | `PVTR_BENCHMARK_PAYLOAD_ONLY` | `false` | Time the loader only and skip assessment steps. Ignored unless `benchmark` is set. |
@@ -70,6 +71,36 @@ Resolution rules:
 
 Prefer `targets:` and `--target` in new configs; `--target` has no shorthand
 because `-t` belongs to `--test-suites`.
+
+### Timeouts
+
+A plugin that stops responding holds `pvtr run` until something kills it.
+`timeout` sets how long each plugin may run before pvtr stops it:
+
+```yaml
+timeout: 30m          # every target, unless it sets its own
+targets:
+  big-org:
+    plugin: openssf/github-repo
+    timeout: 2h       # this target may take longer
+  quick-check:
+    plugin: acme/scanner
+    timeout: 0        # no limit for this one
+```
+
+The value is a Go duration (`45s`, `30m`, `1h30m`). A bare number such as
+`30` has no unit and is rejected, as is a negative duration. `--timeout` and
+`PVTR_TIMEOUT` set the top-level value; a target's own `timeout` wins over it,
+as `loglevel` does. Every timeout is read before any plugin starts, so a
+malformed one stops the run with a usage error.
+
+When a plugin runs past its timeout, pvtr stops its process and logs which
+target it was. That target exits `InternalError` and writes no results; the
+other targets in the run still run. A stopped plugin cannot revert changes it
+applied, so with `invasive` on, check the target afterwards.
+
+`pvtr benchmark` uses the target's `timeout` too, and its own `--timeout`
+overrides it.
 
 ### Targeted runs
 
