@@ -1,0 +1,42 @@
+title: Example Storage Catalog
+metadata:
+  id: EXAMPLE.Storage
+  type: ControlCatalog
+  version: "1.0.0"
+  description: A small catalog for plugintest's own tests.
+  author:
+    id: privateer
+    name: Privateer
+    type: Human
+controls:
+  - id: EXAMPLE.Storage.C01
+    title: Encrypt Buckets with Trusted Keys
+    objective: Only keys the organization trusts may encrypt stored data.
+    family: data
+    assessment-requirements:
+      - id: EXAMPLE.Storage.C01.TR01
+        text: Every bucket MUST be encrypted with a trusted key.
+        applicability:
+          - tlp-amber
+          - tlp-red
+      - id: EXAMPLE.Storage.C01.TR02
+        text: Every bucket MUST be encrypted.
+        applicability:
+          - tlp-green
+          - tlp-amber
+          - tlp-red
+  - id: EXAMPLE.Storage.C02
+    title: Keep Deleted Data Recoverable
+    objective: Deleted data stays recoverable for a set time.
+    family: data
+    assessment-requirements:
+      - id: EXAMPLE.Storage.C02.TR01
+        text: A deleted bucket MUST stay recoverable for 7 days.
+        applicability:
+          - tlp-green
+          - tlp-amber
+          - tlp-red
+      - id: EXAMPLE.Storage.C02.TR02
+        text: The owner of every bucket SHOULD be known.
+        applicability:
+          - tlp-green
