@@ -938,11 +938,14 @@ func writeResultsFixture(t *testing.T, output string, includePayload bool, paylo
 		t.Fatalf("WriteResults failed: %v", err)
 	}
 
-	// gemara output is written with a .yaml extension; everything else uses the
-	// configured output name directly.
+	// gemara output is written with a .yaml extension and markdown with .md;
+	// everything else uses the configured output name directly.
 	ext := output
-	if ext == "gemara" {
+	switch ext {
+	case "gemara":
 		ext = "yaml"
+	case "markdown":
+		ext = "md"
 	}
 	return filepath.Join(tmpDir, "test-service", "test-service."+ext)
 }

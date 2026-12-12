@@ -88,6 +88,36 @@ requested but not installed are reported together in a single error; with
 that fails to install. `pvtr install --from-config` always installs the whole
 config regardless of any target setting.
 
+## Results output
+
+`output` (`--output`, `PVTR_OUTPUT`, default `yaml`) picks the format a plugin
+writes its results in, to `<write-directory>/<target>/<target>.<ext>`:
+
+| `output` | File | Contents |
+| --- | --- | --- |
+| `yaml` | `.yaml` | The run's results, every catalog in one document. |
+| `json` | `.json` | The same, as JSON. |
+| `gemara` | `.yaml` | A list of gemara `EvaluationLog`s, one per catalog. |
+| `sarif` | `.sarif` | SARIF 2.1.0, one run per catalog. |
+| `markdown` | `.md` | A summary for people, in GitHub flavored Markdown. |
+
+The `markdown` summary opens with the plugin, the overall result, the
+applicability and the date, and a table with one row per catalog and a count
+per result. Each catalog then lists the requirements that fail the run
+(Failed, Unknown and Needs Review, worst first) with the requirement's text,
+the message and the recommendation, and folds the rest into a `<details>`
+block. It lists requirements exactly when the run exits with a test failure.
+Text from the plugin and the catalog is escaped, so a message cannot break a
+table or add markup.
+
+For example, a GitHub Actions job can show it on the run's summary page:
+
+```yaml
+- run: pvtr run --output markdown
+- if: always()
+  run: cat evaluation_results/*/*.md >> "$GITHUB_STEP_SUMMARY"
+```
+
 ## Publishing from CI
 
 `pvtr publish` needs two independent tokens:

@@ -342,11 +342,25 @@ services:
         - FINOS-CCC
       applicability: ["tlp_green"]
 `}, {
+		testName:             "Good - designated output type Markdown, in any case",
+		runningServiceName:   "my-service-1",
+		runningApplicability: []string{"tlp_green"},
+		requiredVars:         []string{},
+		expectedOutput:       "markdown",
+		config: `
+output: Markdown
+services:
+  my-service-1:
+    policy:
+      catalogs:
+        - FINOS-CCC
+      applicability: ["tlp_green"]
+`}, {
 		testName:             "Bad - Bad output type",
 		runningServiceName:   "my-service-1",
 		runningApplicability: []string{"tlp_green"},
 		requiredVars:         []string{},
-		expectedError:        "bad output type, allowed output types are json, yaml, sarif, or gemara",
+		expectedError:        "bad output type, allowed output types are json, yaml, sarif, gemara, or markdown",
 		config: `
 output: bad
 services:

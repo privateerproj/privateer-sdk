@@ -687,8 +687,12 @@ func (v *EvaluationOrchestrator) WriteResults() error {
 			result, err = mergeSARIF(sarifDocs)
 			err = errMod(err, "wr26")
 		}
+	case "markdown":
+		// A summary for people, such as a CI job summary or a pull request
+		// comment, rather than for tools.
+		result = v.marshalMarkdown()
 	default:
-		err = fmt.Errorf("output type '%s' is not supported. Supported types are 'json', 'yaml', 'sarif', and 'gemara'", v.config.Output)
+		err = fmt.Errorf("output type '%s' is not supported. Supported types are 'json', 'yaml', 'sarif', 'gemara', and 'markdown'", v.config.Output)
 		err = errMod(err, "wr30")
 	}
 	if err != nil {
@@ -750,9 +754,13 @@ func (v *EvaluationOrchestrator) marshalGemara() ([]byte, error) {
 
 func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result []byte, extension string) error {
 	// gemara output is YAML-encoded; write it with a .yaml extension
-	// rather than a literal ".gemara" so tooling recognizes the format.
-	if extension == "gemara" {
+	// rather than a literal ".gemara" so tooling recognizes the format, and
+	// markdown output with the usual .md.
+	switch extension {
+	case "gemara":
 		extension = "yaml"
+	case "markdown":
+		extension = "md"
 	}
 	if !strings.Contains(extension, ".") {
 		extension = fmt.Sprintf(".%s", extension)

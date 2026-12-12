@@ -23,7 +23,7 @@ import (
 
 const defaultServiceName = "overview"
 
-var allowedOutputTypes = []string{"json", "yaml", "sarif", "gemara"}
+var allowedOutputTypes = []string{"json", "yaml", "sarif", "gemara", "markdown"}
 
 var inheritedTopLevelVarKeys = []string{
 	"ai_provider",
@@ -70,7 +70,7 @@ func NewConfig(requiredVars []string) Config {
 	svcKey := targetsKey()      // "targets" or its legacy "services" alias, whichever the config uses
 
 	write := viper.GetBool("write")                                         // defaults to true, but allow the user to disable file writing
-	output := strings.ToLower(strings.TrimSpace(viper.GetString("output"))) // defaults to yaml; can be set to json, sarif, or gemara
+	output := strings.ToLower(strings.TrimSpace(viper.GetString("output"))) // defaults to yaml; can be set to json, sarif, gemara, or markdown
 	includePayload := viper.GetBool("include-payload")                      // defaults to false; payload is omitted unless explicitly requested
 	benchmark := viper.GetBool("benchmark")                                 // defaults to false
 	benchmarkPayloadOnly := viper.GetBool("benchmark-payload-only")         // defaults to false; loader only, skip steps
@@ -157,7 +157,7 @@ func NewConfig(requiredVars []string) Config {
 	if output == "" {
 		output = "yaml"
 	} else if ok := slices.Contains(allowedOutputTypes, output); !ok {
-		errs = append(errs, errors.New("bad output type, allowed output types are json, yaml, sarif, or gemara"))
+		errs = append(errs, errors.New("bad output type, allowed output types are json, yaml, sarif, gemara, or markdown"))
 	}
 
 	err := errors.Join(errs...)
