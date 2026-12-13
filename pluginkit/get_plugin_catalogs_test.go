@@ -2,6 +2,7 @@ package pluginkit
 
 import (
 	"embed"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -29,6 +30,18 @@ func TestGetPluginCatalogs(t *testing.T) {
 			}
 			// Note: Some catalogs might not have control families (like metadata.yaml)
 			// This is expected behavior, so we don't fail the test
+		}
+	})
+
+	t.Run("OS Path Separators", func(t *testing.T) {
+		// Plugins build dataDir with filepath.Join, which gives
+		// catalog-test-data\valid on Windows.
+		catalogs, err := getPluginCatalogs(filepath.Join("catalog-test-data", "valid"), testDataFS)
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if len(catalogs) == 0 {
+			t.Error("Expected at least one catalog")
 		}
 	})
 

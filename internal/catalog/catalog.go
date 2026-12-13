@@ -166,7 +166,7 @@ func checkHubDigest(w io.Writer, c pluginkit.CatalogCoordinate, hubDigest, regis
 		return nil
 	}
 	if registryDigest != hubDigest {
-		return fmt.Errorf("registry diverged from hub for %s: registry manifest digest %s != hub-recorded %s — refusing to use it",
+		return fmt.Errorf("registry diverged from hub for %s: registry manifest digest %s != hub-recorded %q — refusing to use it",
 			c, registryDigest, hubDigest)
 	}
 	return nil
