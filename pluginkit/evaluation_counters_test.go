@@ -28,6 +28,7 @@ func TestMobilizeRepeatedSummaryCounters(t *testing.T) {
 			cfg.Policy.ControlCatalogs = []string{"CCC.ObjStor"}
 			cfg.Write = false
 			cfg.Benchmark = tc.benchmark
+			cfg.WriteDirectory = t.TempDir()
 
 			decision := tc.first
 
