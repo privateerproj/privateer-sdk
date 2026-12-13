@@ -11,7 +11,9 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
+	"github.com/spf13/viper"
 )
 
 // maxConcurrentInstalls bounds how many plugins FromConfig pulls + verifies at
@@ -39,6 +41,16 @@ const maxConcurrentInstalls = 4
 // the caller must have loaded config (e.g. the CLI's PersistentPreRun) before
 // invoking it — otherwise no services are visible and it is a no-op.
 func FromConfig(ctx context.Context, w io.Writer, target string) error {
+	// ReadConfig logs a config it cannot read and carries on, so the viper
+	// state here may be empty because loading failed, not because the user
+	// requested nothing. Installing from it would install nothing and still
+	// exit 0, so refuse instead.
+	if err := configload.Err(); err != nil {
+		if path := viper.ConfigFileUsed(); path != "" {
+			return fmt.Errorf("config %s could not be read: %w", path, err)
+		}
+		return fmt.Errorf("the active config could not be read: %w", err)
+	}
 	args, err := missingFromConfig(target)
 	if err != nil {
 		return err
