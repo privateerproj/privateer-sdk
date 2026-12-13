@@ -65,7 +65,9 @@ type UpdateOptions struct {
 // UpdateResult is the outcome for one installed plugin.
 type UpdateResult struct {
 	Name string `json:"name"`
-	// From is the latest version installed before the update.
+	// From is the installed version checked (the newest grc.store-sourced
+	// version, or the latest installed version when none came from grc.store)
+	// before the update.
 	From string `json:"from"`
 	// To is the version installed, or that would be with --dry-run. It is
 	// empty when there is nothing newer to install.
@@ -122,7 +124,9 @@ type updater struct {
 }
 
 // Update installs the newest grc.store release of each installed plugin that
-// has one, or of the named plugins only. It decides what is out of date with
+// has one, or of the named plugins only. When a plugin has both grc.store and
+// other-source installs (such as GitHub Releases), it checks and updates from
+// the newest grc.store-sourced install. It decides what is out of date with
 // the same lookup as Outdated, so the two agree, and installs through
 // FromStore, so the signature, digest chain and the locally pinned signer
 // identity are enforced as they are for `pvtr install`. A plugin whose
@@ -177,7 +181,7 @@ func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) err
 	results := make([]UpdateResult, 0, len(names))
 	for _, name := range names {
 		captured.Reset()
-		r := updateOne(ctx, progress, u, m.Latest(name), opts)
+		r := updateOne(ctx, progress, u, entryToCheck(m, name), opts)
 		if opts.JSON {
 			r.Warnings = installWarnings(captured.String())
 		}

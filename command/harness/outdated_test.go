@@ -110,6 +110,29 @@ func TestOutdatedCmd_ExitCodeAndJSON(t *testing.T) {
 	}
 }
 
+func TestOutdatedCmd_MixedSourcesPrefersGRCStore(t *testing.T) {
+	outdatedFixture(t, "1.2.0")
+	manifestJSON := `{"plugins":{` +
+		`"acme/scanner@1.0.0":{"name":"acme/scanner","version":"1.0.0","binaryPath":"bin-grc","coordinate":"acme/scanner"},` +
+		`"acme/scanner@1.1.0":{"name":"acme/scanner","version":"1.1.0","binaryPath":"bin-gh"}` +
+		`}}`
+	if err := os.WriteFile(filepath.Join(viper.GetString("binaries-path"), "plugins.json"), []byte(manifestJSON), 0o644); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	w, err := runOutdatedCmd(t, "--json")
+	if err != nil {
+		t.Fatalf("outdated --json: %v", err)
+	}
+	var report []install.OutdatedPlugin
+	if err := json.Unmarshal(w.Bytes(), &report); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, w.String())
+	}
+	if len(report) != 1 || report[0].Installed != "1.0.0" || report[0].Latest != "1.2.0" || report[0].Status != install.StatusUpdateAvailable {
+		t.Errorf("unexpected report: %+v", report)
+	}
+}
+
 func TestOutdatedCmd_NamedPlugin(t *testing.T) {
 	outdatedFixture(t, "1.0.0")
 

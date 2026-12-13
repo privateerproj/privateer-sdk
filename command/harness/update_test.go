@@ -3,8 +3,12 @@ package harness
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/internal/install"
 )
@@ -53,6 +57,33 @@ func TestUpdateCmd_DryRun(t *testing.T) {
 		if !strings.Contains(w.String(), want) {
 			t.Errorf("expected %q in:\n%s", want, w.String())
 		}
+	}
+}
+
+func TestUpdateCmd_MixedSourcesDryRunPrefersGRCStore(t *testing.T) {
+	outdatedFixture(t, "1.2.0")
+	manifestJSON := `{"plugins":{` +
+		`"acme/scanner@1.0.0":{"name":"acme/scanner","version":"1.0.0","binaryPath":"bin-grc","coordinate":"acme/scanner"},` +
+		`"acme/scanner@1.1.0":{"name":"acme/scanner","version":"1.1.0","binaryPath":"bin-gh"}` +
+		`}}`
+	if err := os.WriteFile(filepath.Join(viper.GetString("binaries-path"), "plugins.json"), []byte(manifestJSON), 0o644); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	w, err := runUpdateCmd(t, "--dry-run", "--prune")
+	if err != nil {
+		t.Fatalf("update --dry-run: %v", err)
+	}
+	for _, want := range []string{
+		"Would update acme/scanner 1.0.0 -> 1.2.0",
+		"  Would prune acme/scanner 1.0.0",
+	} {
+		if !strings.Contains(w.String(), want) {
+			t.Errorf("expected %q in:\n%s", want, w.String())
+		}
+	}
+	if strings.Contains(w.String(), "1.1.0") {
+		t.Errorf("unexpected mention of GitHub Releases version 1.1.0:\n%s", w.String())
 	}
 }
 
