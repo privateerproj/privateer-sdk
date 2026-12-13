@@ -411,6 +411,35 @@ func TestUpdate_PruneRemovesReplacedVersions(t *testing.T) {
 	}
 }
 
+// A same-name install from another source is a different plugin to the hub,
+// so --prune must remove only the versions recorded from the updated
+// coordinate.
+func TestUpdate_PruneKeepsSameNameInstallsFromOtherSources(t *testing.T) {
+	github := manifest.Plugin{Name: "acme/scanner", Version: "0.5.0", BinaryPath: filepath.Join("released", "scanner")}
+	legacy := manifest.Plugin{Name: "acme/scanner", Version: "0.9.0", BinaryPath: filepath.Join("legacy", "scanner")}
+	binDir, hub, inst := updateFixture(t,
+		github,
+		legacy,
+		grcEntry("acme/scanner", "1.0.0"),
+	)
+	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.0.0")
+
+	results, err := runUpdateJSON(t, hub, inst, UpdateOptions{Prune: true})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("got %d results, want 1", len(results))
+	}
+	if got := strings.Join(results[0].Pruned, ","); got != "1.0.0" {
+		t.Errorf("pruned %q, want only the grc.store version 1.0.0", got)
+	}
+	want := "acme/scanner@0.5.0,acme/scanner@0.9.0,acme/scanner@1.2.0"
+	if got := strings.Join(installedKeys(t, binDir), ","); got != want {
+		t.Errorf("installed after prune = %s, want %s", got, want)
+	}
+}
+
 // A version a target pins is kept by --prune and named in a note, so the
 // update does not break that target's runs.
 func TestUpdate_PruneKeepsVersionsTheConfigPins(t *testing.T) {
