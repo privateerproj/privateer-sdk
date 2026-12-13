@@ -5,8 +5,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
-
-	"golang.org/x/mod/semver"
 )
 
 // FuzzLoad writes arbitrary bytes as plugins.json and checks that Load either
@@ -59,11 +57,8 @@ func saveAndLoad(t *testing.T, dir string, m *Manifest) *Manifest {
 }
 
 // FuzzCompareVersions checks that CompareVersions is a consistent comparison:
-// reflexive, antisymmetric, and transitive. Transitivity holds only when the
-// three versions are all valid semver or all not: a mix compares semver
-// against lexical order (for example "10.0.0" < "5-bad!" < "9.0.0"
-// lexically, while "9.0.0" < "10.0.0" as semver), so the fuzz target only
-// checks it within one kind.
+// reflexive, antisymmetric, and transitive, including across semver and
+// non-semver versions.
 func FuzzCompareVersions(f *testing.F) {
 	for _, seed := range [][3]string{
 		{"1.0.0", "v1.0.0", "1.0.1"},
@@ -71,6 +66,7 @@ func FuzzCompareVersions(f *testing.F) {
 		{"1.0.0+build", "1.0.0", "v1"},
 		{"main", "nightly", "vnext"},
 		{"", "v", "0"},
+		{"10.0.0", "5-bad!", "9.0.0"}, // mixed kinds, from #459
 	} {
 		f.Add(seed[0], seed[1], seed[2])
 	}
@@ -86,25 +82,9 @@ func FuzzCompareVersions(f *testing.F) {
 		if ab < -1 || ab > 1 {
 			t.Fatalf("CompareVersions(%q, %q) = %d, want -1, 0 or 1", a, b, ab)
 		}
-		if isSemver(a) != isSemver(b) || isSemver(b) != isSemver(c) {
-			return
-		}
 		bc, ac := CompareVersions(b, c), CompareVersions(a, c)
 		if ab <= 0 && bc <= 0 && ac > 0 {
 			t.Fatalf("not transitive: %q <= %q <= %q but %q > %q", a, b, c, a, c)
 		}
 	})
 }
-
-// TestCompareVersionsMixedKindsNotTransitive records the known gap that
-// FuzzCompareVersions skips, so a change to the ordering shows up here.
-func TestCompareVersionsMixedKindsNotTransitive(t *testing.T) {
-	a, b, c := "10.0.0", "5-bad!", "9.0.0"
-	if CompareVersions(a, b) >= 0 || CompareVersions(b, c) >= 0 || CompareVersions(a, c) <= 0 {
-		t.Fatalf("expected %q < %q < %q with %q > %q; if the ordering is now consistent, drop this test and the skip in FuzzCompareVersions",
-			a, b, c, a, c)
-	}
-}
-
-// isSemver mirrors the test CompareVersions uses to pick semver ordering.
-func isSemver(v string) bool { return semver.IsValid(semverize(v)) }

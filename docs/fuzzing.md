@@ -50,13 +50,6 @@ so the seeds act as ordinary regression tests.
 | `FuzzNormalizeExitCode` | `shared` | A host always acts on a canonical code, never a pass with an error |
 | `FuzzMergeExitCode` | `shared` | Merging exit codes is canonical, commutative, associative and idempotent |
 
-`CompareVersions` is only transitive among versions of one kind. It orders
-two semver versions as semver and anything else lexically, so a mix such as
-`10.0.0`, `5-bad!` and `9.0.0` has no consistent order.
-`FuzzCompareVersions` skips mixed triples, and
-`TestCompareVersionsMixedKindsNotTransitive` records the gap, which is tracked
-in #459.
-
 ## In CI
 
 The `Fuzz` workflow runs every target for 10 seconds on pull requests that
