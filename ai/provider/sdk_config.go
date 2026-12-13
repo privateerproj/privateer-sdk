@@ -9,6 +9,9 @@ import (
 	"github.com/spf13/viper"
 )
 
+// nilVarType is the type Config.GetVar reports for a null value.
+const nilVarType = "<nil>"
+
 // providerNone is the ai_provider value that turns AI off, like an empty one.
 const providerNone = "none"
 
@@ -67,22 +70,38 @@ func ConfigFromSDKConfig(config sdkconfig.Config) (Config, bool, error) {
 
 // IgnoredSettings returns the ai_* settings that have a value although
 // ai_provider is unset, so a caller can say they do nothing. An explicit
-// opt-out, an empty or "none" ai_provider, returns none.
+// opt-out, an empty or "none" ai_provider, returns none. A blank string, a null
+// and a zero are not values, so a target that blanks an inherited setting is not
+// told that it is ignored.
 func IgnoredSettings(config sdkconfig.Config) []string {
 	if _, kind := config.GetVar("ai_provider"); kind != "missing" || viper.IsSet("ai_provider") {
 		return nil
 	}
 	var ignored []string
-	for _, key := range []string{"ai_model", "ai_api_key", "ai_base_url", "ai_timeout", "ai_max_tokens"} {
-		if value, kind := config.GetVar(key); (kind != "missing" && value != "") || viper.GetString(key) != "" {
+	for _, key := range sdkconfig.AIVarKeys() {
+		if key != "ai_provider" && hasAISetting(config, key) {
 			ignored = append(ignored, key)
 		}
 	}
 	return ignored
 }
 
+// hasAISetting reports whether key has a value, resolved the way
+// ConfigFromSDKConfig resolves it. A value of the wrong type counts: the
+// operator wrote something there.
+func hasAISetting(config sdkconfig.Config, key string) bool {
+	if key == "ai_max_tokens" {
+		tokens, err := getSDKConfigInt(config, key)
+		return err != nil || tokens != 0
+	}
+	text, err := getSDKConfigString(config, key)
+	return err != nil || text != ""
+}
+
 // getSDKConfigString resolves on key presence, not value, so an explicit empty
-// string in per-service Vars is honored over viper. A non-string value is an error.
+// string in per-service Vars is honored over viper. A null, which is what a bare
+// "ai_provider:" gives in YAML, is an empty string. Any other non-string value is
+// an error.
 func getSDKConfigString(config sdkconfig.Config, key string) (string, error) {
 	value, valType := config.GetVar(key)
 	switch valType {
@@ -90,6 +109,8 @@ func getSDKConfigString(config sdkconfig.Config, key string) (string, error) {
 		return strings.TrimSpace(viper.GetString(key)), nil
 	case "string":
 		return strings.TrimSpace(value.(string)), nil
+	case nilVarType:
+		return "", nil
 	default:
 		return "", fmt.Errorf("%s must be a string, got %s", key, valType)
 	}
@@ -101,6 +122,9 @@ func getSDKConfigString(config sdkconfig.Config, key string) (string, error) {
 // numeric string from the environment works; anything else is an error.
 func getSDKConfigInt(config sdkconfig.Config, key string) (int, error) {
 	_, valType := config.GetVar(key)
+	if valType == nilVarType {
+		return 0, nil
+	}
 	if valType == "missing" {
 		if viper.IsSet(key) {
 			return viper.GetInt(key), nil

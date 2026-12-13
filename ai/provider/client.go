@@ -107,7 +107,9 @@ func (c Config) Validate() error {
 	}
 	// A custom base URL may be a local model or a gateway that takes no
 	// credential. The vendor's own endpoint always needs one.
-	if strings.TrimSpace(c.APIKey) == "" && strings.TrimSpace(c.BaseURL) == "" {
+	// The URL is normalized as NewBase does it, so that a value such as "/",
+	// which the adapter replaces with the vendor's URL, is not taken as custom.
+	if strings.TrimSpace(c.APIKey) == "" && normalizeBaseURL(c.BaseURL, "") == "" {
 		return fmt.Errorf("ai api key is required")
 	}
 	return nil

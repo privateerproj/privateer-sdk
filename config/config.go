@@ -25,6 +25,8 @@ const defaultServiceName = "overview"
 
 var allowedOutputTypes = []string{"json", "yaml", "sarif", "gemara"}
 
+// inheritedTopLevelVarKeys are the ai_* settings. A target inherits each one it
+// does not set itself from the top level of the config.
 var inheritedTopLevelVarKeys = []string{
 	"ai_provider",
 	"ai_model",
@@ -32,6 +34,12 @@ var inheritedTopLevelVarKeys = []string{
 	"ai_base_url",
 	"ai_timeout",
 	"ai_max_tokens",
+}
+
+// AIVarKeys returns the names of the ai_* settings, which targets inherit from
+// the top level of the config. The slice is the caller's to change.
+func AIVarKeys() []string {
+	return slices.Clone(inheritedTopLevelVarKeys)
 }
 
 // Config holds the configuration for a plugin execution.

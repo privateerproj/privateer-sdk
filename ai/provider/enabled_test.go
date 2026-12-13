@@ -20,6 +20,15 @@ func TestConfigFromSDKConfig_ProviderAloneTurnsAIOn(t *testing.T) {
 		"empty opts out":   {vars: map[string]interface{}{"ai_provider": "", "ai_model": "m"}},
 		"none opts out":    {vars: map[string]interface{}{"ai_provider": "None", "ai_model": "m"}},
 		"provider set":     {vars: map[string]interface{}{"ai_provider": "openai"}, on: true},
+		// A bare "ai_provider:" in YAML is a null, and opts out like "".
+		"null opts out":      {vars: map[string]interface{}{"ai_provider": nil, "ai_model": "m"}},
+		"blanked model":      {vars: map[string]interface{}{"ai_model": ""}},
+		"null model":         {vars: map[string]interface{}{"ai_model": nil}},
+		"zero tokens":        {vars: map[string]interface{}{"ai_max_tokens": 0}},
+		"mistyped model":     {vars: map[string]interface{}{"ai_model": 4}, ignored: []string{"ai_model"}},
+		"mistyped tokens":    {vars: map[string]interface{}{"ai_max_tokens": "lots"}, ignored: []string{"ai_max_tokens"}},
+		"null settings, on":  {vars: map[string]interface{}{"ai_provider": "openai", "ai_timeout": nil, "ai_max_tokens": nil}, on: true},
+		"every setting, off": {vars: map[string]interface{}{"ai_model": "m", "ai_api_key": "k", "ai_base_url": "u"}, ignored: []string{"ai_model", "ai_api_key", "ai_base_url"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			viper.Reset()
@@ -46,5 +55,29 @@ func TestConfigValidate_KeyNeededOnlyForTheVendorEndpoint(t *testing.T) {
 	config.BaseURL = "http://localhost:11434/v1"
 	if err := config.Validate(); err != nil {
 		t.Errorf("a custom base URL needs no key: %v", err)
+	}
+}
+
+func TestConfigValidate_ASlashIsNotACustomBaseURL(t *testing.T) {
+	for _, baseURL := range []string{"/", "//", "  / "} {
+		config := Config{Provider: "openai", Model: "m", BaseURL: baseURL}
+		if err := config.Validate(); err == nil {
+			t.Errorf("BaseURL %q falls back to the vendor URL, so a key is needed", baseURL)
+		}
+	}
+}
+
+// A blank value in a target's vars wins over an inherited one, so it must not be
+// reported as ignored; an inherited value still is.
+func TestIgnoredSettings_ResolvesLikeConfigFromSDKConfig(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	viper.Set("ai_model", "inherited")
+	viper.Set("ai_base_url", "http://localhost")
+
+	got := IgnoredSettings(sdkconfig.Config{Vars: map[string]interface{}{"ai_model": ""}})
+
+	if want := []string{"ai_base_url"}; !slices.Equal(got, want) {
+		t.Errorf("IgnoredSettings = %v, want %v", got, want)
 	}
 }

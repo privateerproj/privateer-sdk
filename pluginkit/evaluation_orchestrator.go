@@ -408,6 +408,27 @@ func findReferenceCatalog(referenceCatalogs map[string]*gemara.ControlCatalog, i
 	return found
 }
 
+// preflightAI refuses a bad AI configuration before any evidence is collected:
+// found inside a step, it would only read as "needs review", the same as AI that
+// was never configured. It sends nothing.
+//
+// What it cannot refuse but the operator should know about is logged at error
+// level, because that is the default log level and a warning would not show.
+func (v *EvaluationOrchestrator) preflightAI() error {
+	if err := ai.CheckConfig(*v.config); err != nil {
+		return BAD_CONFIG(err, "mob11")
+	}
+	// CheckConfig has already returned any error this can.
+	aiConfig, on, _ := provider.ConfigFromSDKConfig(*v.config)
+	if on && aiConfig.APIKey == "" {
+		v.config.Logger.Error("AI is on without ai_api_key, so requests to ai_base_url carry no credential")
+	}
+	if ignored := provider.IgnoredSettings(*v.config); len(ignored) > 0 {
+		v.config.Logger.Error("AI is off because ai_provider is not set; these settings are ignored", "settings", ignored)
+	}
+	return nil
+}
+
 // Mobilize initializes the orchestrator and executes all evaluation suites.
 func (v *EvaluationOrchestrator) Mobilize() error {
 	v.Evaluation_Suites = nil
@@ -416,13 +437,8 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 		return BAD_CONFIG(v.config.Error, "mob10")
 	}
 
-	// A bad AI setting stops the run here. Found inside a step, it would only
-	// read as "needs review", the same as AI that was never configured.
-	if err := ai.CheckConfig(*v.config); err != nil {
-		return BAD_CONFIG(err, "mob15")
-	}
-	if ignored := provider.IgnoredSettings(*v.config); len(ignored) > 0 {
-		v.config.Logger.Warn("AI is off because ai_provider is not set; these settings are ignored", "settings", ignored)
+	if err := v.preflightAI(); err != nil {
+		return err
 	}
 
 	if len(v.config.Policy.ControlCatalogs) == 0 {

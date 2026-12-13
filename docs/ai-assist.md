@@ -18,17 +18,18 @@ The SDK provides two things:
 
 ## Configuration
 
-AI is opt-in. When none of the `ai_*` keys are set, `ai.NewClient` returns
-`(nil, nil)` and a plugin should simply skip its AI-assisted paths. Keys set at
-the top level of the config file are inherited into every service.
+AI is opt-in, and `ai_provider` alone turns it on. When it is unset, empty or
+`none`, `ai.NewClient` returns `(nil, nil)`, the other `ai_*` keys are ignored,
+and a plugin should simply skip its AI-assisted paths. Keys set at the top level
+of the config file are inherited into every target.
 
 <!-- markdownlint-disable MD013 -->
 
 | Config key | Env var | Default | Purpose |
 | --- | --- | --- | --- |
-| `ai_provider` | `PVTR_AI_PROVIDER` | -- | Backend adapter. Currently `openai` or `anthropic`. |
+| `ai_provider` | `PVTR_AI_PROVIDER` | -- | Turns AI on and selects the adapter: `openai` or `anthropic`. `none` turns AI off. |
 | `ai_model` | `PVTR_AI_MODEL` | -- | Provider model id (e.g. `gpt-4o-mini`). |
-| `ai_api_key` | `PVTR_AI_API_KEY` | -- | Provider credential. |
+| `ai_api_key` | `PVTR_AI_API_KEY` | -- | Provider credential. Optional when `ai_base_url` is set. |
 | `ai_base_url` | `PVTR_AI_BASE_URL` | adapter default | Override endpoint (proxy, gateway, self-hosted). |
 | `ai_timeout` | `PVTR_AI_TIMEOUT` | `30s` | Per-call timeout (Go duration string). |
 | `ai_max_tokens` | `PVTR_AI_MAX_TOKENS` | `1024` | Response length cap. |
@@ -41,10 +42,56 @@ Example `config.yml`:
 ai_provider: openai
 ai_model: gpt-4o-mini
 # Prefer the env var PVTR_AI_API_KEY for the credential rather than the file.
-services:
+targets:
   my-service:
     plugin: ossf/pvtr-github-repo-scanner
 ```
+
+### Turning AI off for one target
+
+Set `ai_provider` to `none` in the target's vars. It wins over the top level and
+the environment, so nothing from that target is sent to a model:
+
+```yaml
+ai_provider: openai
+ai_model: gpt-4o-mini
+targets:
+  private-repo:
+    plugin: ossf/pvtr-github-repo-scanner
+    vars:
+      ai_provider: none
+```
+
+To turn AI off with an environment variable, use `PVTR_AI_PROVIDER=none`. An
+empty `PVTR_AI_PROVIDER=` counts as unset, so the config file's provider still
+applies.
+
+### When the settings are wrong
+
+A plugin checks the settings before it collects any evidence. When AI is on and
+they cannot build a client, for example with no `ai_model`, an unknown provider
+or an unreadable `ai_timeout`, the run stops with a `BAD_CONFIG` error. This
+applies even to a plugin with no AI-assisted steps, because top-level `ai_*`
+keys reach every target.
+
+Two cases do not stop the run and are logged instead:
+
+- `ai_*` keys are set but `ai_provider` is not, so they do nothing.
+- AI is on with `ai_base_url` and no `ai_api_key`, so requests carry no
+  credential. That suits a local model or a gateway that takes none. If yours
+  needs one, check that the key reached the config.
+
+### Endpoints without a key
+
+A local model that speaks a supported API needs no credential:
+
+```yaml
+ai_provider: openai
+ai_model: llama3.1
+ai_base_url: http://localhost:11434/v1
+```
+
+No `Authorization` or `x-api-key` header is sent when `ai_api_key` is empty.
 
 ## Adding an AI-assisted step
 
