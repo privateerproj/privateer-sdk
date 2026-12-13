@@ -609,6 +609,22 @@ func (v *EvaluationOrchestrator) stampEvaluationLog(suite *EvaluationSuite) {
 		},
 	}
 
+	// Every control and requirement in the log uses CatalogId as its
+	// reference-id, so declare it here with the catalog's version. Without
+	// this a reader cannot tell which version of the catalog was evaluated.
+	// Older catalogs have no title, so fall back to the id.
+	if suite.catalog != nil {
+		title := suite.catalog.Title
+		if title == "" {
+			title = suite.CatalogId
+		}
+		suite.EvaluationLog.Metadata.MappingReferences = []gemara.MappingReference{{
+			Id:      suite.CatalogId,
+			Title:   title,
+			Version: suite.catalog.Metadata.Version,
+		}}
+	}
+
 	// The suite aggregates per-evaluation results; mirror that onto the log so
 	// a standalone log carries its overall outcome.
 	suite.EvaluationLog.Result = suite.Result
