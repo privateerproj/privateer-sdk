@@ -53,6 +53,9 @@ these, and whose `GetBool` reads a bool or a string such as `true` or `0`. A
 value that is not one of those, such as `2.5` for `GetInt`, reads as `0` or
 `false`. `LookupInt` and `LookupBool` also report whether the value was there
 and well formed, to tell an explicit `0` or `false` from a missing one.
+Likewise, `GetStringSlice`, `GetIntSlice`, and `GetBoolSlice` read lists
+decoded from YAML, JSON, or TOML configs, returning `nil` if the key is
+missing, not a slice, or contains any element of an unexpected type.
 
 ## Targets and the legacy `services` alias
 
