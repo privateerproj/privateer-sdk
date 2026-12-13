@@ -2,12 +2,19 @@ package install
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/spf13/viper"
+
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 	"github.com/privateerproj/privateer-sdk/internal/verify"
 )
@@ -304,6 +311,102 @@ func TestCommitVerifiedInstall_CatalogFailureKeepsExistingInstall(t *testing.T) 
 			}
 			if len(m.Plugins) != 1 {
 				t.Errorf("manifest has %d entries, want only the existing one", len(m.Plugins))
+			}
+		})
+	}
+}
+
+func TestFromStore_RefusesWhenConfigDidNotLoad(t *testing.T) {
+	loadErr := errors.New("yaml: line 3: did not find expected node content")
+	for _, tc := range []struct {
+		name       string
+		configPath string
+		wantPrefix string
+	}{
+		{
+			name:       "no active config path",
+			wantPrefix: "the active config could not be read",
+		},
+		{
+			name:       "explicit config path",
+			configPath: filepath.Join(t.TempDir(), "broken.yml"),
+			wantPrefix: "broken.yml could not be read",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			t.Cleanup(func() { configload.Record(nil) })
+
+			var hubHits atomic.Int64
+			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hubHits.Add(1)
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			t.Cleanup(hub.Close)
+			t.Setenv("PVTR_HUB_URL", hub.URL)
+			viper.Set("binaries-path", t.TempDir())
+			if tc.configPath != "" {
+				viper.SetConfigFile(tc.configPath)
+			}
+			configload.Record(loadErr)
+
+			var out bytes.Buffer
+			err := FromStore(context.Background(), &out, "acme/hello")
+			if err == nil {
+				t.Fatal("expected FromStore to refuse when config failed to load, got nil")
+			}
+			if !errors.Is(err, loadErr) {
+				t.Errorf("error = %v, want it to wrap %v", err, loadErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantPrefix) {
+				t.Errorf("error = %q, want substring %q", err, tc.wantPrefix)
+			}
+			if hubHits.Load() != 0 {
+				t.Errorf("hub received %d requests, want 0 when config failed to load", hubHits.Load())
+			}
+			if out.Len() != 0 {
+				t.Errorf("unexpected output before refusing: %q", out.String())
+			}
+		})
+	}
+}
+
+func TestFromStore_ProceedsWhenConfigLoadedOrAbsent(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		setSigning    bool
+		requireSigned bool
+	}{
+		{name: "no config"},
+		{name: "valid config signing required", setSigning: true, requireSigned: true},
+		{name: "valid config signing disabled", setSigning: true, requireSigned: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			t.Cleanup(func() { configload.Record(nil) })
+			configload.Record(nil)
+
+			pullHit := false
+			hub := mockInstallHub(t, true, &pullHit)
+			t.Cleanup(hub.Close)
+			t.Setenv("PVTR_HUB_URL", hub.URL)
+			viper.Set("binaries-path", t.TempDir())
+			if tc.setSigning {
+				viper.Set("require-signed-plugins", tc.requireSigned)
+			}
+
+			var out bytes.Buffer
+			err := FromStore(context.Background(), &out, "acme/hello")
+			if err == nil {
+				t.Fatal("expected FromStore to reach pull/verify and fail against mock registry")
+			}
+			if strings.Contains(err.Error(), "could not be read") {
+				t.Fatalf("unexpected config-load refusal: %v", err)
+			}
+			if !pullHit {
+				t.Errorf("expected FromStore to proceed to hub resolution and registry pull, got err=%v", err)
 			}
 		})
 	}

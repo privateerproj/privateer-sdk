@@ -28,6 +28,9 @@ func FromStore(ctx context.Context, w io.Writer, arg string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ensureConfigLoaded(); err != nil {
+		return err
+	}
 
 	namespace, pluginId, requestedVersion, err := parseCoordinate(arg)
 	if err != nil {
