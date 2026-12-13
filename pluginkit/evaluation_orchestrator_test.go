@@ -1093,6 +1093,32 @@ func TestEvaluationOrchestrator_StampEvaluationLog(t *testing.T) {
 		}
 	})
 
+	t.Run("takes the version from a grc.store coordinate when metadata has none", func(t *testing.T) {
+		orchestrator := newOrchestrator()
+		catalog := &gemara.ControlCatalog{Metadata: gemara.Metadata{Id: "osps-baseline"}}
+		suite := &EvaluationSuite{CatalogId: "openssf/osps-baseline@v2026.08.28", catalog: catalog}
+
+		orchestrator.stampEvaluationLog(suite)
+
+		refs := suite.EvaluationLog.Metadata.MappingReferences
+		if len(refs) != 1 || refs[0].Version != "v2026.08.28" {
+			t.Errorf("expected the coordinate's version, got %+v", refs)
+		}
+	})
+
+	t.Run("leaves the version empty for an embedded catalog without one", func(t *testing.T) {
+		orchestrator := newOrchestrator()
+		catalog := &gemara.ControlCatalog{Metadata: gemara.Metadata{Id: "embedded-catalog"}}
+		suite := &EvaluationSuite{CatalogId: "embedded-catalog", catalog: catalog}
+
+		orchestrator.stampEvaluationLog(suite)
+
+		refs := suite.EvaluationLog.Metadata.MappingReferences
+		if len(refs) != 1 || refs[0].Version != "" {
+			t.Errorf("expected an empty version, got %+v", refs)
+		}
+	})
+
 	t.Run("adds no mapping-references when there is no catalog", func(t *testing.T) {
 		orchestrator := newOrchestrator()
 		suite := &EvaluationSuite{CatalogId: "test-catalog"}
