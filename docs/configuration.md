@@ -58,7 +58,7 @@ either enables it. `vars` merges the two instead (see
 | `invasive` | -- | `PVTR_INVASIVE` | `false` | Let assessment steps apply and revert changes to the target. Per target. |
 | `policy.catalogs` | -- | -- | -- | Control catalogs the target evaluates, in run order. Each entry is a full `<namespace>/<id>@<version>` coordinate, a bare `<namespace>/<id>` when the plugin declares one version of it, or a catalog id. Required for a target. Per target. |
 | `policy.applicability` | -- | -- | -- | Applicability values the target's requirements are matched against; a requirement listing none of them is not evaluated. Required for a target. Per target. |
-| `vars` | -- | `PVTR_VARS_<KEY>` | -- | Plugin settings, on top of the target's own. The target's values override the top-level ones; `PVTR_TARGETS_<TARGET>_VARS_<KEY>` overrides one target. See [Plugin vars](#plugin-vars). |
+| `vars` | -- | `PVTR_VARS_<KEY>` | -- | Plugin settings. A target's `vars` override the top-level ones, and `PVTR_TARGETS_<TARGET>_VARS_<KEY>` overrides one target. See [Plugin vars](#plugin-vars). |
 
 <!-- markdownlint-enable MD013 -->
 
