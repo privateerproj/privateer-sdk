@@ -52,7 +52,7 @@ either enables it. `vars` merges the two instead (see
 | --- | --- | --- | --- | --- |
 | `write` | `--write` | `PVTR_WRITE` | `true` | Write result files. Disabling it does not disable log files. |
 | `output` | `-o`, `--output` | `PVTR_OUTPUT` | `yaml` | Result format: `yaml`, `json`, `sarif` or `gemara`. |
-| `include-payload` | `--include-payload` | `PVTR_INCLUDE_PAYLOAD` | `false` | Include the raw evaluated payload in the results (large; useful for tracing). |
+| `include-payload` | `--include-payload` | `PVTR_INCLUDE_PAYLOAD` | `false` | Include the raw evaluated payload in the results (large; useful for tracing). A payload the output format cannot encode, such as one holding an HTTP client or a func, is left out with an error in the log, and the results are still written. |
 | `write-directory` | `-w`, `--write-directory` | `PVTR_WRITE_DIRECTORY` | `evaluation_results` | Directory for the run's logs and results, under a directory named for the target. |
 | `loglevel` | `-l`, `--loglevel` | `PVTR_LOGLEVEL` | `error` | `trace`, `debug`, `info`, `warn`, `error` or `off`. Per target. |
 | `invasive` | -- | `PVTR_INVASIVE` | `false` | Let assessment steps apply and revert changes to the target. Changes are reverted after each catalog, the latest first, and also when a step panics, before the plugin exits. Per target. |

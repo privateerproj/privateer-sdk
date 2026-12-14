@@ -296,7 +296,7 @@ func TestOutdatedCmd_ConfigLoadLifecycle(t *testing.T) {
 		}
 	}
 
-	t.Run("malformed YAML with private hub-url refuses all modes without fallback", func(t *testing.T) {
+	t.Run("malformed YAML refuses all modes with BadUsage and zero hub hits", func(t *testing.T) {
 		for _, m := range modes {
 			t.Run(m.name, func(t *testing.T) {
 				viper.Reset()
@@ -307,8 +307,8 @@ func TestOutdatedCmd_ConfigLoadLifecycle(t *testing.T) {
 				hub, hits := newCountingHub(t, "1.2.0")
 				work := t.TempDir()
 				binDir := t.TempDir()
-				// Clear PVTR_HUB_URL so only the broken YAML carries the private hub-url.
-				beforeManifest := setupFixture(t, work, binDir, "")
+				// Point PVTR_HUB_URL at the local counting server so any unintended hub call hits it.
+				beforeManifest := setupFixture(t, work, binDir, hub.URL)
 
 				cfgPath := filepath.Join(work, "config.yml")
 				brokenYAML := fmt.Sprintf("hub-url: %s\nservices:\n  broken: [\n", hub.URL)

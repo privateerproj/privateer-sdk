@@ -297,6 +297,25 @@ func TestVersions(t *testing.T) {
 	}
 }
 
+func TestLocalName(t *testing.T) {
+	m := &Manifest{}
+	m.Add(Plugin{Name: "local/scan", Version: "local"})
+	m.Add(Plugin{Name: "acme/scanner", Version: "1.0.0"})
+
+	for name, want := range map[string]string{
+		"scan":         "local/scan",
+		"local/scan":   "",
+		"scanner":      "",
+		"acme/scanner": "",
+		"missing":      "",
+		"":             "",
+	} {
+		if got := m.LocalName(name); got != want {
+			t.Errorf("LocalName(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
+
 func TestFromCoordinate(t *testing.T) {
 	m := &Manifest{}
 	for _, v := range []string{"1.10.0", "1.9.0", "v1.2.0"} {

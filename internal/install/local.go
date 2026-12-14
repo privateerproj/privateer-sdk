@@ -60,7 +60,7 @@ func Local(ctx context.Context, w io.Writer, binaryPath string) error {
 	if err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(w, "Installed local plugin %s\n", binaryName)
+	_, _ = fmt.Fprintf(w, "Installed local plugin %s as local/%s\n", binaryName, binaryName)
 
 	declared, err := ReadDeclaredCatalogs(ctx, filepath.Join(destDir, fileName))
 	if err != nil {
