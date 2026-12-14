@@ -27,7 +27,8 @@ func outdatedCmd(writerFn func() Writer) *cobra.Command {
 			"at their latest installed version and not checked.\n\n" +
 			"Exit status: 0 when the check completes, 1 when --exit-code is set and an update is " +
 			"available, 3 when a plugin could not be checked on grc.store or the manifest cannot be " +
-			"read, and 4 for a usage error such as naming a plugin that is not installed.",
+			"read, and 4 for a usage error such as naming a plugin that is not installed or an " +
+			"unreadable config.",
 		Example: "  pvtr outdated\n" +
 			"  pvtr outdated openssf/github-repo\n" +
 			"  pvtr outdated --json\n" +
@@ -51,8 +52,9 @@ func outdatedCmd(writerFn func() Writer) *cobra.Command {
 // outdatedExitError gives each outcome of install.Outdated its own exit code
 // from the shared set, so a script can tell them apart: TestFail for updates
 // available, InternalError when a plugin could not be checked or the manifest
-// cannot be read, and BadUsage for a plugin that is not installed. A failed
-// lookup outranks updates found in the same run, as in MergeExitCode.
+// cannot be read, and BadUsage for a plugin that is not installed or an active
+// config that could not be read. A failed lookup outranks updates found in the
+// same run, as in MergeExitCode.
 func outdatedExitError(err error) error {
 	if err == nil {
 		return nil
@@ -61,7 +63,7 @@ func outdatedExitError(err error) error {
 	switch {
 	case errors.Is(err, install.ErrHubLookup):
 		code = InternalError
-	case errors.Is(err, install.ErrNotInstalled):
+	case errors.Is(err, install.ErrNotInstalled), errors.Is(err, install.ErrConfigUnreadable):
 		code = BadUsage
 	case errors.Is(err, install.ErrUpdatesAvailable):
 		code = TestFail
