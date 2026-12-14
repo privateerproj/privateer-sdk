@@ -220,6 +220,13 @@ func TestInstall_WritesVerifiedCatalogToCache(t *testing.T) {
 	if strings.TrimSpace(string(pinBytes)) != "keyless:example#wf" {
 		t.Errorf("pinned identity = %q, want %q", string(pinBytes), "keyless:example#wf")
 	}
+	digestBytes, err := os.ReadFile(pluginkit.CatalogDigestPath(dir, c))
+	if err != nil {
+		t.Fatalf("catalog digest was not written: %v", err)
+	}
+	if gotDigest, err := pluginkit.ParseCatalogDigest(digestBytes); err != nil || gotDigest != pluginkit.CatalogDigestBytes(got) {
+		t.Errorf("recorded digest = (%q, %v), want %q", gotDigest, err, pluginkit.CatalogDigestBytes(got))
+	}
 
 	// Second pass: the version is immutable, so the cached file short-circuits.
 	if _, err := Install(context.Background(), &w, src, dir, []pluginkit.CatalogCoordinate{c}); err != nil {
@@ -457,5 +464,24 @@ func TestInstall_UnreadablePinAborts(t *testing.T) {
 	}}
 	if _, err := Install(context.Background(), &bytes.Buffer{}, src, dir, []pluginkit.CatalogCoordinate{c}); err == nil {
 		t.Fatal("Install succeeded with a directory at the pin path")
+	}
+}
+
+// A failure to write the digest sidecar aborts before writing the cached YAML,
+// so a cached catalog never lands on disk without its recorded digest.
+func TestInstall_UnwritableDigestAbortsBeforeYAML(t *testing.T) {
+	dir := t.TempDir()
+	c := pluginkit.CatalogCoordinate{Namespace: "openssf", ID: "osps-baseline", Version: "v1"}
+	if err := os.MkdirAll(pluginkit.CatalogDigestPath(dir, c), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := &stubSource{catalogs: map[pluginkit.CatalogCoordinate]*verify.VerifiedCatalog{
+		c: {YAML: []byte("metadata:\n  id: osps-baseline\n"), SignerIdentity: "keyless:example#wf"},
+	}}
+	if _, err := Install(context.Background(), &bytes.Buffer{}, src, dir, []pluginkit.CatalogCoordinate{c}); err == nil {
+		t.Fatal("Install succeeded with a directory at the digest path")
+	}
+	if _, err := os.Stat(pluginkit.CatalogCachePath(dir, c)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("YAML was written even though digest save failed (stat err=%v)", err)
 	}
 }

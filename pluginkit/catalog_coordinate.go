@@ -1,6 +1,8 @@
 package pluginkit
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -69,4 +71,35 @@ func CatalogCachePath(binariesDir string, c CatalogCoordinate) string {
 // <binariesDir>/catalogs/<namespace>/<id>/.signer.
 func CatalogPinPath(binariesDir string, c CatalogCoordinate) string {
 	return filepath.Join(binariesDir, "catalogs", c.Namespace, c.ID, ".signer")
+}
+
+// CatalogDigestPath is where `pvtr install` writes the sha256 digest of a
+// verified cached catalog and where plugins and `pvtr verify --catalogs` read
+// it: <binariesDir>/catalogs/<namespace>/<id>/<version>.sha256.
+func CatalogDigestPath(binariesDir string, c CatalogCoordinate) string {
+	return filepath.Join(binariesDir, "catalogs", c.Namespace, c.ID, c.Version+".sha256")
+}
+
+// CatalogDigestBytes returns the "sha256:<hex>" digest of data, matching the
+// format stored at CatalogDigestPath.
+func CatalogDigestBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// ParseCatalogDigest validates and returns the "sha256:<hex>" digest stored in
+// a .sha256 sidecar file. Empty or malformed contents fail closed.
+func ParseCatalogDigest(data []byte) (string, error) {
+	d := strings.TrimSpace(string(data))
+	hexPart, ok := strings.CutPrefix(d, "sha256:")
+	if !ok || len(hexPart) != sha256.Size*2 {
+		return "", fmt.Errorf("invalid catalog digest %q: want sha256:<64 lowercase hex chars>", d)
+	}
+	for i := range len(hexPart) {
+		ch := hexPart[i]
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return "", fmt.Errorf("invalid catalog digest %q: want sha256:<64 lowercase hex chars>", d)
+		}
+	}
+	return d, nil
 }

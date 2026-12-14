@@ -2,6 +2,7 @@ package pluginkit
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -49,5 +50,33 @@ func TestCatalogCoordinate_StringAndCachePath(t *testing.T) {
 	wantPin := filepath.Join("bin", "catalogs", "openssf", "osps-baseline", ".signer")
 	if got := CatalogPinPath("bin", c); got != wantPin {
 		t.Fatalf("CatalogPinPath = %q, want %q", got, wantPin)
+	}
+	wantDigest := filepath.Join("bin", "catalogs", "openssf", "osps-baseline", "v2026.08.26.sha256")
+	if got := CatalogDigestPath("bin", c); got != wantDigest {
+		t.Fatalf("CatalogDigestPath = %q, want %q", got, wantDigest)
+	}
+}
+
+func TestCatalogDigestBytesAndParse(t *testing.T) {
+	d := CatalogDigestBytes([]byte("catalog-bytes"))
+	if !strings.HasPrefix(d, "sha256:") || len(d) != len("sha256:")+64 {
+		t.Fatalf("unexpected digest %q", d)
+	}
+	parsed, err := ParseCatalogDigest([]byte("  " + d + "\n"))
+	if err != nil || parsed != d {
+		t.Fatalf("ParseCatalogDigest valid: got (%q, %v), want (%q, nil)", parsed, err, d)
+	}
+
+	for _, bad := range []string{
+		"",
+		"   \n",
+		"md5:" + strings.Repeat("a", 64),
+		"sha256:" + strings.Repeat("a", 63),
+		"sha256:" + strings.Repeat("A", 64),
+		"sha256:" + strings.Repeat("g", 64),
+	} {
+		if _, err := ParseCatalogDigest([]byte(bad)); err == nil {
+			t.Errorf("ParseCatalogDigest(%q): expected error, got nil", bad)
+		}
 	}
 }

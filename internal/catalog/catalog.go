@@ -200,7 +200,15 @@ func Install(ctx context.Context, w io.Writer, src Source, binariesDir string, c
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return nil, fmt.Errorf("creating catalog cache dir: %w", err)
 		}
+		// Write the digest sidecar before the YAML so a crash mid-install cannot
+		// leave a cached catalog on disk without its recorded digest. Remove the
+		// sidecar if writing the YAML fails so no orphan .sha256 is left behind.
+		digestPath := pluginkit.CatalogDigestPath(binariesDir, c)
+		if err := writeCatalogDigest(digestPath, verified.YAML); err != nil {
+			return nil, fmt.Errorf("saving catalog digest for %s: %w", c, err)
+		}
 		if err := utils.WriteFileAtomic(path, verified.YAML, 0o644); err != nil {
+			_ = os.Remove(digestPath)
 			return nil, fmt.Errorf("writing catalog %s: %w", c, err)
 		}
 		// Pin on first install: Fetch enforced any existing pin, so only write
@@ -247,4 +255,8 @@ func writeCatalogPin(path, identity string) error {
 		return fmt.Errorf("creating catalog dir for signer pin: %w", err)
 	}
 	return utils.WriteFileAtomic(path, []byte(strings.TrimSpace(identity)+"\n"), 0o644)
+}
+
+func writeCatalogDigest(path string, data []byte) error {
+	return utils.WriteFileAtomic(path, []byte(pluginkit.CatalogDigestBytes(data)+"\n"), 0o644)
 }
