@@ -131,3 +131,22 @@ func TestCatalog_SluggedCoordinateAccepted(t *testing.T) {
 		t.Fatalf("walk: %v", err)
 	}
 }
+
+// A validly signed catalog for a different version (or with no metadata.version)
+// must not verify under the requested tag, closing version-substitution attacks
+// even when the hub recorded no manifest digest.
+func TestCatalog_WrongVersionRejected(t *testing.T) {
+	for name, yaml := range map[string]string{
+		"older version": "metadata:\n  id: osps-baseline\n  version: v1\ncontrols: []\n",
+		"empty version": "metadata:\n  id: osps-baseline\ncontrols: []\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, desc, data := packCatalogYAML(t, yaml)
+			fetched := oci.NewFetchedIndex("openssf/osps-baseline", "v2", desc, data, nil, store)
+			_, err := walkVerifiedCatalog(context.Background(), fetched, "id")
+			if !errors.Is(err, ErrMalformedCatalog) || !strings.Contains(err.Error(), "v2") {
+				t.Fatalf("expected ErrMalformedCatalog naming requested tag v2, got %v", err)
+			}
+		})
+	}
+}

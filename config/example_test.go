@@ -129,32 +129,45 @@ func ExampleConfig_GetMap() {
 	// true
 }
 
-// The slice getters match the exact slice type. Values decoded from a YAML
-// config file arrive as []interface{}, so those read as nil here; read them
-// with GetVar instead.
+// The slice getters read both typed Go slices and decoded config lists
+// (such as []interface{} from YAML, JSON, or TOML), returning nil if the key
+// is missing, not a slice, or contains any element of the wrong type.
 func ExampleConfig_GetStringSlice() {
 	cfg := config.Config{Vars: map[string]any{
 		"branches": []string{"main", "release"},
 		"decoded":  []any{"main", "release"},
+		"mixed":    []any{"main", 42},
 	}}
 	fmt.Println(cfg.GetStringSlice("branches"))
-	fmt.Println(cfg.GetStringSlice("decoded") == nil)
+	fmt.Println(cfg.GetStringSlice("decoded"))
+	fmt.Println(cfg.GetStringSlice("mixed") == nil)
 	// Output:
+	// [main release]
 	// [main release]
 	// true
 }
 
 func ExampleConfig_GetIntSlice() {
-	cfg := config.Config{Vars: map[string]any{"ports": []int{80, 443}}}
+	cfg := config.Config{Vars: map[string]any{
+		"ports":   []int{80, 443},
+		"decoded": []any{float64(80), int64(443)},
+	}}
 	fmt.Println(cfg.GetIntSlice("ports"))
+	fmt.Println(cfg.GetIntSlice("decoded"))
 	// Output:
+	// [80 443]
 	// [80 443]
 }
 
 func ExampleConfig_GetBoolSlice() {
-	cfg := config.Config{Vars: map[string]any{"flags": []bool{true, false}}}
+	cfg := config.Config{Vars: map[string]any{
+		"flags":   []bool{true, false},
+		"decoded": []any{true, false},
+	}}
 	fmt.Println(cfg.GetBoolSlice("flags"))
+	fmt.Println(cfg.GetBoolSlice("decoded"))
 	// Output:
+	// [true false]
 	// [true false]
 }
 
