@@ -2,8 +2,11 @@ package catalog
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -29,14 +32,6 @@ func install(dir string, src Source) error {
 	return err
 }
 
-// block puts a directory where path's file goes, so writing it fails.
-func block(t *testing.T, path string) {
-	t.Helper()
-	if err := os.MkdirAll(path, 0o755); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func assertPinned(t *testing.T, dir, want string) {
 	t.Helper()
 	got, err := os.ReadFile(pluginkit.CatalogPinPath(dir, pinOrderCatalog))
@@ -49,33 +44,42 @@ func assertPinned(t *testing.T, dir, want string) {
 }
 
 // Retrying after a failed pin write must still end with the catalog pinned.
+// The directory is read-only, so reading the pin finds nothing and writing it
+// fails, which is the case a full disk or an interrupted run leaves behind.
 func TestInstall_RetryAfterAFailedPinWritePins(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("a read-only directory does not stop writes here")
+	}
 	dir, src := t.TempDir(), &signedSource{signer: "publisher"}
-	pinPath := pluginkit.CatalogPinPath(dir, pinOrderCatalog)
-	block(t, pinPath)
+	catalogDir := filepath.Dir(pluginkit.CatalogCachePath(dir, pinOrderCatalog))
+	if err := os.MkdirAll(catalogDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(catalogDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(catalogDir, 0o755) })
 
-	if err := install(dir, src); err == nil {
-		t.Fatal("expected the install to fail while the pin cannot be written")
+	err := install(dir, src)
+
+	if err == nil || !strings.Contains(err.Error(), "saving catalog signer pin") {
+		t.Fatalf("err = %v, want the pin write to fail", err)
 	}
-	if _, err := os.Stat(pluginkit.CatalogCachePath(dir, pinOrderCatalog)); !os.IsNotExist(err) {
-		t.Errorf("the catalog was cached without its pin: %v", err)
-	}
-	if err := os.RemoveAll(pinPath); err != nil {
+	if err := os.Chmod(catalogDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := install(dir, src); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
-
 	if src.fetches != 2 {
 		t.Errorf("fetched %d times, want the retry to fetch again", src.fetches)
 	}
 	assertPinned(t, dir, "publisher")
 }
 
-// An existing pin is never overwritten by what a later fetch reports. The real
-// Fetcher refuses another signer; Install must not replace the pin either way.
-func TestInstall_KeepsAnExistingPin(t *testing.T) {
+// A pin written after Fetch looked, as by a concurrent first install, is not
+// overwritten, and a catalog from another signer is not cached beside it.
+func TestInstall_RefusesASignerThePinDoesNotName(t *testing.T) {
 	dir := t.TempDir()
 	if err := install(dir, &signedSource{signer: "first"}); err != nil {
 		t.Fatal(err)
@@ -84,10 +88,14 @@ func TestInstall_KeepsAnExistingPin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := install(dir, &signedSource{signer: "second"}); err != nil {
-		t.Fatal(err)
-	}
+	err := install(dir, &signedSource{signer: "second"})
 
+	if !errors.Is(err, verify.ErrIdentityMismatch) {
+		t.Errorf("err = %v, want ErrIdentityMismatch", err)
+	}
+	if _, err := os.Stat(pluginkit.CatalogCachePath(dir, pinOrderCatalog)); !os.IsNotExist(err) {
+		t.Errorf("the refused catalog was cached: %v", err)
+	}
 	assertPinned(t, dir, "first")
 }
 
