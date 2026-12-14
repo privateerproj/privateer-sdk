@@ -77,6 +77,21 @@ func Logout(issuer string) error {
 	return store.Delete(issuer)
 }
 
+// LogoutAll forgets the stored credentials for every issuer by removing pvtr's
+// credential file, and returns its path. A missing file is not an error. It is
+// for a logout that cannot learn the hub's issuer: the tokens must not stay on
+// disk just because the hub is unreachable.
+func LogoutAll() (string, error) {
+	store, err := clientauth.NewDefaultStore(pvtrApp)
+	if err != nil {
+		return "", err
+	}
+	if err := os.Remove(store.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return store.Path, fmt.Errorf("removing credential store %s: %w", store.Path, err)
+	}
+	return store.Path, nil
+}
+
 // BearerToken resolves an OIDC bearer to authenticate registry/hub writes.
 // Resolution order (highest first):
 //
