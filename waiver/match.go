@@ -68,9 +68,14 @@ type Outcome struct {
 	Findings []Finding `json:"findings"`
 	// Blockers are problems that no waiver can accept.
 	Blockers []Blocker `json:"blockers,omitempty"`
-	Unwaived int       `json:"unwaived"`
-	Waived   int       `json:"waived"`
-	Expired  int       `json:"expired"`
+	// Unused are live waivers that accept nothing in the targets that were
+	// checked, so they can probably be removed.
+	Unused []Waiver `json:"unused,omitempty"`
+	// Expiring are waivers in use that stop applying within Options.WarnWithin.
+	Expiring []Waiver `json:"expiring,omitempty"`
+	Unwaived int      `json:"unwaived"`
+	Waived   int      `json:"waived"`
+	Expired  int      `json:"expired"`
 }
 
 // Passed reports whether every finding is waived and nothing blocks.
@@ -82,6 +87,9 @@ type Options struct {
 	Level Level
 	// Now decides which waivers have expired.
 	Now time.Time
+	// WarnWithin lists in Outcome.Expiring the waivers in use that end within
+	// this long. Zero lists none.
+	WarnWithin time.Duration
 }
 
 // Apply sorts the findings of report into those the waivers in file accept and
@@ -108,6 +116,7 @@ func Apply(report results.Report, file File, opts Options) (Outcome, error) {
 			}
 		}
 	}
+	outcome.Unused, outcome.Expiring = usage(report, file.Waivers, outcome.Findings, opts)
 	return outcome, nil
 }
 
