@@ -85,9 +85,10 @@ type Change struct {
 
 // application is one successful apply of a change to its target.
 type application struct {
-	// tried is true once a revert of it has been attempted, and reverted once
+	// tried is the Change whose revert was attempted, and reverted is true once
 	// one has succeeded.
-	tried, reverted bool
+	tried    *Change
+	reverted bool
 }
 
 // allowDeprecated is logged, once per change manager, when Allow is called.
@@ -309,12 +310,13 @@ func (c *Change) revert(data interface{}) {
 		return
 	}
 	if c.application != nil {
-		if c.application.tried {
-			// A copy of this change already tried. Its outcome stands.
+		if c.application.tried != nil && c.application.tried != c {
+			// A copy of this change already tried. Its outcome stands. The
+			// change that tried can try again, once its Error is cleared.
 			c.Reverted = c.application.reverted
 			return
 		}
-		c.application.tried = true
+		c.application.tried = c
 	}
 	err := c.precheck()
 	if err != nil {
