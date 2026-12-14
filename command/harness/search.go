@@ -21,7 +21,10 @@ func searchCmd(writerFn func() Writer) *cobra.Command {
 			"versions you have installed. Exact and prefix matches on the plugin id are listed first. " +
 			"With no terms, every published plugin is listed.\n\n" +
 			"Presence on grc.store is discovery, not curation: install still verifies each plugin's " +
-			"signature. Use pvtr info <plugin> to see a plugin's releases and signer before installing.",
+			"signature. Use pvtr info <plugin> to see a plugin's releases and signer before installing.\n\n" +
+			"Exit status: 0 when the search completes, including when no plugins match; 3 when the " +
+			"hub lookup fails, the manifest cannot be read, or output cannot be written or flushed; " +
+			"and 4 for an unreadable config or invalid flag.",
 		Example: "  pvtr search github\n" +
 			"  pvtr search openssf repo\n" +
 			"  pvtr search --signed --json",
@@ -33,22 +36,27 @@ func searchCmd(writerFn func() Writer) *cobra.Command {
 				if err == nil {
 					err = flushErr
 				}
+				err = searchExitError(err)
 			}()
 			opts.Terms = args
-			return searchExitError(install.Search(cmd.Context(), w, opts))
+			return install.Search(cmd.Context(), w, opts)
 		},
 	}
 	cmd.Flags().BoolVar(&opts.SignedOnly, "signed", false, "Only list plugins whose latest release is signed")
 	cmd.Flags().BoolVar(&opts.JSON, "json", false, "Print the results as JSON")
+	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		return &ExitCodeError{Code: BadUsage, Err: err}
+	})
 	return cmd
 }
 
-// searchExitError maps unreadable active configuration to BadUsage, matching
-// install, outdated, info, and update, while keeping other search and output
-// errors unchanged.
+// searchExitError maps configuration and operational failures to their exit codes.
 func searchExitError(err error) error {
+	if err == nil {
+		return nil
+	}
 	if errors.Is(err, install.ErrConfigUnreadable) {
 		return &ExitCodeError{Code: BadUsage, Err: err}
 	}
-	return err
+	return &ExitCodeError{Code: InternalError, Err: err}
 }
