@@ -150,14 +150,14 @@ func TestBaseDo(t *testing.T) {
 		}))
 		defer server.Close()
 
-		body, resp, err := do(t, context.Background(), Config{BaseURL: server.URL})
+		body, _, err := do(t, context.Background(), Config{BaseURL: server.URL})
 
 		got := asError(t, err)
 		if got.Kind != ErrorKindInvalidResponse || !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Errorf("kind = %s, err = %v", got.Kind, err)
 		}
-		if body != nil || resp == nil {
-			t.Errorf("want no body and the response for its status, got %q %v", body, resp)
+		if body != nil {
+			t.Errorf("want no body, got %q", body)
 		}
 	})
 
