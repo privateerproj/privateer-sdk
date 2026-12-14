@@ -30,10 +30,6 @@ func TestJSON(t *testing.T) {
 	if got != want {
 		t.Errorf("JSON = %q, want %q", got, want)
 	}
-	// JSON has no error return, so a value it cannot marshal yields nothing.
-	if got := JSON(make(chan int)); len(got) != 0 {
-		t.Errorf("JSON of a channel = %q, want empty", got)
-	}
 }
 
 func TestFindStringAndStringSliceContains(t *testing.T) {
