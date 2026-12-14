@@ -734,10 +734,10 @@ func (v *EvaluationOrchestrator) WriteResults() error {
 	var result []byte
 	switch v.config.Output {
 	case "json":
-		result, err = json.Marshal(v)
+		result, err = v.marshalEnvelope(json.Marshal)
 		err = errMod(err, "wr10")
 	case "yaml":
-		result, err = yaml.Marshal(v)
+		result, err = v.marshalEnvelope(func(in any) ([]byte, error) { return yaml.Marshal(in) })
 		err = errMod(err, "wr20")
 	case "gemara":
 		// Emit gemara-native EvaluationLog objects so results are directly
@@ -773,6 +773,31 @@ func (v *EvaluationOrchestrator) WriteResults() error {
 	}
 
 	return nil
+}
+
+// marshalEnvelope encodes the orchestrator envelope written for output json
+// or yaml. With --include-payload the envelope carries the payload, which is
+// whatever the plugin's loader returned and can hold values the encoder cannot
+// write, such as an *http.Client or a func. Failing on it would write no
+// results at all and fail a run whose controls all passed, so the results are
+// written without the payload and the log says why. An envelope that cannot be
+// encoded even without the payload is still an error.
+func (v *EvaluationOrchestrator) marshalEnvelope(marshal func(any) ([]byte, error)) ([]byte, error) {
+	result, err := marshal(v)
+	if err == nil || v.Payload == nil {
+		return result, err
+	}
+	saved := v.Payload
+	v.Payload = nil
+	defer func() { v.Payload = saved }()
+	result, withoutErr := marshal(v)
+	if withoutErr != nil {
+		return nil, withoutErr
+	}
+	// Error level: the default log level is error, and the user asked for a
+	// payload that is not in the results.
+	v.config.Logger.Error("include-payload: the payload cannot be written to the results, so they are written without it", "output", v.config.Output, "reason", err.Error())
+	return result, nil
 }
 
 // mergeSARIF combines per-suite SARIF documents into one SARIF document with
