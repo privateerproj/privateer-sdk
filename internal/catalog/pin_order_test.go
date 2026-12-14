@@ -72,3 +72,37 @@ func TestInstall_RetryAfterAFailedPinWritePins(t *testing.T) {
 	}
 	assertPinned(t, dir, "publisher")
 }
+
+// An existing pin is never overwritten by what a later fetch reports. The real
+// Fetcher refuses another signer; Install must not replace the pin either way.
+func TestInstall_KeepsAnExistingPin(t *testing.T) {
+	dir := t.TempDir()
+	if err := install(dir, &signedSource{signer: "first"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(pluginkit.CatalogCachePath(dir, pinOrderCatalog)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := install(dir, &signedSource{signer: "second"}); err != nil {
+		t.Fatal(err)
+	}
+
+	assertPinned(t, dir, "first")
+}
+
+// A catalog with no signer identity has nothing to pin and is still cached.
+func TestInstall_NoSignerIdentityCachesWithoutAPin(t *testing.T) {
+	dir := t.TempDir()
+
+	if err := install(dir, &signedSource{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(pluginkit.CatalogCachePath(dir, pinOrderCatalog)); err != nil {
+		t.Errorf("the catalog was not cached: %v", err)
+	}
+	if _, err := os.Stat(pluginkit.CatalogPinPath(dir, pinOrderCatalog)); !os.IsNotExist(err) {
+		t.Errorf("want no pin file, got %v", err)
+	}
+}
