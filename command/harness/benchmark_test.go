@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/command"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/pluginkit"
 )
 
@@ -388,4 +390,66 @@ func TestBenchmarkCmd_RequireSignedRefusesUninstalledBinary(t *testing.T) {
 	if _, statErr := os.Stat(marker); statErr == nil {
 		t.Error("benchmark executed the binary despite the refusal")
 	}
+}
+
+func TestBenchmarkPluginCmd_LogLevelForwarding(t *testing.T) {
+	t.Run("omits --loglevel arg and env override when not explicitly set", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(func() {
+			viper.Reset()
+			configload.BindBaseFlags(nil)
+		})
+		t.Setenv("PVTR_LOGLEVEL", "")
+		root := &cobra.Command{Use: "pvtr"}
+		command.SetBase(root)
+		if err := root.PersistentFlags().Parse(nil); err != nil {
+			t.Fatal(err)
+		}
+		cmd := benchmarkPluginCmd("/bin/true", "svc", "/tmp/out", false)
+		for _, a := range cmd.Args {
+			if strings.HasPrefix(a, "--loglevel=") {
+				t.Errorf("expected no --loglevel arg, got %q", a)
+			}
+		}
+		if slices.Contains(cmd.Env, "PVTR_LOGLEVEL=error") {
+			t.Errorf("expected no default PVTR_LOGLEVEL override in env %v", cmd.Env)
+		}
+	})
+
+	t.Run("forwards trimmed explicit --loglevel via PVTR_LOGLEVEL", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(func() {
+			viper.Reset()
+			configload.BindBaseFlags(nil)
+		})
+		t.Setenv("PVTR_LOGLEVEL", "trace")
+		root := &cobra.Command{Use: "pvtr"}
+		command.SetBase(root)
+		if err := root.PersistentFlags().Parse([]string{"--loglevel", " debug "}); err != nil {
+			t.Fatal(err)
+		}
+		cmd := benchmarkPluginCmd("/bin/true", "svc", "/tmp/out", false)
+		for _, a := range cmd.Args {
+			if strings.HasPrefix(a, "--loglevel=") {
+				t.Errorf("expected no --loglevel CLI arg, got %q", a)
+			}
+		}
+		var got string
+		for _, kv := range cmd.Env {
+			if val, ok := strings.CutPrefix(kv, "PVTR_LOGLEVEL="); ok {
+				got = val
+			}
+		}
+		if got != "debug" {
+			t.Errorf("expected last PVTR_LOGLEVEL=debug in env, got %q", got)
+		}
+	})
+
+	t.Run("benchmark client skips host env re-append", func(t *testing.T) {
+		cmd := benchmarkPluginCmd("/bin/true", "svc", "/tmp/out", false)
+		cfg := benchmarkClientConfig(cmd, hclog.NewNullLogger())
+		if !cfg.SkipHostEnv {
+			t.Error("expected SkipHostEnv=true so go-plugin does not re-append os.Environ() over PVTR_* overrides")
+		}
+	})
 }

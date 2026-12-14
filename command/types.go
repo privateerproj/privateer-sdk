@@ -8,12 +8,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	hclog "github.com/hashicorp/go-hclog"
 	hcplugin "github.com/hashicorp/go-plugin"
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 )
 
@@ -288,7 +290,6 @@ func (p *PluginPkg) queueCmd() {
 	cmd := exec.Command(p.Path)
 	cmd.Args = append(cmd.Args,
 		fmt.Sprintf("--config=%s", viper.GetString("config")),
-		fmt.Sprintf("--loglevel=%s", viper.GetString("loglevel")),
 		fmt.Sprintf("--service=%s", p.ServiceTarget),
 	)
 	// Harness-resolved values go to the plugin through the environment (viper
@@ -304,6 +305,15 @@ func (p *PluginPkg) queueCmd() {
 		"PVTR_WRITE="+strconv.FormatBool(viper.GetBool("write")),
 		"PVTR_INCLUDE_PAYLOAD="+strconv.FormatBool(viper.GetBool("include-payload")),
 	)
+	// Forward an explicitly passed --loglevel flag as PVTR_LOGLEVEL rather than
+	// --loglevel: older pvtr releases always pass --loglevel=<default>, so
+	// plugin subprocesses ignore forwarded --loglevel flags as top-tier
+	// overrides and honor PVTR_LOGLEVEL instead.
+	if lvl, ok := configload.ChangedFlagValue("loglevel"); ok {
+		if lvl = strings.TrimSpace(lvl); lvl != "" {
+			cmd.Env = append(cmd.Env, "PVTR_LOGLEVEL="+lvl)
+		}
+	}
 	p.Command = cmd
 }
 

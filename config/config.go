@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-hclog"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/utils"
 	"github.com/spf13/viper"
 )
@@ -109,13 +110,7 @@ func NewConfig(requiredVars []string) Config {
 	// values take precedence. Keys discovered from the environment are lowercased.
 	overlayEnvVars(vars, serviceName, svcKey, requiredVars)
 
-	topLoglevel := viper.GetString("loglevel")
-	loglevel := viper.GetString(fmt.Sprintf("%s.%s.loglevel", svcKey, serviceName))
-	if loglevel == "" && topLoglevel != "" {
-		loglevel = topLoglevel
-	} else if loglevel == "" {
-		loglevel = "Error"
-	}
+	loglevel := resolveLogLevel(svcKey, serviceName)
 
 	writeDir := viper.GetString("write-directory")
 	if writeDir == "" {
@@ -202,6 +197,43 @@ func NewConfig(requiredVars []string) Config {
 		"output", output,
 	)
 	return config
+}
+
+// pluginMagicCookieKey is the handshake env var go-plugin sets when a harness
+// (pvtr) launches a plugin subprocess (mirrors shared.GetHandshakeConfig).
+// Declared here rather than importing shared to keep go-plugin/gRPC out of
+// package config's dependency closure.
+const pluginMagicCookieKey = "PVTR_MAGIC_COOKIE_KEY"
+
+// resolveLogLevel resolves loglevel following documented precedence:
+// explicit --loglevel flag > PVTR_LOGLEVEL env var > target-level config >
+// top-level config / flag default > "Error".
+//
+// Inside a go-plugin subprocess (PVTR_MAGIC_COOKIE_KEY set), the --loglevel
+// flag is not treated as a top-tier override: older pvtr releases always
+// forward --loglevel=<default> (usually "error"), which would otherwise shadow
+// per-target loglevel in config.yml. Newer pvtr releases pass an explicit
+// --loglevel flag as PVTR_LOGLEVEL in the subprocess environment instead.
+func resolveLogLevel(svcKey, serviceName string) string {
+	if os.Getenv(pluginMagicCookieKey) == "" {
+		if lvl, ok := configload.ChangedFlagValue("loglevel"); ok {
+			if lvl = strings.TrimSpace(lvl); lvl != "" {
+				return lvl
+			}
+		}
+	}
+	if lvl := strings.TrimSpace(os.Getenv("PVTR_LOGLEVEL")); lvl != "" {
+		return lvl
+	}
+	if serviceName != "" {
+		if lvl := strings.TrimSpace(viper.GetString(fmt.Sprintf("%s.%s.loglevel", svcKey, serviceName))); lvl != "" {
+			return lvl
+		}
+	}
+	if lvl := strings.TrimSpace(viper.GetString("loglevel")); lvl != "" {
+		return lvl
+	}
+	return "Error"
 }
 
 // undefinedTargetHint explains a policy error that is really a wrong target

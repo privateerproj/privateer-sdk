@@ -329,5 +329,11 @@ func newClient(cmd *exec.Cmd, logger hclog.Logger) *hcplugin.Client {
 		Logger:          logger,
 		SyncStdout:      os.Stdout,
 		SyncStderr:      os.Stderr,
+		// queueCmd seeds cmd.Env from os.Environ() before appending harness
+		// PVTR_* overrides; skip go-plugin's second os.Environ() append when
+		// cmd.Env is already populated so host env vars cannot overwrite them,
+		// while still letting caller-supplied commands with nil Env inherit the
+		// host environment.
+		SkipHostEnv: cmd != nil && cmd.Env != nil,
 	})
 }
