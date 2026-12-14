@@ -180,6 +180,22 @@ func isPluginSource(dir string) bool {
 	return false
 }
 
+// benchmarkPluginArgs builds the plugin subprocess flags for pvtr benchmark,
+// forwarding --loglevel only when explicitly passed on the CLI.
+func benchmarkPluginArgs(service, writeDir string) []string {
+	args := []string{
+		fmt.Sprintf("--config=%s", viper.GetString("config")),
+		fmt.Sprintf("--service=%s", service),
+		fmt.Sprintf("--write-directory=%s", writeDir),
+	}
+	if lvl, ok := configload.ChangedFlagValue("loglevel"); ok {
+		if lvl = strings.TrimSpace(lvl); lvl != "" {
+			args = append(args, fmt.Sprintf("--loglevel=%s", lvl))
+		}
+	}
+	return args
+}
+
 // runBenchmark executes the plugin once in benchmark mode and returns the
 // report it wrote. Failed controls are not errors — benchmarking a failing run
 // is valid — so the plugin's exit code is returned alongside the report.
@@ -191,15 +207,7 @@ func runBenchmark(binPath, service, writeDir string, payloadOnly bool) (*plugink
 		return nil, InternalError, fmt.Errorf("clearing previous benchmark report %s: %w", reportPath, err)
 	}
 
-	pluginArgs := []string{
-		fmt.Sprintf("--config=%s", viper.GetString("config")),
-		fmt.Sprintf("--service=%s", service),
-		fmt.Sprintf("--write-directory=%s", writeDir),
-	}
-	if lvl, ok := configload.ChangedFlagValue("loglevel"); ok && strings.TrimSpace(lvl) != "" {
-		pluginArgs = append(pluginArgs, fmt.Sprintf("--loglevel=%s", lvl))
-	}
-	pluginCmd := exec.Command(binPath, pluginArgs...)
+	pluginCmd := exec.Command(binPath, benchmarkPluginArgs(service, writeDir)...)
 	// Deliberately env, not a flag: viper's AutomaticEnv maps these to the
 	// benchmark / benchmark-payload-only config keys, so they follow normal
 	// precedence without adding harness-only instrumentation to the flag set in

@@ -296,8 +296,10 @@ func (p *PluginPkg) queueCmd() {
 	// plugin apply PVTR_LOGLEVEL (inherited via os.Environ) or per-target /
 	// top-level loglevel from config.yml instead of clobbering them with the
 	// harness default.
-	if lvl, ok := configload.ChangedFlagValue("loglevel"); ok && strings.TrimSpace(lvl) != "" {
-		cmd.Args = append(cmd.Args, fmt.Sprintf("--loglevel=%s", lvl))
+	if lvl, ok := configload.ChangedFlagValue("loglevel"); ok {
+		if lvl = strings.TrimSpace(lvl); lvl != "" {
+			cmd.Args = append(cmd.Args, fmt.Sprintf("--loglevel=%s", lvl))
+		}
 	}
 	// Harness-resolved values go to the plugin through the environment (viper
 	// maps each key to PVTR_<KEY>), not as flags: a plugin built on an older SDK

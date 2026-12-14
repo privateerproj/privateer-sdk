@@ -195,18 +195,20 @@ func NewConfig(requiredVars []string) Config {
 // explicit --loglevel flag > PVTR_LOGLEVEL env var > target-level config >
 // top-level config / flag default > "Error".
 func resolveLogLevel(svcKey, serviceName string) string {
-	if lvl, ok := configload.ChangedFlagValue("loglevel"); ok && strings.TrimSpace(lvl) != "" {
-		return lvl
+	if lvl, ok := configload.ChangedFlagValue("loglevel"); ok {
+		if lvl = strings.TrimSpace(lvl); lvl != "" {
+			return lvl
+		}
 	}
 	if lvl := strings.TrimSpace(os.Getenv("PVTR_LOGLEVEL")); lvl != "" {
 		return lvl
 	}
 	if serviceName != "" {
-		if lvl := viper.GetString(fmt.Sprintf("%s.%s.loglevel", svcKey, serviceName)); lvl != "" {
+		if lvl := strings.TrimSpace(viper.GetString(fmt.Sprintf("%s.%s.loglevel", svcKey, serviceName))); lvl != "" {
 			return lvl
 		}
 	}
-	if lvl := viper.GetString("loglevel"); lvl != "" {
+	if lvl := strings.TrimSpace(viper.GetString("loglevel")); lvl != "" {
 		return lvl
 	}
 	return "Error"

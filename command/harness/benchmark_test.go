@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/command"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/pluginkit"
 )
 
@@ -388,4 +390,42 @@ func TestBenchmarkCmd_RequireSignedRefusesUninstalledBinary(t *testing.T) {
 	if _, statErr := os.Stat(marker); statErr == nil {
 		t.Error("benchmark executed the binary despite the refusal")
 	}
+}
+
+func TestBenchmarkPluginArgs_LogLevelForwarding(t *testing.T) {
+	t.Run("omits --loglevel when not explicitly set", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(func() {
+			viper.Reset()
+			configload.BindBaseFlags(nil)
+		})
+		root := &cobra.Command{Use: "pvtr"}
+		command.SetBase(root)
+		if err := root.PersistentFlags().Parse(nil); err != nil {
+			t.Fatal(err)
+		}
+		args := benchmarkPluginArgs("svc", "/tmp/out")
+		for _, a := range args {
+			if strings.HasPrefix(a, "--loglevel=") {
+				t.Errorf("expected no --loglevel arg when flag was not set, got %q", a)
+			}
+		}
+	})
+
+	t.Run("forwards trimmed explicit --loglevel", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(func() {
+			viper.Reset()
+			configload.BindBaseFlags(nil)
+		})
+		root := &cobra.Command{Use: "pvtr"}
+		command.SetBase(root)
+		if err := root.PersistentFlags().Parse([]string{"--loglevel", " debug "}); err != nil {
+			t.Fatal(err)
+		}
+		args := benchmarkPluginArgs("svc", "/tmp/out")
+		if !slices.Contains(args, "--loglevel=debug") {
+			t.Errorf("expected --loglevel=debug in args %v", args)
+		}
+	})
 }

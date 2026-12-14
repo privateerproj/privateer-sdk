@@ -1444,6 +1444,14 @@ targets:
 			want:     "debug",
 		},
 		{
+			name:     "whitespace-padded --loglevel is trimmed",
+			yaml:     baseYAML,
+			target:   "my-target",
+			flagArgs: []string{"--loglevel", " debug "},
+			bindFlag: true,
+			want:     "debug",
+		},
+		{
 			name:     "explicit --loglevel matching default still beats target",
 			yaml:     baseYAML,
 			target:   "my-target",

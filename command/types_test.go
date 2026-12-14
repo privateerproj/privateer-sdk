@@ -168,4 +168,33 @@ func TestQueueCmd_LogLevelForwarding(t *testing.T) {
 			t.Errorf("expected no --loglevel arg for empty value, got %q", arg)
 		}
 	})
+
+	t.Run("trims whitespace and forwards --loglevel through Cobra subcommand", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(func() {
+			viper.Reset()
+			configload.BindBaseFlags(nil)
+		})
+
+		var gotArgs []string
+		root := &cobra.Command{Use: "pvtr"}
+		SetBase(root)
+		runCmd := &cobra.Command{
+			Use: "run",
+			Run: func(*cobra.Command, []string) {
+				p := &PluginPkg{Path: "/bin/true", ServiceTarget: "svc"}
+				p.queueCmd()
+				gotArgs = p.Command.Args
+			},
+		}
+		SetRunFlags(runCmd)
+		root.AddCommand(runCmd)
+		root.SetArgs([]string{"run", "--loglevel", " debug "})
+		if err := root.Execute(); err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if arg, ok := hasLogLevelArg(gotArgs); !ok || arg != "--loglevel=debug" {
+			t.Errorf("expected trimmed --loglevel=debug in subcommand args %v, got (%q, %v)", gotArgs, arg, ok)
+		}
+	})
 }
