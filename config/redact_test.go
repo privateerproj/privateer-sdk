@@ -48,3 +48,31 @@ func TestSanitizeVars_RedactsWholeSubtrees(t *testing.T) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 }
+
+func TestIsSensitiveKey_ShortWords(t *testing.T) {
+	for key, want := range map[string]bool{
+		"pat": true, "github_pat": true, "githubPat": true, "PAT": true, "ado-pat": true,
+		"db.pwd": true, "smtp_pass": true, "userPass": true,
+		"path": false, "repo_path": false, "pattern": false, "compat": false,
+		"patch_level": false, "bypass": false, "passed": false, "compass": false,
+		"pass_rate": false, "pass_threshold": false,
+	} {
+		if got := isSensitiveKey(key); got != want {
+			t.Errorf("isSensitiveKey(%q) = %t, want %t", key, got, want)
+		}
+	}
+}
+
+func TestNameWords(t *testing.T) {
+	for key, want := range map[string][]string{
+		"github_pat": {"github", "pat"},
+		"githubPat":  {"github", "pat"},
+		"a-b.c_d":    {"a", "b", "c", "d"},
+		"PAT":        {"pat"},
+		"__leading":  {"leading"},
+	} {
+		if got := nameWords(key); !reflect.DeepEqual(got, want) {
+			t.Errorf("nameWords(%q) = %q, want %q", key, got, want)
+		}
+	}
+}

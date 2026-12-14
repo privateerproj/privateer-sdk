@@ -1,6 +1,10 @@
 package config
 
-import "strings"
+import (
+	"slices"
+	"strings"
+	"unicode"
+)
 
 // redacted replaces a value that must not be written to a log.
 const redacted = "REDACTED"
@@ -12,6 +16,11 @@ var sensitivePatterns = []string{
 	"token", "auth", "password", "passwd", "passphrase", "secret", "credential", "cookie",
 	"apikey", "accesskey", "privatekey", "signingkey", "clientkey", "connectionstring",
 }
+
+// sensitiveWords mark a var as a credential only when one is the last word of
+// its name: github_pat and smtp_pass hold credentials, and path and pass_rate
+// do not.
+var sensitiveWords = []string{"pat", "pwd", "pass"}
 
 var nameSeparators = strings.NewReplacer("_", "", "-", "", ".", "")
 
@@ -46,6 +55,9 @@ func sanitizeValue(key string, value interface{}) interface{} {
 }
 
 func isSensitiveKey(key string) bool {
+	if words := nameWords(key); len(words) > 0 && slices.Contains(sensitiveWords, words[len(words)-1]) {
+		return true
+	}
 	name := nameSeparators.Replace(strings.ToLower(key))
 	for _, pattern := range sensitivePatterns {
 		if strings.Contains(name, pattern) {
@@ -53,4 +65,21 @@ func isSensitiveKey(key string) bool {
 		}
 	}
 	return false
+}
+
+// nameWords splits a var name at "_", "-", "." and where a lower case letter is
+// followed by an upper case one, and returns the words in lower case.
+func nameWords(key string) []string {
+	var spaced strings.Builder
+	previousLower := false
+	for _, r := range key {
+		if previousLower && unicode.IsUpper(r) {
+			spaced.WriteRune('_')
+		}
+		previousLower = unicode.IsLower(r)
+		spaced.WriteRune(r)
+	}
+	return strings.FieldsFunc(strings.ToLower(spaced.String()), func(r rune) bool {
+		return r == '_' || r == '-' || r == '.'
+	})
 }
