@@ -413,6 +413,21 @@ func TestVerify_NamedPlugins(t *testing.T) {
 	}
 }
 
+func TestVerify_BareLocalNameSuggestsLocalNamespace(t *testing.T) {
+	binDir := setupVerifyDir(t,
+		verifyPlugin{name: "local/scan", version: "local", binaryPath: filepath.Join("local", "scan"), content: []byte("s")},
+	)
+
+	for arg, want := range map[string]string{
+		"scan":       "scan is not installed in " + binDir + "; did you mean local/scan?",
+		"scan@local": "scan@local is not installed in " + binDir + "; did you mean local/scan@local?",
+	} {
+		if _, err := runVerifyJSON(t, VerifyOptions{Plugins: []string{arg}}); err == nil || err.Error() != want {
+			t.Errorf("verify %s: expected %q, got %v", arg, want, err)
+		}
+	}
+}
+
 func TestVerify_NothingInstalled(t *testing.T) {
 	binDir := setupVerifyDir(t)
 
