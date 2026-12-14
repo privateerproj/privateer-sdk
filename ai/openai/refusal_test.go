@@ -49,3 +49,21 @@ func TestAnalyze_Refusal(t *testing.T) {
 		})
 	}
 }
+
+// An empty answer is not an answer, as in the Anthropic adapter.
+func TestAnalyze_EmptyText(t *testing.T) {
+	for name, tc := range map[string]struct{ body, message string }{
+		"null content":  {`{"choices":[{"finish_reason":"stop","message":{"content":null}}]}`, "did not include any text content"},
+		"blank content": {`{"choices":[{"finish_reason":"content_filter","message":{"content":"  "}}]}`, "did not include any text content"},
+		"cut off":       {`{"choices":[{"finish_reason":"length","message":{"content":""}}]}`, "increase ai_max_tokens"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			response, err := analyzeBody(t, tc.body, nil)
+
+			if response != nil {
+				t.Errorf("response = %+v, want none", response)
+			}
+			assertErrorKind(t, err, provider.ErrorKindInvalidResponse, tc.message)
+		})
+	}
+}

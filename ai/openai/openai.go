@@ -181,6 +181,14 @@ func (c *Client) Analyze(ctx context.Context, prompt, content string, schema *pr
 	}
 
 	messageContent := parsed.Choices[0].Message.Content
+	// With a schema, ParseStructuredOutput rejects empty content below.
+	if schema == nil && strings.TrimSpace(messageContent) == "" {
+		message := "openai response did not include any text content"
+		if parsed.Choices[0].FinishReason == "length" {
+			message += "; the max_tokens limit was reached first, so increase ai_max_tokens"
+		}
+		return nil, &provider.Error{Kind: provider.ErrorKindInvalidResponse, Provider: Provider, Message: message}
+	}
 	response := &provider.AnalyzeResponse{
 		Text: messageContent,
 		Metadata: provider.ResponseMetadata{
