@@ -357,6 +357,7 @@ func (v *EvaluationOrchestrator) resolveImports(suite *EvaluationSuite) {
 		v.config.Logger.Warn("catalog imports reference no loaded catalog; those controls will not be evaluated", "catalog", suite.CatalogId, "unmatched", unmatched)
 	}
 	suite.catalog = suite.source
+	suite.importedFrom, suite.importedCatalogs = importOrigins(suite.source, v.referenceCatalogs)
 	if len(imported) > 0 {
 		combined := *suite.source
 		combined.Controls = append(append([]gemara.Control{}, suite.source.Controls...), imported...)
@@ -392,6 +393,41 @@ func getImportedControls(catalog *gemara.ControlCatalog, referenceCatalogs map[s
 		}
 	}
 	return result, unmatched
+}
+
+// importOrigins records, for each imported control, the reference id of the
+// catalog it came from, so the evaluation log can name that catalog instead of
+// the importing one. An id the importing catalog also defines itself stays
+// with the importing catalog.
+func importOrigins(catalog *gemara.ControlCatalog, referenceCatalogs map[string]*gemara.ControlCatalog) (map[string]string, map[string]*gemara.ControlCatalog) {
+	if len(catalog.Imports) == 0 {
+		return nil, nil
+	}
+	own := make(map[string]bool, len(catalog.Controls))
+	for _, c := range catalog.Controls {
+		own[c.Id] = true
+	}
+	from := make(map[string]string)
+	catalogs := make(map[string]*gemara.ControlCatalog)
+	for _, importEntry := range catalog.Imports {
+		refCatalog := findReferenceCatalog(referenceCatalogs, importEntry.ReferenceId)
+		if refCatalog == nil {
+			continue
+		}
+		for _, mapping := range importEntry.Entries {
+			if own[mapping.ReferenceId] {
+				continue
+			}
+			for i := range refCatalog.Controls {
+				if refCatalog.Controls[i].Id == mapping.ReferenceId {
+					from[mapping.ReferenceId] = importEntry.ReferenceId
+					catalogs[importEntry.ReferenceId] = refCatalog
+					break
+				}
+			}
+		}
+	}
+	return from, catalogs
 }
 
 func findReferenceCatalog(referenceCatalogs map[string]*gemara.ControlCatalog, id string) *gemara.ControlCatalog {
@@ -662,27 +698,20 @@ func (v *EvaluationOrchestrator) stampEvaluationLog(suite *EvaluationSuite) {
 	}
 
 	// Every control and requirement in the log uses CatalogId as its
-	// reference-id, so declare it here with the catalog's version. Without
-	// this a reader cannot tell which version of the catalog was evaluated.
-	// Older catalogs have no title, so fall back to the id. A grc.store
-	// catalog is keyed by its coordinate (ns/id@version); when its metadata
-	// has no version, the coordinate's version is the one that was evaluated.
+	// reference-id, except imported ones, which use the id of the catalog
+	// they were imported from. Declare each of those catalogs here with its
+	// version, so a reader can tell which version of each was evaluated.
 	if suite.catalog != nil {
-		title := suite.catalog.Title
-		if title == "" {
-			title = suite.CatalogId
+		refs := []gemara.MappingReference{catalogReference(suite.CatalogId, suite.catalog)}
+		importedIds := make([]string, 0, len(suite.importedCatalogs))
+		for id := range suite.importedCatalogs {
+			importedIds = append(importedIds, id)
 		}
-		version := suite.catalog.Metadata.Version
-		if version == "" {
-			if c, err := ParseCatalogCoordinate(suite.CatalogId); err == nil {
-				version = c.Version
-			}
+		slices.Sort(importedIds)
+		for _, id := range importedIds {
+			refs = append(refs, catalogReference(id, suite.importedCatalogs[id]))
 		}
-		suite.EvaluationLog.Metadata.MappingReferences = []gemara.MappingReference{{
-			Id:      suite.CatalogId,
-			Title:   title,
-			Version: version,
-		}}
+		suite.EvaluationLog.Metadata.MappingReferences = refs
 	}
 
 	// The suite aggregates per-evaluation results; mirror that onto the log so
@@ -940,4 +969,23 @@ func (v *EvaluationOrchestrator) setupConfig() {
 			suite.config = v.config
 		}
 	}
+}
+
+// catalogReference describes a catalog for an evaluation log's
+// mapping-references. Older catalogs have no title, so it falls back to the
+// id. A grc.store catalog is keyed by its coordinate (ns/id@version); when
+// its metadata has no version, the coordinate's version is the one that was
+// evaluated.
+func catalogReference(id string, catalog *gemara.ControlCatalog) gemara.MappingReference {
+	title := catalog.Title
+	if title == "" {
+		title = id
+	}
+	version := catalog.Metadata.Version
+	if version == "" {
+		if c, err := ParseCatalogCoordinate(id); err == nil {
+			version = c.Version
+		}
+	}
+	return gemara.MappingReference{Id: id, Title: title, Version: version}
 }

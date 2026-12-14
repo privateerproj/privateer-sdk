@@ -436,3 +436,79 @@ func TestDeclaredCatalogs(t *testing.T) {
 		t.Fatalf("got %v, want %v in declaration order", got, want)
 	}
 }
+
+// TestImportedControlsReferenceTheirSourceCatalog checks that an evaluation log
+// names the catalog an imported control came from, and declares that catalog
+// with its version, instead of claiming the control for the importing catalog.
+func TestImportedControlsReferenceTheirSourceCatalog(t *testing.T) {
+	orch := orchestratorWithImportingCatalog()
+	orch.config = setBasicConfig()
+
+	steps := map[string][]gemara.AssessmentStep{
+		"P-1.T01": {step_Pass},
+		"I-1.T01": {step_Pass},
+	}
+	if err := orch.AddEvaluationSuite("primary", nil, steps); err != nil {
+		t.Fatalf("AddEvaluationSuite: %v", err)
+	}
+	suite := orch.possibleSuites[0]
+	orch.resolveImports(suite)
+
+	evalLog, err := suite.setupEvalLog(steps)
+	if err != nil {
+		t.Fatalf("setupEvalLog: %v", err)
+	}
+	want := map[string]string{"P-1": "primary", "I-1": "imported"}
+	for _, evaluation := range evalLog.Evaluations {
+		ref, ok := want[evaluation.Control.EntryId]
+		if !ok {
+			t.Errorf("unexpected control %q in the log", evaluation.Control.EntryId)
+			continue
+		}
+		if evaluation.Control.ReferenceId != ref {
+			t.Errorf("control %s: reference-id = %q, want %q", evaluation.Control.EntryId, evaluation.Control.ReferenceId, ref)
+		}
+		for _, assessment := range evaluation.AssessmentLogs {
+			if assessment.Requirement.ReferenceId != ref {
+				t.Errorf("requirement %s: reference-id = %q, want %q", assessment.Requirement.EntryId, assessment.Requirement.ReferenceId, ref)
+			}
+		}
+		delete(want, evaluation.Control.EntryId)
+	}
+	if len(want) != 0 {
+		t.Errorf("controls missing from the log: %v", want)
+	}
+
+	orch.stampEvaluationLog(suite)
+	wantRefs := []gemara.MappingReference{
+		{Id: "primary", Title: "primary", Version: "1.0"},
+		{Id: "imported", Title: "imported", Version: "2.0"},
+	}
+	if got := suite.EvaluationLog.Metadata.MappingReferences; !reflect.DeepEqual(got, wantRefs) {
+		t.Errorf("mapping-references = %+v, want %+v", got, wantRefs)
+	}
+}
+
+// TestImportOrigins_OwnControlWins checks that a control id the importing
+// catalog defines itself is never attributed to an imported catalog.
+func TestImportOrigins_OwnControlWins(t *testing.T) {
+	primary := &gemara.ControlCatalog{
+		Metadata: gemara.Metadata{Id: "primary"},
+		Controls: []gemara.Control{{Id: "X-1"}},
+		Imports: []gemara.MultiEntryMapping{{
+			ReferenceId: "imported",
+			Entries:     []gemara.ArtifactMapping{{ReferenceId: "X-1"}, {ReferenceId: "I-1"}},
+		}},
+	}
+	imported := &gemara.ControlCatalog{
+		Metadata: gemara.Metadata{Id: "imported"},
+		Controls: []gemara.Control{{Id: "X-1"}, {Id: "I-1"}},
+	}
+	from, catalogs := importOrigins(primary, map[string]*gemara.ControlCatalog{"imported": imported})
+	if want := map[string]string{"I-1": "imported"}; !reflect.DeepEqual(from, want) {
+		t.Errorf("importedFrom = %v, want %v", from, want)
+	}
+	if catalogs["imported"] != imported || len(catalogs) != 1 {
+		t.Errorf("importedCatalogs = %v, want only the imported catalog", catalogs)
+	}
+}

@@ -36,6 +36,9 @@ type EvaluationSuite struct {
 	steps         map[string][]gemara.AssessmentStep // steps is a map of control IDs to their assessment steps
 	invalid       map[string]string                  // invalid maps requirement IDs the catalog leaves unjudgeable to the reason
 
+	importedFrom     map[string]string                 // importedFrom maps an imported control ID to the reference ID of its source catalog
+	importedCatalogs map[string]*gemara.ControlCatalog // importedCatalogs maps those reference IDs to the catalogs, for mapping-references
+
 	evalSuccesses int // successes is the number of successful evaluations
 	evalFailures  int // failures is the number of failed evaluations
 	evalWarnings  int // warnings is the number of evaluations that need review
@@ -50,6 +53,15 @@ type EvaluationSuite struct {
 
 // AddChangeManager sets up the change manager for the evaluation suite. It
 // attaches and permits it only when the run sets invasive.
+// referenceId returns the catalog a control belongs to: the catalog it was
+// imported from, or else the suite's own catalog.
+func (e *EvaluationSuite) referenceId(controlId string) string {
+	if ref, ok := e.importedFrom[controlId]; ok {
+		return ref
+	}
+	return e.CatalogId
+}
+
 func (e *EvaluationSuite) AddChangeManager(cm *ChangeManager) {
 	if e.config.Invasive && cm != nil {
 		e.changeManager = cm
@@ -342,7 +354,7 @@ func (e *EvaluationSuite) setupEvalLog(steps map[string][]gemara.AssessmentStep)
 		evaluation := &gemara.ControlEvaluation{
 			Name: control.Title,
 			Control: gemara.EntryMapping{
-				ReferenceId: e.CatalogId,
+				ReferenceId: e.referenceId(control.Id),
 				EntryId:     control.Id,
 			},
 		}
@@ -365,7 +377,7 @@ func (e *EvaluationSuite) setupEvalLog(steps map[string][]gemara.AssessmentStep)
 				requirement.Applicability, // applicability
 				reqSteps,                  // steps
 			)
-			assessment.Requirement.ReferenceId = e.CatalogId
+			assessment.Requirement.ReferenceId = e.referenceId(control.Id)
 			evaluation.AssessmentLogs = append(evaluation.AssessmentLogs, assessment)
 
 			if reason := invalidRequirementReason(control, requirement); reason != "" {
