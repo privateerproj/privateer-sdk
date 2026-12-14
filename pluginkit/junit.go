@@ -83,6 +83,10 @@ const junitCorrupted = "corrupted-state: an invasive change failed to apply or r
 //   - Not Applicable and Not Run are <skipped>;
 //   - Passed is a plain testcase.
 //
+// A suite whose result fails the run but that has no failure or error of its
+// own, such as one that could not run, gets one more case, named after the
+// catalog, so the report is red exactly when the run fails.
+//
 // The case is named after the requirement and its classname is the control,
 // so report viewers group requirements under their control. Its details quote
 // the requirement's text from the catalog, as SARIF output does.
@@ -153,9 +157,41 @@ func (v *EvaluationOrchestrator) junitSuite(suite *EvaluationSuite) (junitTestSu
 			js.Cases = append(js.Cases, tc)
 		}
 	}
+	// A suite that could not run has no requirement results, yet its result
+	// fails the run, so the report must show that too.
+	if js.Failures+js.Errors == 0 {
+		if tc, ok := junitSuiteCase(suite); ok {
+			if tc.Failure != nil {
+				js.Failures++
+			} else {
+				js.Errors++
+			}
+			js.Cases = append(js.Cases, tc)
+		}
+	}
 	js.Tests = len(js.Cases)
 	js.Time = junitSeconds(total)
 	return js, total
+}
+
+// junitSuiteCase returns a testcase named after the catalog when the suite's
+// result fails the run: a <failure> for Failed and Needs Review, an <error>
+// for Unknown. It reports false for any other result.
+func junitSuiteCase(suite *EvaluationSuite) (junitTestCase, bool) {
+	tc := junitTestCase{Name: suite.CatalogId, Classname: suite.CatalogId, Time: junitSeconds(0)}
+	problem := &junitProblem{
+		Message: fmt.Sprintf("catalog %s ended %s with no requirement result that shows it; the plugin's log has the cause", suite.CatalogId, suite.Result),
+		Type:    suite.Result.String(),
+	}
+	switch suite.Result {
+	case gemara.Failed, gemara.NeedsReview:
+		tc.Failure = problem
+	case gemara.Unknown:
+		tc.Error = problem
+	default:
+		return tc, false
+	}
+	return tc, true
 }
 
 // junitContext is what a testcase takes from outside its assessment log.

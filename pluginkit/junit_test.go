@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -146,6 +147,66 @@ func TestMarshalJUnit_AgreesWithExitCode(t *testing.T) {
 			}
 			if parsed.Tests != 1 {
 				t.Errorf("tests = %d, want 1:\n%s", parsed.Tests, raw)
+			}
+		})
+	}
+}
+
+// A suite that could not run has no requirement results, but it fails the
+// run, so the report shows it as one red case named after the catalog.
+func TestMarshalJUnit_SuiteThatCannotRun(t *testing.T) {
+	cfg := setBasicConfig()
+	cfg.Write = false
+	cfg.Policy.ControlCatalogs = []string{"cat"}
+	// No steps: Evaluate fails before it assesses anything.
+	o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
+		{CatalogId: "cat", catalog: getTestCatalogWithID("cat"), config: cfg},
+	}}
+	err := o.Mobilize()
+	if err != nil {
+		t.Fatalf("Mobilize: %v", err)
+	}
+	if code := ExitCodeFor(o, err); code != shared.TestFail {
+		t.Fatalf("exit code = %d, want TestFail", code)
+	}
+	parsed, raw := parseJUnit(t, o)
+	s := parsed.Suites[0]
+	if parsed.Errors != 1 || s.Tests != 1 || s.Errors != 1 || len(s.Cases) != 1 {
+		t.Fatalf("a suite that could not run is not red:\n%s", raw)
+	}
+	c := s.Cases[0]
+	if c.Name != "cat" || c.Classname != "cat" || c.Error == nil || c.Error.Type != "Unknown" ||
+		!strings.Contains(c.Error.Message, "catalog cat ended Unknown") {
+		t.Errorf("testcase = %+v:\n%s", c, raw)
+	}
+}
+
+// Only a suite whose result fails the run, and that has no red case of its
+// own, gets the case named after the catalog.
+func TestMarshalJUnit_SuiteCase(t *testing.T) {
+	for _, tc := range []struct {
+		result           gemara.Result
+		reqs             []junitReq
+		failures, errors int
+		tests            int
+	}{
+		{result: gemara.Failed, failures: 1, tests: 1},
+		{result: gemara.NeedsReview, failures: 1, tests: 1},
+		{result: gemara.Unknown, errors: 1, tests: 1},
+		{result: gemara.Passed},
+		{result: gemara.NotRun},
+		{result: gemara.NotApplicable},
+		{result: gemara.Failed, reqs: []junitReq{{"C01", "C01.TR01", gemara.Failed, ""}}, failures: 1, tests: 1},
+		{result: gemara.Unknown, reqs: []junitReq{{"C01", "C01.TR01", gemara.Passed, ""}}, errors: 1, tests: 2},
+	} {
+		t.Run(fmt.Sprintf("%v with %d cases", tc.result, len(tc.reqs)), func(t *testing.T) {
+			o := junitFixture(map[string][]junitReq{"cat": tc.reqs}, "cat")
+			o.Evaluation_Suites[0].Result = tc.result
+			parsed, raw := parseJUnit(t, o)
+			s := parsed.Suites[0]
+			if s.Failures != tc.failures || s.Errors != tc.errors || s.Tests != tc.tests || len(s.Cases) != tc.tests {
+				t.Errorf("failures, errors, tests = %d, %d, %d; want %d, %d, %d:\n%s",
+					s.Failures, s.Errors, s.Tests, tc.failures, tc.errors, tc.tests, raw)
 			}
 		})
 	}
