@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 
 	hclog "github.com/hashicorp/go-hclog"
+
+	"github.com/privateerproj/privateer-sdk/internal/interrupt"
 )
 
 // notifyInterrupt and stopInterrupt subscribe and unsubscribe a channel to
@@ -14,6 +16,9 @@ import (
 var (
 	notifyInterrupt = func(ch chan<- os.Signal) { signal.Notify(ch, os.Interrupt) }
 	stopInterrupt   = func(ch chan<- os.Signal) { signal.Stop(ch) }
+	// interruptedBefore reports an interrupt a served plugin received before
+	// Mobilize started watching: see shared.Serve.
+	interruptedBefore = interrupt.Received
 )
 
 // interruptWatch records whether the plugin was interrupted during Mobilize.
@@ -46,9 +51,10 @@ func watchInterrupt(logger hclog.Logger) *interruptWatch {
 	return w
 }
 
-// requested reports whether an interrupt has arrived.
+// requested reports whether an interrupt has arrived, during Mobilize or,
+// for a served plugin, before it.
 func (w *interruptWatch) requested() bool {
-	return w.interrupted.Load()
+	return w.interrupted.Load() || interruptedBefore()
 }
 
 // stop ends the watch and waits for it, so it logs nothing after Mobilize

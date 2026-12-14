@@ -120,12 +120,19 @@ config regardless of any target setting.
 
 ### Stopping a run
 
-`harness.Run` stops when its context is done, for example on Ctrl-C. No
-target starts after that, and the run exits `2` (Aborted) unless it already
-had a worse result. A running plugin built with this SDK is sent an
-interrupt: it finishes the control it is on, reverts its invasive changes,
-writes the results it has, and exits Aborted. A plugin built with an older
-SDK ignores the interrupt and finishes its run. Windows cannot send the
+`harness.Run` stops when its context is done. For Ctrl-C or another signal
+to stop a run this way, the harness has to cancel that context when the
+signal arrives; a harness that exits on the signal instead stops nothing
+here.
+
+Once the context is done, no target starts, and the run exits `2` (Aborted)
+unless it already had a worse result. A plugin that has not started its run
+yet is stopped before it evaluates anything. A running plugin built with
+this SDK is sent an interrupt: it finishes the control it is on, reverts its
+invasive changes, writes the results it has, and exits Aborted. A catalog it
+left partly evaluated is written with result `Unknown` (or `Failed`, if a
+control that ran failed), never as a pass. A plugin built with an older SDK
+ignores the interrupt and finishes its run. Windows cannot send the
 interrupt, so there a running plugin finishes its run too.
 
 A harness that cannot wait can kill every plugin with

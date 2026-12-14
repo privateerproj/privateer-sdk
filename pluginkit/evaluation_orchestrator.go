@@ -484,6 +484,12 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	// payload loads, so an interrupt during a slow load starts no suite.
 	watch := watchInterrupt(v.config.Logger)
 	defer watch.stop()
+	// An interrupt that came before the watch, while the plugin waited for
+	// its run or set it up, means nothing runs and nothing loads.
+	if watch.requested() {
+		v.config.Logger.Error("interrupted before the run started: evaluating nothing")
+		return evaluationInterrupted("mob65")
+	}
 
 	err := v.loadPayload(planned)
 	if err != nil {

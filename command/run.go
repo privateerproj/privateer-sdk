@@ -320,8 +320,17 @@ func runOne(ctx context.Context, logger hclog.Logger, num int, pluginPkg *Plugin
 	plugin := rawPlugin.(shared.Pluginer)
 	logger.Trace(fmt.Sprintf("Starting Plugin %v: %s", num, pluginPkg.Name))
 
+	// A cancel that came while the plugin was starting stops it here, before
+	// it runs anything.
+	if ctx.Err() != nil {
+		pluginPkg.Error = errors.New("the run was cancelled before it started")
+		pluginPkg.closeClient(serviceName, client, logger)
+		return Aborted, false
+	}
 	// From here on a cancel interrupts the plugin rather than killing it, so
-	// it can revert its changes. If ctx is already done, this fires at once.
+	// it can revert its changes. A plugin built with this SDK records an
+	// interrupt that comes before its run starts, so a cancel just before
+	// Start is not lost either.
 	stopInterrupting := context.AfterFunc(ctx, func() {
 		interruptPlugin(logger, serviceName, pluginPkg.Command)
 	})

@@ -22,6 +22,7 @@ import (
 
 	"github.com/privateerproj/privateer-sdk/config"
 	"github.com/privateerproj/privateer-sdk/internal/configload"
+	"github.com/privateerproj/privateer-sdk/internal/interrupt"
 	"github.com/privateerproj/privateer-sdk/pluginkit"
 	"github.com/privateerproj/privateer-sdk/shared"
 )
@@ -56,6 +57,9 @@ const (
 	// like a long evaluation: for rawBusyFor, or busyForEnv when it is set.
 	rawBusyEnv = "SDK_TEST_PLUGIN_BUSY_FILE"
 	busyForEnv = "SDK_TEST_PLUGIN_BUSY_FOR"
+	// interruptedFileEnv makes the plugin process create the file it names
+	// once it has recorded an interrupt, so a test knows the interrupt landed.
+	interruptedFileEnv = "SDK_TEST_PLUGIN_INTERRUPTED_FILE"
 
 	// processPlugin is a plugin built with pluginkit, like a real one.
 	processPlugin = "pluginkit"
@@ -73,6 +77,9 @@ func TestMain(m *testing.M) {
 		if err := recordStart(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(InternalError)
+		}
+		if path := os.Getenv(interruptedFileEnv); path != "" {
+			go reportInterrupt(path)
 		}
 		os.Exit(servePluginProcess(mode))
 	}
@@ -107,6 +114,15 @@ func recordStart() error {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// reportInterrupt creates the file at path once the plugin process has
+// recorded an interrupt.
+func reportInterrupt(path string) {
+	for !interrupt.Received() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	_ = os.WriteFile(path, nil, 0o600)
 }
 
 // barrierTimeout bounds the wait at the barrier, well inside go-plugin's
@@ -574,6 +590,71 @@ func TestRun_PluginProcessCancelledBeforeStart(t *testing.T) {
 	}
 	if r.ranPlugin("svc") {
 		t.Error("a plugin started after the run was cancelled")
+	}
+}
+
+// A cancel that lands while a plugin is starting, after the run checked for
+// one but before Start, stops that plugin before it runs anything.
+func TestRun_PluginProcessCancelledWhileStarting(t *testing.T) {
+	r := newProcessRun(t, processTarget{name: "svc", mode: processPlugin, vars: outcome("pass")})
+	// Hold the plugin before its handshake until a second file appears.
+	r.setEnv(barrierEnv + "=2")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() { done <- r.runContext(ctx) }()
+	waitFor(t, filepath.Join(r.started, "svc"), "the plugin process starting", &r.log)
+	cancel()
+	if err := os.WriteFile(filepath.Join(r.started, "release"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if code := <-done; code != Aborted {
+		t.Errorf("exit = %d, want Aborted; log:\n%s", code, r.log.String())
+	}
+	if got := r.result("svc"); got != "" {
+		t.Errorf("PROC.C01.TR01 = %q, want no results: the plugin should not have run", got)
+	}
+	if err := r.pkgs[0].Error; err == nil || !strings.Contains(err.Error(), "cancelled before it started") {
+		t.Errorf("plugin error = %v, want the cancel recorded", err)
+	}
+}
+
+// An interrupt that reaches a served plugin before Start, when go-plugin's
+// Serve would swallow it, still stops the run: Start evaluates nothing and
+// returns Aborted.
+func TestRun_PluginProcessInterruptedBeforeStart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot send an interrupt to another process")
+	}
+	interrupted := filepath.Join(t.TempDir(), "interrupted")
+	r := newProcessRun(t, processTarget{name: "svc", mode: processPlugin, vars: outcome("pass"),
+		env: []string{interruptedFileEnv + "=" + interrupted}})
+	pkg := r.pkgs[0]
+	client := newClient(pkg.Command, hclog.NewNullLogger())
+	t.Cleanup(client.Kill)
+	rpcClient, err := client.Client()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := rpcClient.Dispense(shared.PluginName)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := pkg.Command.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, interrupted, "the plugin recording the interrupt", &r.log)
+
+	code, err := raw.(shared.Pluginer).Start()
+	if code != Aborted {
+		t.Errorf("Start = %d, want Aborted", code)
+	}
+	if err == nil || !strings.Contains(err.Error(), "interrupted") {
+		t.Errorf("Start error = %v, want the plugin to report that it was interrupted", err)
+	}
+	if got := r.result("svc"); got != "" {
+		t.Errorf("PROC.C01.TR01 = %q, want no results: the run should not have started", got)
 	}
 }
 

@@ -65,13 +65,14 @@ func twoControlCatalog(id string) *gemara.ControlCatalog {
 }
 
 // interruptRun sets up an invasive run of the catalogs in ids, each with two
-// controls. The first control's step applies a change and then calls during;
-// every other step counts itself in later.
+// controls. The first control's step applies a change, calls during and
+// returns first; every other step counts itself in later.
 type interruptRun struct {
 	o        *EvaluationOrchestrator
 	cm       *ChangeManager
 	reverted *bool
 	later    *int
+	first    *gemara.Result
 	log      *bytes.Buffer
 }
 
@@ -81,7 +82,8 @@ func newInterruptRun(t *testing.T, revertErr error, during func(), ids ...string
 	cfg.Write = false
 	cfg.Invasive = true
 	cfg.Policy.ControlCatalogs = ids
-	r := interruptRun{reverted: new(bool), later: new(int), log: &bytes.Buffer{}}
+	r := interruptRun{reverted: new(bool), later: new(int), first: new(gemara.Result), log: &bytes.Buffer{}}
+	*r.first = gemara.Passed
 	cfg.Logger = hclog.New(&hclog.LoggerOptions{Output: r.log, Level: hclog.Error})
 
 	r.cm = &ChangeManager{}
@@ -97,7 +99,7 @@ func newInterruptRun(t *testing.T, revertErr error, during func(), ids ...string
 			t.Errorf("the step could not apply its change")
 		}
 		during()
-		return gemara.Passed, "applied the setting", gemara.High
+		return *r.first, "applied the setting", gemara.High
 	}
 	counted := func(any) (gemara.Result, string, gemara.ConfidenceLevel) {
 		*r.later++
@@ -166,6 +168,66 @@ func TestMobilize_InterruptInTheLastCatalogIsAborted(t *testing.T) {
 	}
 	if *r.later != 0 || !*r.reverted {
 		t.Errorf("later steps = %d, reverted = %v; want none run and the change reverted", *r.later, *r.reverted)
+	}
+}
+
+// A catalog the interrupt cut short is not a pass, even when every control
+// that ran passed: its result, and its log's, is Unknown, so the results file
+// alone does not read as a pass. A failure found before the interrupt stays
+// Failed.
+func TestMobilize_InterruptedCatalogIsNotAPass(t *testing.T) {
+	for _, tc := range []struct {
+		first gemara.Result
+		want  gemara.Result
+	}{
+		{gemara.Passed, gemara.Unknown},
+		{gemara.NeedsReview, gemara.Unknown},
+		{gemara.Failed, gemara.Failed},
+	} {
+		t.Run(tc.first.String(), func(t *testing.T) {
+			f := useFakeInterrupt(t)
+			r := newInterruptRun(t, nil, func() { f.send(t) }, "cat-a")
+			*r.first = tc.first
+			_ = r.o.Mobilize()
+			if len(r.o.Evaluation_Suites) != 1 {
+				t.Fatalf("%d suites evaluated, want 1", len(r.o.Evaluation_Suites))
+			}
+			suite := r.o.Evaluation_Suites[0]
+			if suite.Result != tc.want || suite.EvaluationLog.Result != tc.want {
+				t.Errorf("suite result = %v, log result = %v; want %v", suite.Result, suite.EvaluationLog.Result, tc.want)
+			}
+			if !strings.Contains(r.log.String(), "remaining controls are Not Run") {
+				t.Errorf("log does not say the catalog was cut short:\n%s", r.log.String())
+			}
+		})
+	}
+}
+
+// An interrupt a served plugin received before Mobilize, while it waited for
+// Start or loaded its config, stops the run before the payload loads.
+func TestMobilize_InterruptBeforeTheRunRunsNothing(t *testing.T) {
+	useFakeInterrupt(t)
+	before := interruptedBefore
+	interruptedBefore = func() bool { return true }
+	t.Cleanup(func() { interruptedBefore = before })
+
+	r := newInterruptRun(t, nil, func() { t.Error("a step ran after the interrupt") }, "cat-a")
+	r.o.AddLoader(func(*config.Config) (any, error) {
+		t.Error("the payload loaded after the interrupt")
+		return "payload", nil
+	})
+	err := r.o.Mobilize()
+	if !errors.Is(err, errInterrupted) {
+		t.Fatalf("Mobilize returned %v, want an interrupted run", err)
+	}
+	if code := ExitCodeFor(r.o, err); code != shared.Aborted {
+		t.Errorf("exit code = %d, want Aborted", code)
+	}
+	if len(r.o.Evaluation_Suites) != 0 {
+		t.Errorf("%d suites evaluated, want none", len(r.o.Evaluation_Suites))
+	}
+	if !strings.Contains(r.log.String(), "interrupted before the run started") {
+		t.Errorf("log does not say the run was interrupted:\n%s", r.log.String())
 	}
 }
 

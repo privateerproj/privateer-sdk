@@ -105,8 +105,12 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 	for _, evaluation := range e.EvaluationLog.Evaluations {
 		// Stop between controls, never inside one, so a step is not cut off
 		// halfway through a change. The changes applied so far are reverted
-		// below as usual, and the controls left out stay Not Run.
+		// below as usual, and the controls left out stay Not Run. A suite with
+		// controls left out is not a pass, whatever the ones that ran found, so
+		// its result is at least Unknown.
 		if e.stopRequested != nil && e.stopRequested() {
+			e.Result = gemara.UpdateAggregateResult(e.Result, gemara.Unknown)
+			e.config.Logger.Error("interrupted: this catalog's remaining controls are Not Run, so its result is Unknown or worse", "catalog", e.CatalogId)
 			break
 		}
 		evaluation.Evaluate(e.payload, e.config.Policy.Applicability)
