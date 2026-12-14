@@ -1426,13 +1426,14 @@ targets:
 `
 
 	cases := []struct {
-		name     string
-		yaml     string
-		target   string
-		flagArgs []string
-		env      string
-		bindFlag bool
-		want     string
+		name        string
+		yaml        string
+		target      string
+		flagArgs    []string
+		env         string
+		magicCookie string
+		bindFlag    bool
+		want        string
 	}{
 		{
 			name:     "explicit --loglevel beats env, target, and top-level",
@@ -1519,6 +1520,33 @@ targets:
 			target: "my-target",
 			want:   "Error",
 		},
+		{
+			name:        "old pvtr forwarding --loglevel=error under magic cookie does not shadow target loglevel",
+			yaml:        baseYAML,
+			target:      "my-target",
+			flagArgs:    []string{"--loglevel=error"},
+			magicCookie: "privateer.plugin",
+			bindFlag:    true,
+			want:        "warn",
+		},
+		{
+			name:        "old pvtr forwarding --loglevel=debug under magic cookie applies when target has no loglevel",
+			yaml:        topOnlyYAML,
+			target:      "my-target",
+			flagArgs:    []string{"--loglevel=debug"},
+			magicCookie: "privateer.plugin",
+			bindFlag:    true,
+			want:        "debug",
+		},
+		{
+			name:        "new pvtr passing PVTR_LOGLEVEL under magic cookie beats target loglevel",
+			yaml:        baseYAML,
+			target:      "my-target",
+			env:         "debug",
+			magicCookie: "privateer.plugin",
+			bindFlag:    true,
+			want:        "debug",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1531,6 +1559,7 @@ targets:
 			})
 
 			t.Setenv("PVTR_LOGLEVEL", tc.env)
+			t.Setenv(pluginMagicCookieKey, tc.magicCookie)
 
 			if tc.bindFlag {
 				fs := pflag.NewFlagSet("test", pflag.ContinueOnError)

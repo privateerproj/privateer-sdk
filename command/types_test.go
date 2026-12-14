@@ -108,34 +108,50 @@ func TestQueueCmd_LogLevelForwarding(t *testing.T) {
 		}
 		return "", false
 	}
+	lastEnv := func(env []string, key string) (string, bool) {
+		prefix := key + "="
+		var val string
+		var found bool
+		for _, kv := range env {
+			if v, ok := strings.CutPrefix(kv, prefix); ok {
+				val = v
+				found = true
+			}
+		}
+		return val, found
+	}
 
-	t.Run("omits --loglevel when flag was not explicitly passed", func(t *testing.T) {
+	t.Run("omits --loglevel arg and env override when flag was not explicitly passed", func(t *testing.T) {
 		viper.Reset()
 		t.Cleanup(func() {
 			viper.Reset()
 			configload.BindBaseFlags(nil)
 		})
+		t.Setenv("PVTR_LOGLEVEL", "")
 		root := &cobra.Command{Use: "pvtr"}
 		SetBase(root)
 		if err := root.PersistentFlags().Parse(nil); err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv("PVTR_LOGLEVEL", "debug")
 
 		p := &PluginPkg{Path: "/bin/true", ServiceTarget: "svc"}
 		p.queueCmd()
 		if arg, ok := hasLogLevelArg(p.Command.Args); ok {
-			t.Errorf("expected no --loglevel arg when flag was not set, got %q", arg)
+			t.Errorf("expected no --loglevel arg, got %q", arg)
+		}
+		if val, ok := lastEnv(p.Command.Env, "PVTR_LOGLEVEL"); ok && val != "" {
+			t.Errorf("expected no PVTR_LOGLEVEL override when flag was not set, got %q", val)
 		}
 	})
 
 	for _, want := range []string{"debug", "error"} {
-		t.Run("forwards explicit --loglevel="+want, func(t *testing.T) {
+		t.Run("forwards explicit --loglevel="+want+" via PVTR_LOGLEVEL", func(t *testing.T) {
 			viper.Reset()
 			t.Cleanup(func() {
 				viper.Reset()
 				configload.BindBaseFlags(nil)
 			})
+			t.Setenv("PVTR_LOGLEVEL", "trace")
 			root := &cobra.Command{Use: "pvtr"}
 			SetBase(root)
 			if err := root.PersistentFlags().Parse([]string{"--loglevel=" + want}); err != nil {
@@ -144,18 +160,22 @@ func TestQueueCmd_LogLevelForwarding(t *testing.T) {
 
 			p := &PluginPkg{Path: "/bin/true", ServiceTarget: "svc"}
 			p.queueCmd()
-			if arg, ok := hasLogLevelArg(p.Command.Args); !ok || arg != "--loglevel="+want {
-				t.Errorf("expected --loglevel=%s in args %v, got (%q, %v)", want, p.Command.Args, arg, ok)
+			if arg, ok := hasLogLevelArg(p.Command.Args); ok {
+				t.Errorf("expected no --loglevel CLI arg, got %q", arg)
+			}
+			if val, ok := lastEnv(p.Command.Env, "PVTR_LOGLEVEL"); !ok || val != want {
+				t.Errorf("expected last PVTR_LOGLEVEL=%s in env, got (%q, %v)", want, val, ok)
 			}
 		})
 	}
 
-	t.Run("omits --loglevel when explicitly passed empty", func(t *testing.T) {
+	t.Run("omits PVTR_LOGLEVEL override when explicitly passed empty", func(t *testing.T) {
 		viper.Reset()
 		t.Cleanup(func() {
 			viper.Reset()
 			configload.BindBaseFlags(nil)
 		})
+		t.Setenv("PVTR_LOGLEVEL", "")
 		root := &cobra.Command{Use: "pvtr"}
 		SetBase(root)
 		if err := root.PersistentFlags().Parse([]string{"--loglevel="}); err != nil {
@@ -167,16 +187,20 @@ func TestQueueCmd_LogLevelForwarding(t *testing.T) {
 		if arg, ok := hasLogLevelArg(p.Command.Args); ok {
 			t.Errorf("expected no --loglevel arg for empty value, got %q", arg)
 		}
+		if val, ok := lastEnv(p.Command.Env, "PVTR_LOGLEVEL"); ok && val != "" {
+			t.Errorf("expected no PVTR_LOGLEVEL override for empty value, got %q", val)
+		}
 	})
 
-	t.Run("trims whitespace and forwards --loglevel through Cobra subcommand", func(t *testing.T) {
+	t.Run("trims whitespace and forwards --loglevel via PVTR_LOGLEVEL through Cobra subcommand", func(t *testing.T) {
 		viper.Reset()
 		t.Cleanup(func() {
 			viper.Reset()
 			configload.BindBaseFlags(nil)
 		})
+		t.Setenv("PVTR_LOGLEVEL", "trace")
 
-		var gotArgs []string
+		var gotArgs, gotEnv []string
 		root := &cobra.Command{Use: "pvtr"}
 		SetBase(root)
 		runCmd := &cobra.Command{
@@ -185,6 +209,7 @@ func TestQueueCmd_LogLevelForwarding(t *testing.T) {
 				p := &PluginPkg{Path: "/bin/true", ServiceTarget: "svc"}
 				p.queueCmd()
 				gotArgs = p.Command.Args
+				gotEnv = p.Command.Env
 			},
 		}
 		SetRunFlags(runCmd)
@@ -193,8 +218,11 @@ func TestQueueCmd_LogLevelForwarding(t *testing.T) {
 		if err := root.Execute(); err != nil {
 			t.Fatalf("Execute: %v", err)
 		}
-		if arg, ok := hasLogLevelArg(gotArgs); !ok || arg != "--loglevel=debug" {
-			t.Errorf("expected trimmed --loglevel=debug in subcommand args %v, got (%q, %v)", gotArgs, arg, ok)
+		if arg, ok := hasLogLevelArg(gotArgs); ok {
+			t.Errorf("expected no --loglevel CLI arg in subcommand args, got %q", arg)
+		}
+		if val, ok := lastEnv(gotEnv, "PVTR_LOGLEVEL"); !ok || val != "debug" {
+			t.Errorf("expected trimmed PVTR_LOGLEVEL=debug in env, got (%q, %v)", val, ok)
 		}
 	})
 }

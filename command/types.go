@@ -292,15 +292,6 @@ func (p *PluginPkg) queueCmd() {
 		fmt.Sprintf("--config=%s", viper.GetString("config")),
 		fmt.Sprintf("--service=%s", p.ServiceTarget),
 	)
-	// Forward --loglevel only when explicitly set on the CLI; otherwise let the
-	// plugin apply PVTR_LOGLEVEL (inherited via os.Environ) or per-target /
-	// top-level loglevel from config.yml instead of clobbering them with the
-	// harness default.
-	if lvl, ok := configload.ChangedFlagValue("loglevel"); ok {
-		if lvl = strings.TrimSpace(lvl); lvl != "" {
-			cmd.Args = append(cmd.Args, fmt.Sprintf("--loglevel=%s", lvl))
-		}
-	}
 	// Harness-resolved values go to the plugin through the environment (viper
 	// maps each key to PVTR_<KEY>), not as flags: a plugin built on an older SDK
 	// fails on a flag it does not register but simply ignores an env var.
@@ -314,6 +305,15 @@ func (p *PluginPkg) queueCmd() {
 		"PVTR_WRITE="+strconv.FormatBool(viper.GetBool("write")),
 		"PVTR_INCLUDE_PAYLOAD="+strconv.FormatBool(viper.GetBool("include-payload")),
 	)
+	// Forward an explicitly passed --loglevel flag as PVTR_LOGLEVEL rather than
+	// --loglevel: older pvtr releases always pass --loglevel=<default>, so
+	// plugin subprocesses ignore forwarded --loglevel flags as top-tier
+	// overrides and honor PVTR_LOGLEVEL instead.
+	if lvl, ok := configload.ChangedFlagValue("loglevel"); ok {
+		if lvl = strings.TrimSpace(lvl); lvl != "" {
+			cmd.Env = append(cmd.Env, "PVTR_LOGLEVEL="+lvl)
+		}
+	}
 	p.Command = cmd
 }
 

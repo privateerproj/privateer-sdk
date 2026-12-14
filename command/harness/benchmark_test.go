@@ -392,40 +392,50 @@ func TestBenchmarkCmd_RequireSignedRefusesUninstalledBinary(t *testing.T) {
 	}
 }
 
-func TestBenchmarkPluginArgs_LogLevelForwarding(t *testing.T) {
-	t.Run("omits --loglevel when not explicitly set", func(t *testing.T) {
+func TestBenchmarkPluginCmd_LogLevelForwarding(t *testing.T) {
+	t.Run("omits --loglevel arg and env override when not explicitly set", func(t *testing.T) {
 		viper.Reset()
 		t.Cleanup(func() {
 			viper.Reset()
 			configload.BindBaseFlags(nil)
 		})
+		t.Setenv("PVTR_LOGLEVEL", "")
 		root := &cobra.Command{Use: "pvtr"}
 		command.SetBase(root)
 		if err := root.PersistentFlags().Parse(nil); err != nil {
 			t.Fatal(err)
 		}
-		args := benchmarkPluginArgs("svc", "/tmp/out")
-		for _, a := range args {
+		cmd := benchmarkPluginCmd("/bin/true", "svc", "/tmp/out", false)
+		for _, a := range cmd.Args {
 			if strings.HasPrefix(a, "--loglevel=") {
-				t.Errorf("expected no --loglevel arg when flag was not set, got %q", a)
+				t.Errorf("expected no --loglevel arg, got %q", a)
 			}
+		}
+		if slices.Contains(cmd.Env, "PVTR_LOGLEVEL=error") {
+			t.Errorf("expected no default PVTR_LOGLEVEL override in env %v", cmd.Env)
 		}
 	})
 
-	t.Run("forwards trimmed explicit --loglevel", func(t *testing.T) {
+	t.Run("forwards trimmed explicit --loglevel via PVTR_LOGLEVEL", func(t *testing.T) {
 		viper.Reset()
 		t.Cleanup(func() {
 			viper.Reset()
 			configload.BindBaseFlags(nil)
 		})
+		t.Setenv("PVTR_LOGLEVEL", "trace")
 		root := &cobra.Command{Use: "pvtr"}
 		command.SetBase(root)
 		if err := root.PersistentFlags().Parse([]string{"--loglevel", " debug "}); err != nil {
 			t.Fatal(err)
 		}
-		args := benchmarkPluginArgs("svc", "/tmp/out")
-		if !slices.Contains(args, "--loglevel=debug") {
-			t.Errorf("expected --loglevel=debug in args %v", args)
+		cmd := benchmarkPluginCmd("/bin/true", "svc", "/tmp/out", false)
+		for _, a := range cmd.Args {
+			if strings.HasPrefix(a, "--loglevel=") {
+				t.Errorf("expected no --loglevel CLI arg, got %q", a)
+			}
+		}
+		if !slices.Contains(cmd.Env, "PVTR_LOGLEVEL=debug") {
+			t.Errorf("expected PVTR_LOGLEVEL=debug in env %v", cmd.Env)
 		}
 	})
 }

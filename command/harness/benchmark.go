@@ -180,20 +180,29 @@ func isPluginSource(dir string) bool {
 	return false
 }
 
-// benchmarkPluginArgs builds the plugin subprocess flags for pvtr benchmark,
-// forwarding --loglevel only when explicitly passed on the CLI.
-func benchmarkPluginArgs(service, writeDir string) []string {
-	args := []string{
+// benchmarkPluginCmd builds the plugin subprocess for pvtr benchmark,
+// forwarding an explicitly passed --loglevel via PVTR_LOGLEVEL rather than as
+// a CLI flag so plugins launched by older pvtr releases keep per-target config.
+func benchmarkPluginCmd(binPath, service, writeDir string, payloadOnly bool) *exec.Cmd {
+	cmd := exec.Command(binPath,
 		fmt.Sprintf("--config=%s", viper.GetString("config")),
 		fmt.Sprintf("--service=%s", service),
 		fmt.Sprintf("--write-directory=%s", writeDir),
+	)
+	// Deliberately env, not a flag: viper's AutomaticEnv maps these to the
+	// benchmark / benchmark-payload-only config keys, so they follow normal
+	// precedence without adding harness-only instrumentation to the flag set in
+	// base.go — which every plugin would then advertise in its --help.
+	cmd.Env = append(os.Environ(), "PVTR_BENCHMARK=true")
+	if payloadOnly {
+		cmd.Env = append(cmd.Env, "PVTR_BENCHMARK_PAYLOAD_ONLY=true")
 	}
 	if lvl, ok := configload.ChangedFlagValue("loglevel"); ok {
 		if lvl = strings.TrimSpace(lvl); lvl != "" {
-			args = append(args, fmt.Sprintf("--loglevel=%s", lvl))
+			cmd.Env = append(cmd.Env, "PVTR_LOGLEVEL="+lvl)
 		}
 	}
-	return args
+	return cmd
 }
 
 // runBenchmark executes the plugin once in benchmark mode and returns the
@@ -207,15 +216,7 @@ func runBenchmark(binPath, service, writeDir string, payloadOnly bool) (*plugink
 		return nil, InternalError, fmt.Errorf("clearing previous benchmark report %s: %w", reportPath, err)
 	}
 
-	pluginCmd := exec.Command(binPath, benchmarkPluginArgs(service, writeDir)...)
-	// Deliberately env, not a flag: viper's AutomaticEnv maps these to the
-	// benchmark / benchmark-payload-only config keys, so they follow normal
-	// precedence without adding harness-only instrumentation to the flag set in
-	// base.go — which every plugin would then advertise in its --help.
-	pluginCmd.Env = append(os.Environ(), "PVTR_BENCHMARK=true")
-	if payloadOnly {
-		pluginCmd.Env = append(pluginCmd.Env, "PVTR_BENCHMARK_PAYLOAD_ONLY=true")
-	}
+	pluginCmd := benchmarkPluginCmd(binPath, service, writeDir, payloadOnly)
 
 	logger := hclog.New(&hclog.LoggerOptions{
 		Name:   "benchmark",

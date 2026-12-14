@@ -191,13 +191,27 @@ func NewConfig(requiredVars []string) Config {
 	return config
 }
 
+// pluginMagicCookieKey is the handshake env var go-plugin sets when a harness
+// (pvtr) launches a plugin subprocess (mirrors shared.GetHandshakeConfig).
+// Declared here rather than importing shared to keep go-plugin/gRPC out of
+// package config's dependency closure.
+const pluginMagicCookieKey = "PVTR_MAGIC_COOKIE_KEY"
+
 // resolveLogLevel resolves loglevel following documented precedence:
 // explicit --loglevel flag > PVTR_LOGLEVEL env var > target-level config >
 // top-level config / flag default > "Error".
+//
+// Inside a go-plugin subprocess (PVTR_MAGIC_COOKIE_KEY set), the --loglevel
+// flag is not treated as a top-tier override: older pvtr releases always
+// forward --loglevel=<default> (usually "error"), which would otherwise shadow
+// per-target loglevel in config.yml. Newer pvtr releases pass an explicit
+// --loglevel flag as PVTR_LOGLEVEL in the subprocess environment instead.
 func resolveLogLevel(svcKey, serviceName string) string {
-	if lvl, ok := configload.ChangedFlagValue("loglevel"); ok {
-		if lvl = strings.TrimSpace(lvl); lvl != "" {
-			return lvl
+	if os.Getenv(pluginMagicCookieKey) == "" {
+		if lvl, ok := configload.ChangedFlagValue("loglevel"); ok {
+			if lvl = strings.TrimSpace(lvl); lvl != "" {
+				return lvl
+			}
 		}
 	}
 	if lvl := strings.TrimSpace(os.Getenv("PVTR_LOGLEVEL")); lvl != "" {
