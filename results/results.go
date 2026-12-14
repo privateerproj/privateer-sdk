@@ -39,13 +39,19 @@ func Order() []string {
 
 // Report summarizes the results under one directory. Its JSON field names are
 // a stable output contract.
+//
+// Counts, here and on Target and Suite, counts findings by result. That is one
+// for each control, plus one for each suite or target whose own result no
+// control shows: a suite that failed before evaluating or was left corrupted,
+// and a target whose results could not be read. So the total can exceed the
+// number of controls.
 type Report struct {
 	Directory string         `json:"directory"`
 	Targets   []Target       `json:"targets"`
 	Counts    map[string]int `json:"counts"`
 }
 
-// Count is the number of controls with any of the given results.
+// Count is the number of findings with any of the given results.
 func (r Report) Count(results ...string) int {
 	n := 0
 	for _, result := range results {
@@ -69,9 +75,7 @@ type Target struct {
 	Note string `json:"note,omitempty"`
 }
 
-// Suite summarizes the evaluation of one catalog. Counts counts its controls,
-// plus the suite itself once when its own result is worse than any of theirs,
-// as when it failed before evaluating any.
+// Suite summarizes the evaluation of one catalog.
 type Suite struct {
 	Name    string `json:"name"`
 	Catalog string `json:"catalog,omitempty"`
@@ -108,9 +112,9 @@ type Assessment struct {
 //
 // A target whose results cannot be summarized is listed with a Note and counted
 // once as Unknown: one with a log but no result file, because the plugin failed
-// before writing, or one with a SARIF file, which has no control results. A
-// result file that cannot be parsed is listed the same way and also returned as
-// an error, alongside a report of every other target.
+// before writing, or one with a SARIF file, which has no control results. One
+// whose files cannot be accessed or parsed is listed the same way and also
+// returned as an error, alongside a report of every other target.
 //
 // dir is expected to hold the results of a single run. A directory reused
 // between runs can still hold an earlier run's file for a target that wrote
@@ -132,21 +136,11 @@ func Summarize(dir, target string) (Report, error) {
 		if !entry.IsDir() || (target != "" && !strings.EqualFold(name, target)) {
 			continue
 		}
-		file, err := newestFile(filepath.Join(dir, name), name)
+		summary, found, err := summarizeTarget(filepath.Join(dir, name), name)
 		if err != nil {
-			return report, err
+			broken = append(broken, err)
 		}
-		var summary Target
-		switch {
-		case file != "":
-			summary, err = summarizeFile(name, file)
-			if err != nil {
-				broken = append(broken, err)
-				summary = unread(name, file, err.Error())
-			}
-		case hasLog(filepath.Join(dir, name), name):
-			summary = unread(name, "", "the run logged this target but wrote no results; see its log")
-		default:
+		if !found {
 			continue
 		}
 		report.Targets = append(report.Targets, summary)
@@ -164,6 +158,31 @@ func Summarize(dir, target string) (Report, error) {
 	return report, errors.Join(broken...)
 }
 
+// summarizeTarget summarizes the target whose directory is dir. found is false
+// when the run left nothing for it. A target that cannot be read is found, as
+// Unknown, and its error returned, so that the other targets are still read.
+func summarizeTarget(dir, name string) (summary Target, found bool, err error) {
+	file, err := newestFile(dir, name)
+	if err != nil {
+		return unread(name, "", err.Error()), true, err
+	}
+	if file != "" {
+		summary, err = summarizeFile(name, file)
+		if err != nil {
+			return unread(name, file, err.Error()), true, err
+		}
+		return summary, true, nil
+	}
+	logged, err := hasLog(dir, name)
+	if err != nil {
+		return unread(name, "", err.Error()), true, err
+	}
+	if logged {
+		return unread(name, "", "the run logged this target but wrote no results; see its log"), true, nil
+	}
+	return Target{}, false, nil
+}
+
 // unread is a target whose results are not known. It is counted, so that a
 // caller gating on the counts does not pass it.
 func unread(target, file, note string) Target {
@@ -176,9 +195,15 @@ func unread(target, file, note string) Target {
 
 // hasLog reports whether a run started the target: a plugin opens
 // <target>.log before it evaluates.
-func hasLog(dir, target string) bool {
+func hasLog(dir, target string) (bool, error) {
 	info, err := os.Stat(filepath.Join(dir, target+".log"))
-	return err == nil && !info.IsDir()
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading results: %w", err)
+	}
+	return !info.IsDir(), nil
 }
 
 // newestFile returns the most recently written result file for target, since
@@ -270,19 +295,14 @@ func summarizeFile(target, path string) (Target, error) {
 
 	summary.Plugin = file.PluginName
 	summary.PluginVersion = file.PluginVersion
-	corrupted := false
 	for _, raw := range file.Suites {
 		suite := summarizeSuite(raw)
 		for result, n := range suite.Counts {
 			summary.Counts[result] += n
 		}
-		corrupted = corrupted || suite.Corrupted
 		summary.Suites = append(summary.Suites, suite)
 	}
 	summary.Result = overall(summary.Counts)
-	if corrupted {
-		summary.Result = gemara.Failed.String()
-	}
 	return summary, nil
 }
 
@@ -343,10 +363,15 @@ func summarizeSuite(raw rawSuite) Suite {
 		suite.Counts[control.Result]++
 		suite.Controls = append(suite.Controls, control)
 	}
-	// A suite that failed before evaluating has no control to show for it, yet
-	// the plugin fails the run on the suite's result.
-	if suite.Result != gemara.NotRun.String() && rank(suite.Result) < rank(overall(suite.Counts)) {
-		suite.Counts[suite.Result]++
+	// A suite can fail the run without a control to show for it: it failed
+	// before evaluating, or could not undo a change although its controls
+	// passed. It is counted once, so that the counts do not pass it.
+	own := suite.Result
+	if suite.Corrupted {
+		own = gemara.Failed.String()
+	}
+	if own != gemara.NotRun.String() && rank(own) < rank(overall(suite.Counts)) {
+		suite.Counts[own]++
 	}
 	return suite
 }

@@ -193,6 +193,10 @@ func TestSummarize_FailedRevertIsNotAPass(t *testing.T) {
 			if target := report.Targets[0]; target.Result != "Failed" || !target.Suites[0].Corrupted {
 				t.Errorf("a corrupted target must not pass: %+v", target)
 			}
+			// Both controls passed, so only the suite can fail a gate on counts.
+			if report.Count("Failed") != 1 || report.Count("Passed") != 2 {
+				t.Errorf("counts = %v", report.Counts)
+			}
 		})
 	}
 }
@@ -311,5 +315,32 @@ func TestOrderIsACopy(t *testing.T) {
 	order[0] = "changed"
 	if results.Order()[0] != "Failed" {
 		t.Error("Order must not expose the package's slice")
+	}
+}
+
+// A target whose files cannot be accessed must not drop the ones after it. A
+// link to itself fails to stat on every system that has links.
+func TestSummarize_AccessErrorKeepsLaterTargets(t *testing.T) {
+	for _, file := range []string{"a.yaml", "a.log"} {
+		t.Run(file, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(dir, "a"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(dir, "a", file)
+			if err := os.Symlink(link, link); err != nil {
+				t.Skipf("cannot create a symlink here: %v", err)
+			}
+			write(t, dir, "b", "b.yaml", "evaluation-suites:\n- result: Passed\n  control-evaluations:\n    evaluations: [{name: C, result: Passed}]\n")
+
+			report, err := results.Summarize(dir, "")
+
+			if err == nil || !strings.Contains(err.Error(), file) {
+				t.Errorf("err = %v, want %s named", err, file)
+			}
+			if len(report.Targets) != 2 || report.Targets[0].Result != "Unknown" || report.Targets[1].Result != "Passed" {
+				t.Errorf("targets = %+v", report.Targets)
+			}
+		})
 	}
 }
