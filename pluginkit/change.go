@@ -286,7 +286,10 @@ func (c *Change) revert(data interface{}) {
 	}
 	err := c.precheck()
 	if err != nil {
+		// The change is applied and will stay applied, so the target is not as
+		// it was found.
 		c.Error = err
+		c.CorruptedState = true
 		return
 	}
 	err = c.revertFunc(data)

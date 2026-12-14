@@ -100,3 +100,27 @@ func TestChangeManager_RevertLeavesOtherNames(t *testing.T) {
 		t.Errorf("got %v, want %v", log, want)
 	}
 }
+
+// A change that is applied but can no longer be reverted, here because it has
+// no functions or carries an error, leaves the target modified.
+func TestChangeManager_AnAppliedChangeThatCannotRevertCorrupts(t *testing.T) {
+	var log []string
+	failed := recordingChange("failed", &log, nil)
+	failed.Applied, failed.Error = true, errors.New("set by the plugin")
+
+	for name, change := range map[string]Change{
+		"no functions":     {TargetName: "target", Description: "bare", Applied: true},
+		"carries an error": failed,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cm := &ChangeManager{}
+			cm.AddChange("c", change)
+
+			cm.RevertAll()
+
+			if !cm.CorruptedState {
+				t.Error("want the target marked corrupted")
+			}
+		})
+	}
+}
