@@ -43,11 +43,19 @@ type ChangeManager struct {
 	logger hclog.Logger
 	// warned holds the warnings already logged, so each is logged once.
 	warned map[string]bool
-	// applied names the changes Apply applied, in the order it applied them,
-	// so RevertAll can undo the latest first.
-	applied []string
+	// applied holds the changes Apply applied, in the order it applied them, so
+	// RevertAll can undo the latest first. It keeps the change itself, not only
+	// its name: AddChange can replace the entry in Changes while the earlier
+	// change is still applied to the target.
+	applied []appliedChange
 	// CorruptedState is true if any change has failed to apply or revert, indicating that the system may be in a bad state.
 	CorruptedState bool `yaml:"bad-state,omitempty"`
+}
+
+// appliedChange is a change Apply applied, under the name it had then.
+type appliedChange struct {
+	name   string
+	change *Change
 }
 
 // Change is a struct that contains the data and functions associated with a single change to a target resource.
@@ -115,7 +123,9 @@ func (cm *ChangeManager) permit() {
 	cm.Allowed = true
 }
 
-// AddChange adds a change to the change manager.
+// AddChange adds a change to the change manager, replacing any change of the
+// same name. A replaced change that was applied is still reverted by Revert and
+// RevertAll.
 func (cm *ChangeManager) AddChange(changeName string, change Change) {
 	if cm.Changes == nil {
 		cm.Changes = make(map[string]*Change)
@@ -156,7 +166,7 @@ func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput
 		cm.CorruptedState = true
 	}
 	if success && !wasApplied {
-		cm.applied = append(cm.applied, changeName)
+		cm.applied = append(cm.applied, appliedChange{name: changeName, change: change})
 	}
 	return success, target
 }
@@ -200,9 +210,15 @@ func stderrLogger() hclog.Logger {
 	})
 }
 
-// Revert reverts a specific change by name.
+// Revert reverts a specific change by name, including any earlier change of
+// that name that AddChange replaced after it was applied, the latest first.
 func (cm *ChangeManager) Revert(changeName string) {
 	cm.revert(cm.Changes[changeName])
+	for i := len(cm.applied) - 1; i >= 0; i-- {
+		if cm.applied[i].name == changeName {
+			cm.revert(cm.applied[i].change)
+		}
+	}
 }
 
 // RevertAll reverts every applied change, the most recently applied first,
@@ -211,7 +227,7 @@ func (cm *ChangeManager) Revert(changeName string) {
 // marked applied without Apply is reverted after those, in name order.
 func (cm *ChangeManager) RevertAll() {
 	for i := len(cm.applied) - 1; i >= 0; i-- {
-		cm.revert(cm.Changes[cm.applied[i]])
+		cm.revert(cm.applied[i].change)
 	}
 	cm.applied = nil
 	for _, name := range slices.Sorted(maps.Keys(cm.Changes)) {
