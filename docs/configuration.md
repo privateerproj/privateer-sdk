@@ -71,6 +71,12 @@ A plugin's settings are the `vars` of its target, on top of the top-level
 `PVTR_TARGETS_<TARGET>_VARS_<KEY>` for one, with the key in upper case and `-`
 and `.` written as `_`.
 
+Var names match without regard to case. Viper stores the keys of a config
+file in lower case, so a var written `apiToken` is kept as `apitoken`;
+`config.Config`'s getters and a plugin's required vars still find it as
+`apiToken`. A plugin that reads `Config.Vars` directly sees the lower case
+name.
+
 The type a value arrives as depends on where it was set. A YAML config gives
 `2` as an int, a JSON config as a float64, a TOML config as an int64, and a
 var set only in the environment gives the string `"2"`. Plugins read vars
