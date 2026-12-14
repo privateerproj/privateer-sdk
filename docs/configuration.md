@@ -38,6 +38,32 @@ targets:
     version: 1.4.0   # optional; omit for the latest installed version
 ```
 
+## Plugin keys
+
+These are read by a plugin serving itself (`config.NewConfig`), not by the
+harness. Keys marked *per target* can also be set on a target entry: a
+non-empty target value wins over the top-level one, and `invasive` is on when
+either enables it. `vars` merges the two instead (see
+[Plugin vars](#plugin-vars)).
+
+<!-- markdownlint-disable MD013 -->
+
+| Config key | Flag | Env var | Default | Purpose |
+| --- | --- | --- | --- | --- |
+| `write` | `--write` | `PVTR_WRITE` | `true` | Write result files. Disabling it does not disable log files. |
+| `output` | `-o`, `--output` | `PVTR_OUTPUT` | `yaml` | Result format: `yaml`, `json`, `sarif` or `gemara`. |
+| `include-payload` | `--include-payload` | `PVTR_INCLUDE_PAYLOAD` | `false` | Include the raw evaluated payload in the results (large; useful for tracing). |
+| `write-directory` | `-w`, `--write-directory` | `PVTR_WRITE_DIRECTORY` | `evaluation_results` | Directory for the run's logs and results, under a directory named for the target. |
+| `loglevel` | `-l`, `--loglevel` | `PVTR_LOGLEVEL` | `error` | `trace`, `debug`, `info`, `warn`, `error` or `off`. Per target. |
+| `invasive` | -- | `PVTR_INVASIVE` | `false` | Let assessment steps apply and revert changes to the target. Per target. |
+| `policy.catalogs` | -- | -- | -- | Control catalogs the target evaluates, in run order. Each entry is a full `<namespace>/<id>@<version>` coordinate, a bare `<namespace>/<id>` when the plugin declares one version of it, or a catalog id. Required for a target. Per target. |
+| `policy.applicability` | -- | -- | -- | Applicability values the target's requirements are matched against; a requirement listing none of them is not evaluated. Required for a target. Per target. |
+| `vars` | -- | `PVTR_VARS_<KEY>` | -- | Plugin settings. A target's `vars` override the top-level ones, and `PVTR_TARGETS_<TARGET>_VARS_<KEY>` overrides one target. See [Plugin vars](#plugin-vars). |
+
+<!-- markdownlint-enable MD013 -->
+
+The `ai_*` keys a plugin reads are listed in [AI-assisted assessments](ai-assist.md).
+
 ## Plugin vars
 
 A plugin's settings are the `vars` of its target, on top of the top-level
