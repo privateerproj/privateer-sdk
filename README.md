@@ -16,6 +16,8 @@ The website includes:
 - API reference and examples
 - Best practices and patterns
 
+To accept a known finding for a limited time, see [waivers](docs/waivers.md).
+
 ## Quick Start
 
 ### Installation
@@ -104,7 +106,8 @@ privateer-sdk/
 ├── config/         # Configuration management
 ├── pluginkit/      # Core plugin kit functionality
 ├── shared/         # Shared plugin interfaces
-└── utils/          # Utility functions
+├── utils/          # Utility functions
+└── waiver/         # Accepting known findings until a date
 ```
 
 ## Contributing
