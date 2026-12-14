@@ -104,7 +104,8 @@ other targets in the run still run. A stopped plugin cannot revert changes it
 applied, so with `invasive` on, check the target afterwards.
 
 `pvtr benchmark` uses the target's `timeout` too, and its own `--timeout`
-overrides it.
+overrides it. It exits the same way: `InternalError` when it stops the plugin,
+and `BadUsage` for a malformed timeout.
 
 ### Targeted runs
 

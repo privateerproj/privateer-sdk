@@ -265,6 +265,9 @@ func TestBenchmarkRunError(t *testing.T) {
 			if !tc.wantErr && err != nil {
 				t.Errorf("expected exit code %d to succeed, got: %v", tc.exitCode, err)
 			}
+			if tc.wantErr && ExitCode(err) != tc.exitCode {
+				t.Errorf("pvtr would exit %d, want the plugin's %d", ExitCode(err), tc.exitCode)
+			}
 		})
 	}
 }

@@ -144,6 +144,9 @@ func TestBenchmarkCmd_Timeout(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "did not finish within 1s") {
 		t.Fatalf("err = %v, want the timeout", err)
 	}
+	if code := ExitCode(err); code != shared.InternalError {
+		t.Errorf("pvtr would exit %d, want InternalError", code)
+	}
 	if took := time.Since(start); took > 15*time.Second {
 		t.Errorf("took %s", took)
 	}
@@ -201,19 +204,40 @@ func TestBenchmarkTimeout(t *testing.T) {
 	}
 }
 
-// A bad timeout fails the benchmark before the plugin starts.
+// A bad timeout fails the benchmark with BadUsage, as pvtr run does, before
+// the plugin starts.
 func TestBenchmarkCmd_BadTimeoutStartsNothing(t *testing.T) {
-	writeDir, pidFile := benchProcess(t, "report", "svc")
-	var out benchBufWriter
-	cmd := benchmarkCmd(func() Writer { return &out })
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-	cmd.SetArgs([]string{selfBinary(t), "--target", "svc", "--write-directory", writeDir, "--timeout", "forever"})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), `--timeout "forever" is not a duration`) {
-		t.Fatalf("err = %v", err)
-	}
-	if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
-		t.Errorf("the plugin started despite a bad timeout")
+	for _, tc := range []struct {
+		name, flag, config, err string
+	}{
+		{name: "the flag", flag: "forever", err: `--timeout "forever" is not a duration`},
+		{name: "the config", config: "soon", err: `bad timeout for target svc`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeDir, pidFile := benchProcess(t, "report", "svc")
+			args := []string{selfBinary(t), "--target", "svc", "--write-directory", writeDir}
+			if tc.flag != "" {
+				args = append(args, "--timeout", tc.flag)
+			}
+			if tc.config != "" {
+				viper.Set("targets.svc.timeout", tc.config)
+			}
+			var out benchBufWriter
+			cmd := benchmarkCmd(func() Writer { return &out })
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs(args)
+			err := cmd.Execute()
+			if err == nil || !strings.Contains(err.Error(), tc.err) {
+				t.Fatalf("err = %v", err)
+			}
+			if code := ExitCode(err); code != shared.BadUsage {
+				t.Errorf("pvtr would exit %d, want BadUsage", code)
+			}
+			if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
+				t.Errorf("the plugin started despite a bad timeout")
+			}
+		})
 	}
 }
 

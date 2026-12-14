@@ -68,7 +68,7 @@ func benchmarkCmd(writerFn func() Writer) *cobra.Command {
 			}
 			limit, err := benchmarkTimeout(timeout, cmd.Flags().Changed("timeout"), service)
 			if err != nil {
-				return err
+				return &ExitCodeError{Code: BadUsage, Err: err}
 			}
 			// Same gate as `pvtr run`: with require-signed-plugins on, only an
 			// installed, verified binary may be benchmarked, and the installed
@@ -86,6 +86,12 @@ func benchmarkCmd(writerFn func() Writer) *cobra.Command {
 
 			report, exitCode, err := runBenchmark(binPath, service, writeDir, payloadOnly, limit)
 			if err != nil {
+				// Keep the code the run ended with, such as InternalError
+				// for a plugin stopped at its timeout. A run that ended
+				// TestPass still failed to benchmark, so it exits 1.
+				if exitCode != TestPass {
+					return &ExitCodeError{Code: exitCode, Err: err}
+				}
 				return err
 			}
 
@@ -145,7 +151,7 @@ func benchmarkTimeout(flagValue string, flagSet bool, service string) (time.Dura
 func benchmarkRunError(exitCode int) error {
 	switch exitCode {
 	case InternalError, BadUsage:
-		return fmt.Errorf("plugin exited %d — benchmark may be incomplete", exitCode)
+		return &ExitCodeError{Code: exitCode, Err: fmt.Errorf("plugin exited %d — benchmark may be incomplete", exitCode)}
 	}
 	return nil
 }
