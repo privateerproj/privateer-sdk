@@ -335,5 +335,10 @@ func newClient(cmd *exec.Cmd, logger hclog.Logger) *hcplugin.Client {
 		// while still letting caller-supplied commands with nil Env inherit the
 		// host environment.
 		SkipHostEnv: cmd != nil && cmd.Env != nil,
+		// Plugins ignore SIGINT (go-plugin's server eats interrupts), so a
+		// harness that stops on a signal must kill them itself. Managed lets
+		// it do that with hcplugin.CleanupClients before it exits; without
+		// it the plugin keeps running after the harness is gone.
+		Managed: true,
 	})
 }

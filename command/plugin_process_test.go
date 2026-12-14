@@ -14,6 +14,7 @@ import (
 
 	"github.com/gemaraproj/go-gemara"
 	hclog "github.com/hashicorp/go-hclog"
+	hcplugin "github.com/hashicorp/go-plugin"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 
@@ -48,6 +49,9 @@ const (
 	// is applied and removes when it is reverted. Applying it also creates
 	// the file with an ".applied" suffix, which the revert leaves.
 	changeFileEnv = "SDK_TEST_PLUGIN_CHANGE_FILE"
+	// rawBusyEnv makes the raw plugin's Start create the file it names and
+	// then stay busy for rawBusyFor, like a long evaluation.
+	rawBusyEnv = "SDK_TEST_PLUGIN_BUSY_FILE"
 
 	// processPlugin is a plugin built with pluginkit, like a real one.
 	processPlugin = "pluginkit"
@@ -211,12 +215,22 @@ func fileChange() *pluginkit.ChangeManager {
 type rawStart struct{}
 
 func (rawStart) Start() (int, error) {
+	if path := os.Getenv(rawBusyEnv); path != "" {
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			return InternalError, err
+		}
+		time.Sleep(rawBusyFor)
+	}
 	code, _ := strconv.Atoi(os.Getenv(rawCodeEnv))
 	if msg := os.Getenv(rawErrEnv); msg != "" {
 		return code, errors.New(msg)
 	}
 	return code, nil
 }
+
+// rawBusyFor is how long a busy raw plugin stays in Start. A test that
+// stops the plugin waits far less than this for Run to return.
+const rawBusyFor = time.Minute
 
 // processTarget is one target of a run: the plugin that serves it and the
 // vars its config gives it.
@@ -412,6 +426,42 @@ func TestRun_PluginProcessPanicRevertsChange(t *testing.T) {
 	}
 	if _, err := os.Stat(changeFile); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the change is still on the target after the plugin crashed (stat: %v)", err)
+	}
+}
+
+// Plugins ignore SIGINT, so a harness stops them on Ctrl-C with
+// hcplugin.CleanupClients. That only reaches the clients Run made managed:
+// a plugin busy in Start must be killed, and Run must return, well before
+// the plugin would have finished on its own.
+func TestRun_PluginProcessStoppedByCleanupClients(t *testing.T) {
+	busy := filepath.Join(t.TempDir(), "busy")
+	r := newProcessRun(t, processTarget{name: "svc", mode: rawPlugin, env: []string{rawBusyEnv + "=" + busy}})
+
+	done := make(chan int, 1)
+	go func() { done <- r.run() }()
+
+	deadline := time.Now().Add(barrierTimeout)
+	for {
+		if _, err := os.Stat(busy); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the plugin never entered Start; log:\n%s", r.log.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	hcplugin.CleanupClients()
+	select {
+	case code := <-done:
+		if code != InternalError {
+			t.Errorf("exit = %d, want InternalError for a plugin killed in Start; log:\n%s", code, r.log.String())
+		}
+		if r.pkgs[0].Successful {
+			t.Error("a plugin killed in Start was marked successful")
+		}
+	case <-time.After(rawBusyFor / 3):
+		t.Fatal("Run still waits on a plugin after hcplugin.CleanupClients: the plugin was not killed")
 	}
 }
 
