@@ -57,6 +57,9 @@ type Finding struct {
 	// Waivers are the IDs of the waivers that cover the finding, in full or in
 	// part.
 	Waivers []string `json:"waivers,omitempty"`
+	// Uncovered lists the failing requirements that no live waiver covers, when
+	// the finding is not waived.
+	Uncovered []string `json:"uncovered,omitempty"`
 }
 
 // Outcome is a report with the waivers applied. Its JSON field names are a
@@ -97,7 +100,7 @@ func Apply(report results.Report, file File, opts Options) (Outcome, error) {
 					Target: target.Target, Catalog: suite.Catalog, Control: control.ID,
 					Name: control.Name, Result: control.Result, Message: control.Message,
 				}
-				finding.State, finding.Waivers = classify(finding, file.Waivers, opts.Now)
+				classify(&finding, failingRequirements(control, failing), file.Waivers, opts.Now)
 				outcome.add(finding)
 			}
 		}
@@ -117,21 +120,65 @@ func (o *Outcome) add(finding Finding) {
 	o.Findings = append(o.Findings, finding)
 }
 
-// classify decides what the waivers do for a finding. A live waiver outranks an
-// expired one for the same control.
-func classify(finding Finding, waivers []Waiver, now time.Time) (State, []string) {
-	var expired []string
+// failingRequirements lists the control's requirements whose result needs a
+// waiver.
+func failingRequirements(control results.Control, failing []string) []string {
+	var out []string
+	for _, a := range control.Assessments {
+		if slices.Contains(failing, a.Result) && !slices.Contains(out, a.Requirement) {
+			out = append(out, a.Requirement)
+		}
+	}
+	return out
+}
+
+// classify decides what the waivers do for a finding, whose failing
+// requirements are given. A waiver without a requirement accepts the whole
+// control. Waivers naming requirements accept it only when between them they
+// cover every failing one. What no live waiver accepts but expired ones would
+// have is expired, so the report says why it started to fail.
+func classify(finding *Finding, requirements []string, waivers []Waiver, now time.Time) {
+	var live, expired []Waiver
 	for _, w := range waivers {
-		if w.Requirement != "" || !w.AppliesTo(finding.Target, finding.Catalog, finding.Control) {
+		if !w.AppliesTo(finding.Target, finding.Catalog, finding.Control) {
 			continue
 		}
-		if !w.Expired(now) {
-			return Waived, []string{w.ID}
+		if w.Expired(now) {
+			expired = append(expired, w)
+		} else {
+			live = append(live, w)
 		}
-		expired = append(expired, w.ID)
 	}
-	if len(expired) > 0 {
-		return Expired, expired
+	accepted, ids, uncovered := cover(requirements, live)
+	if accepted {
+		finding.State, finding.Waivers = Waived, ids
+		return
 	}
-	return Unwaived, nil
+	finding.Uncovered = uncovered
+	if once, allIDs, _ := cover(requirements, append(slices.Clone(live), expired...)); once {
+		finding.State, finding.Waivers = Expired, allIDs
+		return
+	}
+	finding.State, finding.Waivers = Unwaived, ids
+}
+
+// cover reports whether waivers accept a control with these failing
+// requirements, which waivers take part, and which requirements are left.
+func cover(requirements []string, waivers []Waiver) (accepted bool, ids, uncovered []string) {
+	for _, w := range waivers {
+		if w.Requirement == "" {
+			return true, []string{w.ID}, nil
+		}
+	}
+	for _, requirement := range requirements {
+		i := slices.IndexFunc(waivers, func(w Waiver) bool { return w.Requirement == requirement })
+		if i < 0 {
+			uncovered = append(uncovered, requirement)
+		} else if !slices.Contains(ids, waivers[i].ID) {
+			ids = append(ids, waivers[i].ID)
+		}
+	}
+	// A control with no failing requirement has nothing a requirement waiver
+	// can accept.
+	return len(requirements) > 0 && len(uncovered) == 0, ids, uncovered
 }
