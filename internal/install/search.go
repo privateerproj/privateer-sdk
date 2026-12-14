@@ -73,7 +73,9 @@ func search(ctx context.Context, w io.Writer, hub pluginBrowser, hubURL string, 
 		}
 		return nil
 	}
-	writeSearchResults(w, results, scan, terms, opts.SignedOnly, hubURL)
+	if err := writeSearchResults(w, results, scan, terms, opts.SignedOnly, hubURL); err != nil {
+		return fmt.Errorf("writing search results: %w", err)
+	}
 	return nil
 }
 
@@ -190,7 +192,11 @@ func searchRank(namespace, pluginID string, terms []string) (rank int, ok bool) 
 
 // writeSearchResults prints the matches as tab-separated columns (the
 // harness writer aligns them) and a summary.
-func writeSearchResults(w io.Writer, results []SearchResult, scan searchScan, terms []string, signedOnly bool, hubURL string) {
+func writeSearchResults(w io.Writer, results []SearchResult, scan searchScan, terms []string, signedOnly bool, hubURL string) error {
+	write := func(format string, args ...any) error {
+		_, err := fmt.Fprintf(w, format, args...)
+		return err
+	}
 	what := "plugins"
 	if signedOnly {
 		what = "signed plugins"
@@ -201,9 +207,13 @@ func writeSearchResults(w io.Writer, results []SearchResult, scan searchScan, te
 	}
 
 	if len(results) == 0 {
-		_, _ = fmt.Fprintf(w, "No %s%s on %s (%d listed).\n", what, query, hubURL, scan.Listed)
+		if err := write("No %s%s on %s (%d listed).\n", what, query, hubURL, scan.Listed); err != nil {
+			return err
+		}
 	} else {
-		_, _ = fmt.Fprintln(w, "PLUGIN\tLATEST\tSIGNED\tINSTALLED")
+		if err := write("PLUGIN\tLATEST\tSIGNED\tINSTALLED\n"); err != nil {
+			return err
+		}
 		for _, r := range results {
 			latest := r.LatestVersion
 			if latest == "" {
@@ -217,16 +227,26 @@ func writeSearchResults(w io.Writer, results []SearchResult, scan searchScan, te
 			if len(r.Installed) > 0 {
 				installed = strings.Join(r.Installed, ", ")
 			}
-			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Coordinate, latest, signed, installed)
+			if err := write("%s\t%s\t%s\t%s\n", r.Coordinate, latest, signed, installed); err != nil {
+				return err
+			}
 		}
-		_, _ = fmt.Fprintln(w)
-		_, _ = fmt.Fprintf(w, "%d of %d %s on %s%s.\n", len(results), scan.Listed, what, hubURL, query)
-		_, _ = fmt.Fprintln(w, "Install one with: pvtr install <plugin>. See its releases and signer with: pvtr info <plugin>.")
+		if err := write("\n%d of %d %s on %s%s.\n", len(results), scan.Listed, what, hubURL, query); err != nil {
+			return err
+		}
+		if err := write("Install one with: pvtr install <plugin>. See its releases and signer with: pvtr info <plugin>.\n"); err != nil {
+			return err
+		}
 	}
 	if scan.BadVersions > 0 {
-		_, _ = fmt.Fprintf(w, "%d matching plugins have a latest version that is not valid semver; it is not shown.\n", scan.BadVersions)
+		if err := write("%d matching plugins have a latest version that is not valid semver; it is not shown.\n", scan.BadVersions); err != nil {
+			return err
+		}
 	}
 	if scan.Skipped > 0 {
-		_, _ = fmt.Fprintf(w, "%d hub entries were skipped because their names are not valid plugin coordinates.\n", scan.Skipped)
+		if err := write("%d hub entries were skipped because their names are not valid plugin coordinates.\n", scan.Skipped); err != nil {
+			return err
+		}
 	}
+	return nil
 }

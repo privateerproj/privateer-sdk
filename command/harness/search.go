@@ -24,9 +24,14 @@ func searchCmd(writerFn func() Writer) *cobra.Command {
 			"  pvtr search openssf repo\n" +
 			"  pvtr search --signed --json",
 		SilenceUsage: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (err error) {
 			w := writerFn()
-			defer func() { _ = w.Flush() }()
+			defer func() {
+				flushErr := w.Flush()
+				if err == nil {
+					err = flushErr
+				}
+			}()
 			opts.Terms = args
 			return install.Search(cmd.Context(), w, opts)
 		},

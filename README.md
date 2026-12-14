@@ -42,6 +42,8 @@ See the [plugin development guide](https://privateerproj.com/developer-reference
 
 Plugin binaries created with `command.NewPluginCommands` provide a `version` command. Use `version --verbose` for build details; either form returns an error if its output cannot be written.
 
+The SDK's `pvtr search` command returns an error if writing or flushing its results fails. If the search itself fails, it still attempts to flush and returns the search error.
+
 ## API Reference
 
 - **[pkg.go.dev Documentation](https://pkg.go.dev/github.com/privateerproj/privateer-sdk)** - Complete API reference
