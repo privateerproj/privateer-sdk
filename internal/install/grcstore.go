@@ -62,6 +62,10 @@ func FromStore(ctx context.Context, w io.Writer, arg string) error {
 // The hub client is passed in (rather than created fresh) so discovery uses
 // the same authenticated client as the plugin-detail lookup above — one
 // client for both hub calls.
+type indexVerifier interface {
+	Index(ctx context.Context, fetched *oci.FetchedIndex, policy verify.IdentityPolicy) (*verify.VerifiedPlugin, error)
+}
+
 func pullVerifyInstall(ctx context.Context, w io.Writer, hub *oci.Client, detail *oci.PluginDetail, release *oci.PluginRelease) error {
 	// The install path is built from the hub's answer, so check the namespace
 	// it returned as well as the one the user typed.
@@ -74,6 +78,19 @@ func pullVerifyInstall(ctx context.Context, w io.Writer, hub *oci.Client, detail
 	if err != nil {
 		return err
 	}
+
+	verifier, err := verify.NewVerifier()
+	if err != nil {
+		return fmt.Errorf("initializing verifier: %w", err)
+	}
+	return verifyAndInstall(ctx, w, hub, detail, release, fetchedIndex, verifier)
+}
+
+func verifyAndInstall(ctx context.Context, w io.Writer, hub *oci.Client, detail *oci.PluginDetail, release *oci.PluginRelease, fetchedIndex *oci.FetchedIndex, verifier indexVerifier) error {
+	if err := checkReservedNamespace(detail.Namespace); err != nil {
+		return err
+	}
+	coordinate := detail.Coordinate()
 
 	// Cross-check the pulled index digest against the hub-recorded digest.
 	if release.IndexDigest != "" {
@@ -112,10 +129,6 @@ func pullVerifyInstall(ctx context.Context, w io.Writer, hub *oci.Client, detail
 	}
 	policy := verify.IdentityPolicy{PinnedIdentity: pin}
 
-	verifier, err := verify.NewVerifier()
-	if err != nil {
-		return fmt.Errorf("initializing verifier: %w", err)
-	}
 	verified, err := verifier.Index(ctx, fetchedIndex, policy)
 	if err != nil {
 		// Fail closed: surface the coordinate, never degrade to an unverified
@@ -153,8 +166,9 @@ func pullVerifyInstall(ctx context.Context, w io.Writer, hub *oci.Client, detail
 	// The signed config says which catalogs the plugin evaluates; cache them so
 	// `pvtr run` can load them offline. Nothing here executes the binary. The
 	// plugin's verifier is reused, so the trust root is parsed once.
+	catVerifier, _ := verifier.(*verify.Verifier)
 	installCatalogs := func() ([]error, error) {
-		return catalog.Install(ctx, w, catalog.NewFetcher(w, hub, verifier), destDir, catalogCoordinates(w, verified.Evaluates))
+		return catalog.Install(ctx, w, catalog.NewFetcher(w, hub, catVerifier), destDir, catalogCoordinates(w, verified.Evaluates))
 	}
 	return commitVerifiedInstall(w, destDir, coordinate, relPath, verified, installCatalogs)
 }
@@ -243,10 +257,21 @@ func fetchIndex(ctx context.Context, w io.Writer, hub *oci.Client, release *oci.
 }
 
 // pinEntry returns the manifest entry whose signer identity install enforces
-// for coordinate: the newest installed entry with that name, whatever its
-// source. info reads the pin through it too, so the two cannot disagree.
+// for coordinate: the newest installed entry from that grc.store coordinate, or
+// nil when none is installed. Same-name entries from other sources (e.g.
+// GitHub Releases, which carry an empty Coordinate) are excluded so a newer
+// unpinned install from another source cannot clear the grc.store pin. info
+// reads the pin through it too, so the two cannot disagree.
 func pinEntry(m *manifest.Manifest, coordinate string) *manifest.Plugin {
-	return m.Find(coordinate)
+	if m == nil {
+		return nil
+	}
+	entries := m.FromCoordinate(coordinate)
+	if len(entries) == 0 {
+		return nil
+	}
+	latest := entries[len(entries)-1]
+	return &latest
 }
 
 // pinnedIdentityFor determines the effective PinnedIdentity to enforce and

@@ -3,8 +3,12 @@ package harness
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/internal/install"
 )
@@ -53,6 +57,71 @@ func TestUpdateCmd_DryRun(t *testing.T) {
 		if !strings.Contains(w.String(), want) {
 			t.Errorf("expected %q in:\n%s", want, w.String())
 		}
+	}
+}
+
+func TestUpdateCmd_MixedSourcesDryRunPrefersGRCStore(t *testing.T) {
+	outdatedFixture(t, "1.2.0")
+	manifestJSON := `{"plugins":{` +
+		`"acme/scanner@1.0.0":{"name":"acme/scanner","version":"1.0.0","binaryPath":"bin-grc","coordinate":"acme/scanner"},` +
+		`"acme/scanner@1.1.0":{"name":"acme/scanner","version":"1.1.0","binaryPath":"bin-gh"}` +
+		`}}`
+	if err := os.WriteFile(filepath.Join(viper.GetString("binaries-path"), "plugins.json"), []byte(manifestJSON), 0o644); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	w, err := runUpdateCmd(t, "--dry-run", "--prune")
+	if err != nil {
+		t.Fatalf("update --dry-run: %v", err)
+	}
+	for _, want := range []string{
+		"Would update acme/scanner 1.0.0 -> 1.2.0",
+		"  Would prune acme/scanner 1.0.0",
+	} {
+		if !strings.Contains(w.String(), want) {
+			t.Errorf("expected %q in:\n%s", want, w.String())
+		}
+	}
+	if strings.Contains(w.String(), "1.1.0") {
+		t.Errorf("unexpected mention of GitHub Releases version 1.1.0:\n%s", w.String())
+	}
+}
+
+func TestUpdateCmd_MixedSourcesDryRunNotesRetainedDefault(t *testing.T) {
+	outdatedFixture(t, "1.2.0")
+	manifestJSON := `{"plugins":{` +
+		`"acme/scanner@1.0.0":{"name":"acme/scanner","version":"1.0.0","binaryPath":"bin-grc","coordinate":"acme/scanner"},` +
+		`"acme/scanner@1.5.0":{"name":"acme/scanner","version":"1.5.0","binaryPath":"bin-gh"}` +
+		`}}`
+	manifestPath := filepath.Join(viper.GetString("binaries-path"), "plugins.json")
+	if err := os.WriteFile(manifestPath, []byte(manifestJSON), 0o644); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	w, err := runUpdateCmd(t, "--dry-run", "--prune")
+	if err != nil {
+		t.Fatalf("update --dry-run: %v", err)
+	}
+	for _, want := range []string{
+		"Would update acme/scanner 1.0.0 -> 1.2.0",
+		"  Would prune acme/scanner 1.0.0",
+		"  Note: version 1.5.0 from another installation source (not from grc.store) would remain installed and continue to be selected by unversioned pvtr run",
+	} {
+		if !strings.Contains(w.String(), want) {
+			t.Errorf("expected %q in:\n%s", want, w.String())
+		}
+	}
+
+	w, err = runUpdateCmd(t, "--dry-run", "--json")
+	if err != nil {
+		t.Fatalf("update --dry-run --json: %v", err)
+	}
+	var results []install.UpdateResult
+	if err := json.Unmarshal(w.Bytes(), &results); err != nil {
+		t.Fatalf("not JSON: %v\n%s", err, w.String())
+	}
+	if len(results) != 1 || results[0].RetainedDefault == nil || results[0].RetainedDefault.Version != "1.5.0" {
+		t.Errorf("unexpected JSON retainedDefault: %+v", results)
 	}
 }
 
