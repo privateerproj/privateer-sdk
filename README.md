@@ -40,6 +40,8 @@ import (
 
 See the [plugin development guide](https://privateerproj.com/developer-reference/build-a-plugin/) for detailed usage examples.
 
+Plugin binaries created with `command.NewPluginCommands` provide a `version` command. Use `version --verbose` for build details; either form returns an error if its output cannot be written.
+
 ## API Reference
 
 - **[pkg.go.dev Documentation](https://pkg.go.dev/github.com/privateerproj/privateer-sdk)** - Complete API reference
