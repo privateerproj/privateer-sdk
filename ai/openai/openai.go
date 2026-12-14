@@ -57,18 +57,25 @@ type jsonSchemaWrap struct {
 	Schema      json.RawMessage `json:"schema"`
 }
 
+// choice is one completion in a response.
+type choice struct {
+	FinishReason string        `json:"finish_reason"`
+	Message      choiceMessage `json:"message"`
+}
+
+// choiceMessage is what the model answered. A model that declines a
+// structured-output request sets Refusal and leaves Content null.
+type choiceMessage struct {
+	Content string `json:"content"`
+}
+
 // chatCompletionsResponse models the slice of the response the adapter
 // reads: request id, served model, the first choice, and a failure envelope.
 type chatCompletionsResponse struct {
-	ID      string `json:"id"`
-	Model   string `json:"model"`
-	Choices []struct {
-		FinishReason string `json:"finish_reason"`
-		Message      struct {
-			Content string `json:"content"`
-		} `json:"message"`
-	} `json:"choices"`
-	Error *struct {
+	ID      string   `json:"id"`
+	Model   string   `json:"model"`
+	Choices []choice `json:"choices"`
+	Error   *struct {
 		Message string `json:"message"`
 	} `json:"error,omitempty"`
 }
