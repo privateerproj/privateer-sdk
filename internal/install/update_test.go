@@ -817,13 +817,22 @@ func TestUpdate_PrefersGRCStoreOverGitHubReleases(t *testing.T) {
 			"Would update acme/scanner 1.1.0 -> 1.2.0",
 			"  Would prune acme/scanner 1.0.0",
 			"  Would prune acme/scanner 1.1.0",
+			"  Note: version 1.5.0 from another installation source (not from grc.store) would remain installed and continue to be selected by unversioned pvtr run",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("expected %q in:\n%s", want, out)
 			}
 		}
-		if strings.Contains(out, "1.5.0") {
-			t.Errorf("dry run mentioned GitHub Releases version 1.5.0:\n%s", out)
+		if strings.Contains(out, "Would prune acme/scanner 1.5.0") {
+			t.Errorf("dry run offered to prune GitHub Releases version 1.5.0:\n%s", out)
+		}
+
+		results, err := runUpdateJSON(t, hub, inst, UpdateOptions{DryRun: true, Prune: true})
+		if err != nil {
+			t.Fatalf("Update --dry-run --json: %v", err)
+		}
+		if len(results) != 1 || results[0].RetainedDefault == nil || results[0].RetainedDefault.Version != "1.5.0" || results[0].RetainedDefault.Source != "other" {
+			t.Errorf("unexpected JSON retainedDefault: %+v", results)
 		}
 	})
 
@@ -843,6 +852,12 @@ func TestUpdate_PrefersGRCStoreOverGitHubReleases(t *testing.T) {
 		if len(results) != 1 || results[0].From != "1.1.0" || results[0].To != "1.2.0" || results[0].Status != UpdateStatusUpdated {
 			t.Fatalf("unexpected result: %+v", results)
 		}
+		if results[0].RetainedDefault == nil || results[0].RetainedDefault.Version != "1.5.0" || !strings.Contains(results[0].RetainedDefault.Note, "unversioned pvtr run") {
+			t.Errorf("expected retainedDefault note for 1.5.0, got %+v", results[0].RetainedDefault)
+		}
+		if len(results[0].Warnings) != 0 {
+			t.Errorf("runtime-default note should not overload Warnings: %+v", results[0].Warnings)
+		}
 		if got := strings.Join(results[0].Pruned, ","); got != "1.0.0,1.1.0" {
 			t.Errorf("pruned = %q, want 1.0.0,1.1.0", got)
 		}
@@ -856,6 +871,84 @@ func TestUpdate_PrefersGRCStoreOverGitHubReleases(t *testing.T) {
 			if exists(filepath.Join(binDir, "acme", "scanner", v, "scanner")) {
 				t.Errorf("old grc.store binary %s was not removed", v)
 			}
+		}
+	})
+
+	t.Run("notes newer GitHub Releases default in text and JSON when retained above updated version", func(t *testing.T) {
+		github := manifest.Plugin{Name: "acme/scanner", Version: "1.5.0", BinaryPath: filepath.Join("released", "scanner")}
+		_, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.1.0"), github)
+		hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.1.0")
+
+		out, err := runUpdate(t, hub, inst, UpdateOptions{})
+		if err != nil {
+			t.Fatalf("Update text: %v", err)
+		}
+		for _, want := range []string{
+			"Updated acme/scanner 1.1.0 -> 1.2.0",
+			"  Note: version 1.5.0 from another installation source (not from grc.store) remains installed and is still selected by unversioned pvtr run (targets that pin a version keep using their pinned version).",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("expected %q in:\n%s", want, out)
+			}
+		}
+
+		_, hub, inst = updateFixture(t, grcEntry("acme/scanner", "1.1.0"), github)
+		hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.1.0")
+		results, err := runUpdateJSON(t, hub, inst, UpdateOptions{})
+		if err != nil {
+			t.Fatalf("Update JSON: %v", err)
+		}
+		if len(results) != 1 || results[0].RetainedDefault == nil || results[0].RetainedDefault.Version != "1.5.0" || results[0].RetainedDefault.Source != "other" {
+			t.Errorf("unexpected JSON retainedDefault: %+v", results)
+		}
+		if len(results[0].Warnings) != 0 {
+			t.Errorf("runtime-default note should not populate Warnings: %+v", results[0].Warnings)
+		}
+	})
+
+	t.Run("notes semver-equal v-prefixed other-source entry that wins Manifest.Latest tie-break", func(t *testing.T) {
+		other := manifest.Plugin{Name: "acme/scanner", Version: "v1.2.0", BinaryPath: filepath.Join("released", "scanner")}
+		binDir, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.1.0"), other)
+		hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.1.0")
+
+		results, err := runUpdateJSON(t, hub, inst, UpdateOptions{})
+		if err != nil {
+			t.Fatalf("Update JSON: %v", err)
+		}
+		m, err := manifest.Load(binDir)
+		if err != nil {
+			t.Fatalf("load manifest: %v", err)
+		}
+		latest := m.Latest("acme/scanner")
+		if latest == nil || latest.Version != "v1.2.0" || latest.Coordinate != "" {
+			t.Fatalf("expected Manifest.Latest to pick v1.2.0, got %+v", latest)
+		}
+		if len(results) != 1 || results[0].RetainedDefault == nil || results[0].RetainedDefault.Version != "v1.2.0" {
+			t.Errorf("expected RetainedDefault to match Manifest.Latest (v1.2.0), got %+v", results)
+		}
+	})
+
+	t.Run("omits retained default note when updated grc.store version becomes newest installed", func(t *testing.T) {
+		github := manifest.Plugin{Name: "acme/scanner", Version: "1.2.0", BinaryPath: filepath.Join("released", "scanner")}
+		_, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.1.0"), github)
+		hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.5.0", "1.1.0")
+
+		out, err := runUpdate(t, hub, inst, UpdateOptions{})
+		if err != nil {
+			t.Fatalf("Update text: %v", err)
+		}
+		if strings.Contains(out, "Note:") {
+			t.Errorf("unexpected retained-default note when updated version 1.5.0 is newest:\n%s", out)
+		}
+
+		_, hub, inst = updateFixture(t, grcEntry("acme/scanner", "1.1.0"), github)
+		hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.5.0", "1.1.0")
+		results, err := runUpdateJSON(t, hub, inst, UpdateOptions{})
+		if err != nil {
+			t.Fatalf("Update JSON: %v", err)
+		}
+		if len(results) != 1 || results[0].RetainedDefault != nil {
+			t.Errorf("expected nil RetainedDefault, got %+v", results[0].RetainedDefault)
 		}
 	})
 }

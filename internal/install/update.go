@@ -87,6 +87,10 @@ type UpdateResult struct {
 	// ConfigPins lists the targets whose config pins a version older than To.
 	// pvtr run keeps using the pinned version until the config changes.
 	ConfigPins []ConfigPin `json:"configPins,omitempty"`
+	// RetainedDefault is set when a higher-versioned install from another
+	// source (such as GitHub Releases) remains installed after the update and
+	// continues to be selected by unversioned `pvtr run`.
+	RetainedDefault *RetainedDefault `json:"retainedDefault,omitempty"`
 	// Warnings holds the warnings install printed for this plugin, such as a
 	// release with no recorded index digest or a hub identity that differs
 	// from the local pin, without their "Warning: " prefix. It is filled with
@@ -105,6 +109,16 @@ type UpdateResult struct {
 type ConfigPin struct {
 	Target  string `json:"target"`
 	Version string `json:"version"`
+}
+
+// RetainedDefault describes a newer install from another source that remains
+// installed after a grc.store update and continues to be selected by
+// unversioned `pvtr run` (targets that pin a version keep using their pinned
+// version).
+type RetainedDefault struct {
+	Version string `json:"version"`
+	Source  string `json:"source"`
+	Note    string `json:"note"`
 }
 
 // failed reports whether the result makes Update return ErrUpdateFailed.
@@ -190,6 +204,7 @@ func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) err
 			if opts.Prune {
 				prune(u, m, &r, pins[name], opts.DryRun)
 			}
+			r.RetainedDefault = retainedOtherDefault(m, r.Name, r.coordinate, r.To, opts.DryRun)
 		}
 		if !opts.JSON {
 			writeUpdateResult(w, r)
@@ -336,6 +351,44 @@ func pinsVersion(pins []ConfigPin, version string) bool {
 	return false
 }
 
+// retainedOtherDefault reports whether another-source install of name has a
+// higher-ranked version than to under m.Latest(name) and will therefore continue
+// to be selected by unversioned `pvtr run`.
+func retainedOtherDefault(m *manifest.Manifest, name, coordinate, to string, dryRun bool) *RetainedDefault {
+	if m == nil {
+		return nil
+	}
+	// Simulate the post-update manifest entries for name using Manifest.Latest,
+	// the same selector unversioned `pvtr run` uses in command/types.go.
+	postUpdate := &manifest.Manifest{Plugins: map[string]manifest.Plugin{}}
+	for _, p := range m.Versions(name) {
+		postUpdate.Add(p)
+	}
+	postUpdate.Add(manifest.Plugin{Name: name, Version: to, Coordinate: coordinate})
+
+	winner := postUpdate.Latest(name)
+	if winner == nil || winner.Coordinate == coordinate {
+		return nil
+	}
+
+	source := "other"
+	fromSource := "another installation source (not from grc.store)"
+	if winner.Coordinate != "" {
+		source = winner.Coordinate
+		fromSource = "grc.store coordinate " + winner.Coordinate
+	}
+	verb := "remains installed and is still"
+	if dryRun {
+		verb = "would remain installed and continue to be"
+	}
+	return &RetainedDefault{
+		Version: winner.Version,
+		Source:  source,
+		Note: fmt.Sprintf("version %s from %s %s selected by unversioned pvtr run (targets that pin a version keep using their pinned version)",
+			winner.Version, fromSource, verb),
+	}
+}
+
 // prune removes the versions of r's plugin that were installed before the
 // update (m is the manifest as loaded before any install), keeping the ones a
 // target pins. Only entries recorded from the same grc.store coordinate count:
@@ -396,6 +449,9 @@ func writeUpdateResult(w io.Writer, r UpdateResult) {
 	}
 	for _, p := range r.ConfigPins {
 		_, _ = fmt.Fprintf(w, "  Note: target %q pins version %s, so pvtr run keeps using it; set its version to %s to use the update\n", p.Target, p.Version, r.To)
+	}
+	if r.RetainedDefault != nil {
+		_, _ = fmt.Fprintf(w, "  Note: %s.\n", r.RetainedDefault.Note)
 	}
 }
 
