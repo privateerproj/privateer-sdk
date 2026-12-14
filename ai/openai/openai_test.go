@@ -62,17 +62,10 @@ func TestAnalyze_StructuredOutput(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(chatCompletionsResponse{
 			ID:    "chatcmpl-123",
 			Model: "gpt-4o-mini",
-			Choices: []struct {
-				FinishReason string `json:"finish_reason"`
-				Message      struct {
-					Content string `json:"content"`
-				} `json:"message"`
-			}{
+			Choices: []choice{
 				{
 					FinishReason: "stop",
-					Message: struct {
-						Content string `json:"content"`
-					}{Content: `{"verdict":"PASS"}`},
+					Message:      choiceMessage{Content: `{"verdict":"PASS"}`},
 				},
 			},
 		})
