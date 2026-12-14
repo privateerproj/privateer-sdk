@@ -1011,11 +1011,6 @@ func TestSetupLoggingFilesAndDirectories_NoExtraFDLeak(t *testing.T) {
 	tmpDir := t.TempDir()
 	logFilePath := filepath.Join(tmpDir, "nested", "service.log")
 
-	entriesBefore, err := os.ReadDir("/proc/self/fd")
-	if err != nil {
-		t.Fatalf("failed to read /proc/self/fd: %v", err)
-	}
-
 	c := Config{
 		WriteDirectory: tmpDir,
 		Write:          true,
@@ -1026,14 +1021,30 @@ func TestSetupLoggingFilesAndDirectories_NoExtraFDLeak(t *testing.T) {
 		t.Fatal("expected writer to be set")
 	}
 
-	entriesAfter, err := os.ReadDir("/proc/self/fd")
+	resolvedLogPath, err := filepath.EvalSymlinks(logFilePath)
+	if err != nil {
+		t.Fatalf("failed to resolve log file path: %v", err)
+	}
+
+	entries, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
 		t.Fatalf("failed to read /proc/self/fd: %v", err)
 	}
 
-	// Only 1 file descriptor should be opened (for logFileObj), not 2 from a leaked os.Create.
-	if diff := len(entriesAfter) - len(entriesBefore); diff != 1 {
-		t.Errorf("expected exactly 1 new open file descriptor, got %d (before=%d, after=%d)", diff, len(entriesBefore), len(entriesAfter))
+	var openCount int
+	for _, entry := range entries {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if err != nil {
+			continue
+		}
+		if target == resolvedLogPath {
+			openCount++
+		}
+	}
+	runtime.KeepAlive(writer)
+
+	if openCount != 1 {
+		t.Errorf("expected exactly 1 open file descriptor pointing to %s, got %d", resolvedLogPath, openCount)
 	}
 }
 
