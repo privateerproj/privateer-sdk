@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -597,4 +598,28 @@ func TestRun_PluginProcessLogLevelPrecedence(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("caller-supplied command with nil Env inherits host environment", func(t *testing.T) {
+		r := newProcessRun(t, processTarget{
+			name:     "svc",
+			mode:     processPlugin,
+			loglevel: "warn",
+			vars:     map[string]any{"outcome": "loglevel", "want_loglevel": "info"},
+		})
+		t.Setenv("PVTR_LOGLEVEL", "info")
+		t.Setenv("PVTR_WRITE", "true")
+		t.Setenv("PVTR_OUTPUT", "json")
+		t.Setenv("PVTR_WRITE_DIRECTORY", r.results)
+		t.Setenv(pluginProcessEnv, processPlugin)
+		t.Setenv(startedDirEnv, r.started)
+		t.Setenv(targetEnv, "svc")
+
+		// Replace the queued command with one that has Env == nil, matching an
+		// SDK embedder supplying its own exec.Command via getPlugins.
+		r.pkgs[0].Command = exec.Command(r.pkgs[0].Path, r.pkgs[0].Command.Args[1:]...)
+
+		if code := r.run(); code != TestPass {
+			t.Fatalf("exit = %d, want %d; result = %q; log:\n%s", code, TestPass, r.result("svc"), r.log.String())
+		}
+	})
 }
