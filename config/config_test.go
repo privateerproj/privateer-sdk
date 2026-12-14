@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -999,6 +1000,51 @@ func TestSetupLoggingFilesAndDirectories(t *testing.T) {
 
 	if writer == nil {
 		t.Error("expected writer to be set")
+	}
+}
+
+func TestSetupLoggingFilesAndDirectories_NoExtraFDLeak(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("/proc/self/fd is only available on Linux")
+	}
+
+	tmpDir := t.TempDir()
+	logFilePath := filepath.Join(tmpDir, "nested", "service.log")
+
+	c := Config{
+		WriteDirectory: tmpDir,
+		Write:          true,
+		LogLevel:       "Error",
+	}
+	writer := c.setupLoggingFilesAndDirectories(logFilePath)
+	if writer == nil {
+		t.Fatal("expected writer to be set")
+	}
+
+	resolvedLogPath, err := filepath.EvalSymlinks(logFilePath)
+	if err != nil {
+		t.Fatalf("failed to resolve log file path: %v", err)
+	}
+
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("failed to read /proc/self/fd: %v", err)
+	}
+
+	var openCount int
+	for _, entry := range entries {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if err != nil {
+			continue
+		}
+		if target == resolvedLogPath {
+			openCount++
+		}
+	}
+	runtime.KeepAlive(writer)
+
+	if openCount != 1 {
+		t.Errorf("expected exactly 1 open file descriptor pointing to %s, got %d", resolvedLogPath, openCount)
 	}
 }
 

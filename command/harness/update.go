@@ -30,12 +30,12 @@ func updateCmd(writerFn func() Writer) *cobra.Command {
 			"key, since pvtr run keeps using a pinned version. Only the active config is read for " +
 			"pins (--config, else ./config.yml, else ~/.privateer/config.yml); versions pinned in " +
 			"other config files are not seen, so pass each one with --config or prune by hand. " +
-			"--prune refuses to run when the active config cannot be read. Targets that pin an " +
+			"update refuses to run when the active config cannot be read. Targets that pin an " +
 			"older version are listed after the update.\n\n" +
 			"Exit status: 0 when every plugin is updated or needs nothing, 3 when a plugin could " +
 			"not be checked, installed or pruned (including a changed signer identity) or the " +
 			"manifest cannot be read, and 4 for a usage error such as naming a plugin that is not " +
-			"installed.",
+			"installed or an unreadable config.",
 		Example: "  pvtr update\n" +
 			"  pvtr update openssf/github-repo\n" +
 			"  pvtr update --dry-run --prune   # show what would change\n" +
@@ -59,15 +59,16 @@ func updateCmd(writerFn func() Writer) *cobra.Command {
 }
 
 // updateExitError gives each outcome of install.Update an exit code from the
-// shared set: BadUsage for a plugin that is not installed, and InternalError
-// for anything that could not be done (a lookup, install or prune that
-// failed, a changed signer identity, or an unreadable manifest).
+// shared set: BadUsage for a plugin that is not installed or an active config
+// that could not be read, and InternalError for anything that could not be
+// done (a lookup, install or prune that failed, a changed signer identity, or
+// an unreadable manifest).
 func updateExitError(err error) error {
 	if err == nil {
 		return nil
 	}
 	code := InternalError
-	if errors.Is(err, install.ErrNotInstalled) {
+	if errors.Is(err, install.ErrNotInstalled) || errors.Is(err, install.ErrConfigUnreadable) {
 		code = BadUsage
 	}
 	return &ExitCodeError{Code: code, Err: err}

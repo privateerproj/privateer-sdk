@@ -62,6 +62,18 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 		return CONFIG_NOT_INITIALIZED("ev10")
 	}
 
+	// Reset state that belongs to the current evaluation.
+	e.Result = gemara.NotRun
+	e.EvaluationLog = gemara.EvaluationLog{}
+	e.StartTime = ""
+	e.EndTime = ""
+	e.evalSuccesses = 0
+	e.evalFailures = 0
+	e.evalWarnings = 0
+	e.evalNotApplicable = 0
+	e.durationNs = 0
+	e.stepTimings = nil
+
 	requirements, err := e.GetAssessmentRequirements()
 	if err != nil {
 		return BAD_ASSESSMENT_REQS(err, "ev20")

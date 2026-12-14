@@ -636,6 +636,30 @@ func (v *EvaluationOrchestrator) stampEvaluationLog(suite *EvaluationSuite) {
 		},
 	}
 
+	// Every control and requirement in the log uses CatalogId as its
+	// reference-id, so declare it here with the catalog's version. Without
+	// this a reader cannot tell which version of the catalog was evaluated.
+	// Older catalogs have no title, so fall back to the id. A grc.store
+	// catalog is keyed by its coordinate (ns/id@version); when its metadata
+	// has no version, the coordinate's version is the one that was evaluated.
+	if suite.catalog != nil {
+		title := suite.catalog.Title
+		if title == "" {
+			title = suite.CatalogId
+		}
+		version := suite.catalog.Metadata.Version
+		if version == "" {
+			if c, err := ParseCatalogCoordinate(suite.CatalogId); err == nil {
+				version = c.Version
+			}
+		}
+		suite.EvaluationLog.Metadata.MappingReferences = []gemara.MappingReference{{
+			Id:      suite.CatalogId,
+			Title:   title,
+			Version: version,
+		}}
+	}
+
 	// The suite aggregates per-evaluation results; mirror that onto the log so
 	// a standalone log carries its overall outcome.
 	suite.EvaluationLog.Result = suite.Result
