@@ -161,7 +161,7 @@ func TestLocal_AllowsWhenNoConfigOrSigningDisabled(t *testing.T) {
 			if err := Local(context.Background(), &out, src); err != nil {
 				t.Fatalf("Local() = %v, want nil", err)
 			}
-			if !strings.Contains(out.String(), "Installed local plugin my-local-plugin") {
+			if !strings.Contains(out.String(), "Installed local plugin my-local-plugin as local/my-local-plugin") {
 				t.Errorf("unexpected output: %q", out.String())
 			}
 			if _, err := os.Stat(filepath.Join(binDir, "local", "my-local-plugin")); err != nil {
