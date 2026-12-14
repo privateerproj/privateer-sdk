@@ -48,6 +48,16 @@ func (w Waiver) Validate() error {
 			problems = append(problems, fmt.Errorf("%s is required", field.name))
 		}
 	}
+	if w.Expires != "" {
+		if _, err := w.end(); err != nil {
+			problems = append(problems, err)
+		}
+	}
+	if w.Created != "" {
+		if _, err := parseDate("created", w.Created); err != nil {
+			problems = append(problems, err)
+		}
+	}
 	return errors.Join(problems...)
 }
 
