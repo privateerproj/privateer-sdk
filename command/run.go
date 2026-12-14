@@ -82,9 +82,11 @@ func planRun(plugins []*PluginPkg, target string) (toRun []*PluginPkg, earlyExit
 		requested = scoped
 	}
 
-	var missing, refused []*PluginPkg
+	var invalid, missing, refused []*PluginPkg
 	for _, pluginPkg := range requested {
 		switch {
+		case pluginPkg.configError:
+			invalid = append(invalid, pluginPkg)
 		case errors.Is(pluginPkg.Error, ErrPluginVerification):
 			refused = append(refused, pluginPkg)
 		case !pluginPkg.Installed:
@@ -92,6 +94,9 @@ func planRun(plugins []*PluginPkg, target string) (toRun []*PluginPkg, earlyExit
 		}
 	}
 	var msgs []string
+	if len(invalid) > 0 {
+		msgs = append(msgs, invalidPluginsMsg(invalid))
+	}
 	if len(refused) > 0 {
 		msgs = append(msgs, refusedPluginsMsg(refused))
 	}
@@ -102,6 +107,25 @@ func planRun(plugins []*PluginPkg, target string) (toRun []*PluginPkg, earlyExit
 		return nil, BadUsage, strings.Join(msgs, "; ")
 	}
 	return requested, 0, ""
+}
+
+// invalidPluginsMsg reports config entries that stop a run before any plugin
+// starts, such as a version pinned in the plugin field. Each error already names
+// the field and the fix; dedupe by text because several targets can share one
+// bad value, and sort so the message is deterministic.
+func invalidPluginsMsg(invalid []*PluginPkg) string {
+	seen := make(map[string]bool, len(invalid))
+	msgs := make([]string, 0, len(invalid))
+	for _, pluginPkg := range invalid {
+		msg := pluginPkg.Error.Error()
+		if seen[msg] {
+			continue
+		}
+		seen[msg] = true
+		msgs = append(msgs, msg)
+	}
+	sort.Strings(msgs)
+	return strings.Join(msgs, "; ")
 }
 
 // refusedPluginsMsg reports installed plugins that the check refused, each
