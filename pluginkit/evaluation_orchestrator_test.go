@@ -1064,6 +1064,72 @@ func TestEvaluationOrchestrator_StampEvaluationLog(t *testing.T) {
 		}
 	})
 
+	t.Run("declares the evaluated catalog in mapping-references", func(t *testing.T) {
+		orchestrator := newOrchestrator()
+		catalog := &gemara.ControlCatalog{
+			Title:    "Test Catalog",
+			Metadata: gemara.Metadata{Id: "test-catalog", Version: "2026.08"},
+		}
+		suite := &EvaluationSuite{CatalogId: "test-catalog", catalog: catalog}
+
+		orchestrator.stampEvaluationLog(suite)
+
+		want := []gemara.MappingReference{{Id: "test-catalog", Title: "Test Catalog", Version: "2026.08"}}
+		if got := suite.EvaluationLog.Metadata.MappingReferences; !reflect.DeepEqual(got, want) {
+			t.Errorf("expected mapping-references %+v, got %+v", want, got)
+		}
+	})
+
+	t.Run("uses the catalog id as title when the catalog has none", func(t *testing.T) {
+		orchestrator := newOrchestrator()
+		catalog := &gemara.ControlCatalog{Metadata: gemara.Metadata{Id: "old-catalog", Version: "2026.02"}}
+		suite := &EvaluationSuite{CatalogId: "old-catalog", catalog: catalog}
+
+		orchestrator.stampEvaluationLog(suite)
+
+		refs := suite.EvaluationLog.Metadata.MappingReferences
+		if len(refs) != 1 || refs[0].Title != "old-catalog" {
+			t.Errorf("expected catalog id as title, got %+v", refs)
+		}
+	})
+
+	t.Run("takes the version from a grc.store coordinate when metadata has none", func(t *testing.T) {
+		orchestrator := newOrchestrator()
+		catalog := &gemara.ControlCatalog{Metadata: gemara.Metadata{Id: "osps-baseline"}}
+		suite := &EvaluationSuite{CatalogId: "openssf/osps-baseline@v2026.08.28", catalog: catalog}
+
+		orchestrator.stampEvaluationLog(suite)
+
+		refs := suite.EvaluationLog.Metadata.MappingReferences
+		if len(refs) != 1 || refs[0].Version != "v2026.08.28" {
+			t.Errorf("expected the coordinate's version, got %+v", refs)
+		}
+	})
+
+	t.Run("leaves the version empty for an embedded catalog without one", func(t *testing.T) {
+		orchestrator := newOrchestrator()
+		catalog := &gemara.ControlCatalog{Metadata: gemara.Metadata{Id: "embedded-catalog"}}
+		suite := &EvaluationSuite{CatalogId: "embedded-catalog", catalog: catalog}
+
+		orchestrator.stampEvaluationLog(suite)
+
+		refs := suite.EvaluationLog.Metadata.MappingReferences
+		if len(refs) != 1 || refs[0].Version != "" {
+			t.Errorf("expected an empty version, got %+v", refs)
+		}
+	})
+
+	t.Run("adds no mapping-references when there is no catalog", func(t *testing.T) {
+		orchestrator := newOrchestrator()
+		suite := &EvaluationSuite{CatalogId: "test-catalog"}
+
+		orchestrator.stampEvaluationLog(suite)
+
+		if refs := suite.EvaluationLog.Metadata.MappingReferences; len(refs) != 0 {
+			t.Errorf("expected no mapping-references, got %+v", refs)
+		}
+	})
+
 	t.Run("author id uses the publish coordinate when Publisher is set", func(t *testing.T) {
 		orchestrator := newOrchestrator()
 		orchestrator.Publisher = "test-org"
