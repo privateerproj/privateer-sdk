@@ -48,7 +48,7 @@ func TestInstallCmd_ConfigLoadLifecycle(t *testing.T) {
 	runInstall := func(t *testing.T, args ...string) (string, error) {
 		t.Helper()
 		var out bytes.Buffer
-		cmd := GetInstallCmd(func() Writer {
+		cmd := GetInstallCmd(func() Writer { //nolint:staticcheck // the legacy command is the one under test
 			return tabwriter.NewWriter(&out, 0, 0, 1, ' ', 0)
 		})
 		cmd.SetArgs(args)
@@ -56,6 +56,26 @@ func TestInstallCmd_ConfigLoadLifecycle(t *testing.T) {
 		cmd.SetErr(&bytes.Buffer{})
 		err := cmd.ExecuteContext(context.Background())
 		return out.String(), err
+	}
+
+	assertUnreadableRefusal := func(t *testing.T, label string, err error, wantPath string, wantCause error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected %s to refuse on broken config", label)
+		}
+		var coded *ExitCodeError
+		if !errors.As(err, &coded) || coded.Code != BadUsage || ExitCode(err) != BadUsage {
+			t.Errorf("%s error = %v (exit %d), want BadUsage (%d)", label, err, ExitCode(err), BadUsage)
+		}
+		if !errors.Is(err, install.ErrConfigUnreadable) {
+			t.Errorf("%s error = %v, want it to match ErrConfigUnreadable", label, err)
+		}
+		if !errors.Is(err, wantCause) {
+			t.Errorf("%s error = %v, want it to match %v", label, err, wantCause)
+		}
+		if !strings.Contains(err.Error(), wantPath) {
+			t.Errorf("%s error = %q, want it to name %s", label, err, wantPath)
+		}
 	}
 
 	newHub := func(t *testing.T) (*httptest.Server, *atomic.Int64) {
@@ -69,7 +89,7 @@ func TestInstallCmd_ConfigLoadLifecycle(t *testing.T) {
 		return srv, &hits
 	}
 
-	t.Run("malformed YAML refuses both local and grc.store installs", func(t *testing.T) {
+	t.Run("malformed YAML refuses local, from-config, and grc.store installs with BadUsage", func(t *testing.T) {
 		viper.Reset()
 		t.Cleanup(viper.Reset)
 		t.Cleanup(func() { configload.Record(nil) })
@@ -86,7 +106,8 @@ func TestInstallCmd_ConfigLoadLifecycle(t *testing.T) {
 		}
 		ReadConfig()
 
-		if configload.Err() == nil {
+		loadErr := configload.Err()
+		if loadErr == nil {
 			t.Fatal("expected ReadConfig to record a YAML parse error")
 		}
 		if config.RequireSignedPlugins() {
@@ -94,12 +115,7 @@ func TestInstallCmd_ConfigLoadLifecycle(t *testing.T) {
 		}
 
 		localOut, localErr := runInstall(t, "--local", makePluginBin(t))
-		if localErr == nil {
-			t.Fatal("expected --local install to refuse on broken config")
-		}
-		if !errors.Is(localErr, configload.Err()) || !strings.Contains(localErr.Error(), cfgPath) {
-			t.Errorf("--local error = %v, want it to name %s and wrap %v", localErr, cfgPath, configload.Err())
-		}
+		assertUnreadableRefusal(t, "--local", localErr, cfgPath, loadErr)
 		if strings.Contains(localOut, "Installed local plugin") {
 			t.Errorf("unexpected --local output: %q", localOut)
 		}
@@ -107,22 +123,26 @@ func TestInstallCmd_ConfigLoadLifecycle(t *testing.T) {
 			t.Errorf("unsigned plugin was installed despite broken config (stat err: %v)", err)
 		}
 
+		fromConfigOut, fromConfigErr := runInstall(t, "--from-config")
+		assertUnreadableRefusal(t, "--from-config", fromConfigErr, cfgPath, loadErr)
+		if fromConfigOut != "" {
+			t.Errorf("unexpected --from-config output: %q", fromConfigOut)
+		}
+
 		storeOut, storeErr := runInstall(t, "acme/scanner")
-		if storeErr == nil {
-			t.Fatal("expected coordinate install to refuse on broken config")
-		}
-		if !errors.Is(storeErr, configload.Err()) || !strings.Contains(storeErr.Error(), cfgPath) {
-			t.Errorf("store error = %v, want it to name %s and wrap %v", storeErr, cfgPath, configload.Err())
-		}
+		assertUnreadableRefusal(t, "coordinate install", storeErr, cfgPath, loadErr)
 		if hits.Load() != 0 {
 			t.Errorf("hub hits = %d, want 0", hits.Load())
 		}
 		if storeOut != "" {
 			t.Errorf("unexpected store output: %q", storeOut)
 		}
+		if _, err := os.Stat(filepath.Join(binDir, "plugins.json")); !os.IsNotExist(err) {
+			t.Errorf("plugins.json should not be created when config failed to load (stat err: %v)", err)
+		}
 	})
 
-	t.Run("explicit missing --config refuses both local and grc.store installs", func(t *testing.T) {
+	t.Run("explicit missing --config refuses local, from-config, and grc.store installs with BadUsage", func(t *testing.T) {
 		viper.Reset()
 		t.Cleanup(viper.Reset)
 		t.Cleanup(func() { configload.Record(nil) })
@@ -137,21 +157,25 @@ func TestInstallCmd_ConfigLoadLifecycle(t *testing.T) {
 		viper.Set("config", missingPath)
 		ReadConfig()
 
-		_, localErr := runInstall(t, "--local", makePluginBin(t))
-		if localErr == nil || !errors.Is(localErr, configload.Err()) || !strings.Contains(localErr.Error(), missingPath) {
-			t.Errorf("--local error = %v, want it to name %s and wrap %v", localErr, missingPath, configload.Err())
+		loadErr := configload.Err()
+		if loadErr == nil {
+			t.Fatal("expected ReadConfig to record a missing explicit config error")
 		}
 
+		_, localErr := runInstall(t, "--local", makePluginBin(t))
+		assertUnreadableRefusal(t, "--local", localErr, missingPath, loadErr)
+
+		_, fromConfigErr := runInstall(t, "--from-config")
+		assertUnreadableRefusal(t, "--from-config", fromConfigErr, missingPath, loadErr)
+
 		_, storeErr := runInstall(t, "acme/scanner")
-		if storeErr == nil || !errors.Is(storeErr, configload.Err()) || !strings.Contains(storeErr.Error(), missingPath) {
-			t.Errorf("store error = %v, want it to name %s and wrap %v", storeErr, missingPath, configload.Err())
-		}
+		assertUnreadableRefusal(t, "coordinate install", storeErr, missingPath, loadErr)
 		if hits.Load() != 0 {
 			t.Errorf("hub hits = %d, want 0", hits.Load())
 		}
 	})
 
-	t.Run("no config supplied preserves local install and grc.store resolution", func(t *testing.T) {
+	t.Run("no config supplied preserves local install, from-config no-op, and grc.store resolution", func(t *testing.T) {
 		viper.Reset()
 		t.Cleanup(viper.Reset)
 		t.Cleanup(func() { configload.Record(nil) })
@@ -162,6 +186,10 @@ func TestInstallCmd_ConfigLoadLifecycle(t *testing.T) {
 		binDir := t.TempDir()
 		setupEnv(t, work, binDir, hub.URL)
 		ReadConfig()
+
+		if _, err := runInstall(t, "--from-config"); err != nil {
+			t.Fatalf("--from-config error = %v, want nil", err)
+		}
 
 		localOut, localErr := runInstall(t, "--local", makePluginBin(t))
 		if localErr != nil {
@@ -182,9 +210,9 @@ func TestInstallCmd_ConfigLoadLifecycle(t *testing.T) {
 
 	t.Run("valid config enforces require-signed-plugins=true and allows false", func(t *testing.T) {
 		for _, tc := range []struct {
-			name        string
-			content     string
-			wantSigned  bool
+			name       string
+			content    string
+			wantSigned bool
 		}{
 			{name: "signing required", content: validSignedYAML, wantSigned: true},
 			{name: "signing disabled", content: validUnsignedYAML, wantSigned: false},

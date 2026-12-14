@@ -113,6 +113,9 @@ func TestLocal_RefusesWhenConfigDidNotLoad(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected Local to refuse when config failed to load, got nil")
 			}
+			if !errors.Is(err, ErrConfigUnreadable) {
+				t.Errorf("error = %v, want it to match ErrConfigUnreadable", err)
+			}
 			if !errors.Is(err, loadErr) {
 				t.Errorf("error = %v, want it to wrap %v", err, loadErr)
 			}

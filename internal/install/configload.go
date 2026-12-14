@@ -1,8 +1,6 @@
 package install
 
 import (
-	"fmt"
-
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/internal/configload"
@@ -14,10 +12,7 @@ import (
 // values. A missing default config (where ReadConfig records nil) is allowed.
 func ensureConfigLoaded() error {
 	if err := configload.Err(); err != nil {
-		if path := viper.ConfigFileUsed(); path != "" {
-			return fmt.Errorf("config %s could not be read: %w", path, err)
-		}
-		return fmt.Errorf("the active config could not be read: %w", err)
+		return &configUnreadableError{path: viper.ConfigFileUsed(), err: err}
 	}
 	return nil
 }
