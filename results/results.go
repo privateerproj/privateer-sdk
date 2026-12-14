@@ -20,14 +20,15 @@ import (
 	"github.com/goccy/go-yaml"
 )
 
-// order lists results from worst to best.
+// order lists results from worst to best, with the precedence
+// gemara.UpdateAggregateResult gives them: Not Run overrides nothing.
 var order = []string{
 	gemara.Failed.String(),
 	gemara.Unknown.String(),
 	gemara.NeedsReview.String(),
-	gemara.NotRun.String(),
 	gemara.Passed.String(),
 	gemara.NotApplicable.String(),
+	gemara.NotRun.String(),
 }
 
 // Order returns every result value, worst first: the strings used in Report,
@@ -59,8 +60,8 @@ type Target struct {
 	File          string `json:"file"`
 	Plugin        string `json:"plugin,omitempty"`
 	PluginVersion string `json:"pluginVersion,omitempty"`
-	// Result is the worst result of any control, and Failed when a suite was
-	// left corrupted.
+	// Result is the worst result of any suite or control, Failed when a suite
+	// was left corrupted, and Unknown when there was no result file to read.
 	Result string         `json:"result"`
 	Counts map[string]int `json:"counts"`
 	Suites []Suite        `json:"suites"`
@@ -68,7 +69,9 @@ type Target struct {
 	Note string `json:"note,omitempty"`
 }
 
-// Suite summarizes the evaluation of one catalog.
+// Suite summarizes the evaluation of one catalog. Counts counts its controls,
+// plus the suite itself once when its own result is worse than any of theirs,
+// as when it failed before evaluating any.
 type Suite struct {
 	Name    string `json:"name"`
 	Catalog string `json:"catalog,omitempty"`
@@ -99,12 +102,19 @@ type Assessment struct {
 }
 
 // Summarize reads every target's result file under dir, or only target's when
-// it is not empty. Target names match case-insensitively. Finding no result
-// file is an error, so that a caller gating on the report cannot pass without
-// having read anything.
+// it is not empty. Target names match case-insensitively. Finding nothing is
+// an error, so that a caller gating on the report cannot pass without having
+// read anything.
 //
-// SARIF files carry no control results: such a target is listed with a Note
-// and the result Unknown.
+// A target whose results cannot be summarized is listed with a Note and counted
+// once as Unknown: one with a log but no result file, because the plugin failed
+// before writing, or one with a SARIF file, which has no control results. A
+// result file that cannot be parsed is listed the same way and also returned as
+// an error, alongside a report of every other target.
+//
+// dir is expected to hold the results of a single run. A directory reused
+// between runs can still hold an earlier run's file for a target that wrote
+// none this time.
 func Summarize(dir, target string) (Report, error) {
 	report := Report{Directory: dir, Targets: []Target{}, Counts: map[string]int{}}
 
@@ -116,6 +126,7 @@ func Summarize(dir, target string) (Report, error) {
 		return report, fmt.Errorf("reading results directory: %w", err)
 	}
 
+	var broken []error
 	for _, entry := range entries {
 		name := entry.Name()
 		if !entry.IsDir() || (target != "" && !strings.EqualFold(name, target)) {
@@ -125,12 +136,18 @@ func Summarize(dir, target string) (Report, error) {
 		if err != nil {
 			return report, err
 		}
-		if file == "" {
+		var summary Target
+		switch {
+		case file != "":
+			summary, err = summarizeFile(name, file)
+			if err != nil {
+				broken = append(broken, err)
+				summary = unread(name, file, err.Error())
+			}
+		case hasLog(filepath.Join(dir, name), name):
+			summary = unread(name, "", "the run logged this target but wrote no results; see its log")
+		default:
 			continue
-		}
-		summary, err := summarizeFile(name, file)
-		if err != nil {
-			return report, err
 		}
 		report.Targets = append(report.Targets, summary)
 		for result, n := range summary.Counts {
@@ -144,7 +161,24 @@ func Summarize(dir, target string) (Report, error) {
 		}
 		return report, fmt.Errorf("no result files in %s", dir)
 	}
-	return report, nil
+	return report, errors.Join(broken...)
+}
+
+// unread is a target whose results are not known. It is counted, so that a
+// caller gating on the counts does not pass it.
+func unread(target, file, note string) Target {
+	unknown := gemara.Unknown.String()
+	return Target{
+		Target: target, File: file, Result: unknown, Note: note,
+		Counts: map[string]int{unknown: 1}, Suites: []Suite{},
+	}
+}
+
+// hasLog reports whether a run started the target: a plugin opens
+// <target>.log before it evaluates.
+func hasLog(dir, target string) bool {
+	info, err := os.Stat(filepath.Join(dir, target+".log"))
+	return err == nil && !info.IsDir()
 }
 
 // newestFile returns the most recently written result file for target, since
@@ -187,8 +221,11 @@ type rawSuite struct {
 
 type rawLog struct {
 	Metadata struct {
-		ID          string `json:"id" yaml:"id"`
-		Description string `json:"description" yaml:"description"`
+		ID                string `json:"id" yaml:"id"`
+		Description       string `json:"description" yaml:"description"`
+		MappingReferences []struct {
+			ID string `json:"id" yaml:"id"`
+		} `json:"mapping-references" yaml:"mapping-references"`
 	} `json:"metadata" yaml:"metadata"`
 	Result      string           `json:"result" yaml:"result"`
 	Evaluations []*rawEvaluation `json:"evaluations" yaml:"evaluations"`
@@ -219,9 +256,7 @@ func summarizeFile(target, path string) (Target, error) {
 	summary := Target{Target: target, File: path, Counts: map[string]int{}, Suites: []Suite{}}
 
 	if strings.EqualFold(filepath.Ext(path), ".sarif") {
-		summary.Result = gemara.Unknown.String()
-		summary.Note = "SARIF results are not summarized; use yaml, json or gemara output"
-		return summary, nil
+		return unread(target, path, "SARIF results are not summarized; use yaml, json or gemara output"), nil
 	}
 
 	data, err := os.ReadFile(path)
@@ -261,7 +296,12 @@ func parse(path string, data []byte) (rawFile, error) {
 	var logs []rawLog
 	if err := yaml.Unmarshal(data, &logs); err == nil && len(logs) > 0 {
 		for _, l := range logs {
-			file.Suites = append(file.Suites, rawSuite{Name: l.Metadata.ID, Result: l.Result, Log: l})
+			suite := rawSuite{Name: l.Metadata.ID, Result: l.Result, Log: l}
+			// A bare log names its catalog only as the reference it maps to.
+			if refs := l.Metadata.MappingReferences; len(refs) > 0 {
+				suite.CatalogID = refs[0].ID
+			}
+			file.Suites = append(file.Suites, suite)
 		}
 		return file, nil
 	}
@@ -303,7 +343,16 @@ func summarizeSuite(raw rawSuite) Suite {
 		suite.Counts[control.Result]++
 		suite.Controls = append(suite.Controls, control)
 	}
+	// A suite that failed before evaluating has no control to show for it, yet
+	// the plugin fails the run on the suite's result.
+	if suite.Result != gemara.NotRun.String() && rank(suite.Result) < rank(overall(suite.Counts)) {
+		suite.Counts[suite.Result]++
+	}
 	return suite
+}
+
+func rank(result string) int {
+	return slices.Index(order, result)
 }
 
 // normalize treats an unrecognized or empty result as Unknown, never as a pass.
