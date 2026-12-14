@@ -105,7 +105,7 @@ func rotateHint(pinPath string) string {
 // closed; a catalog the hub does not know is ErrCatalogNotFound.
 //
 // Fetch only enforces the pin; it never writes one. Install records the pin
-// after caching the catalog, so `pvtr publish`, which also reads catalogs
+// before caching the catalog, so `pvtr publish`, which also reads catalogs
 // through Fetch, leaves no pin files behind.
 func (f *Fetcher) Fetch(ctx context.Context, c pluginkit.CatalogCoordinate) (*verify.VerifiedCatalog, error) {
 	// The version is the whole of a coordinate's meaning here: it picks the OCI
@@ -200,20 +200,29 @@ func Install(ctx context.Context, w io.Writer, src Source, binariesDir string, c
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return nil, fmt.Errorf("creating catalog cache dir: %w", err)
 		}
-		if err := utils.WriteFileAtomic(path, verified.YAML, 0o644); err != nil {
-			return nil, fmt.Errorf("writing catalog %s: %w", c, err)
-		}
 		// Pin on first install: Fetch enforced any existing pin, so only write
 		// when there is none. A failure here is fatal, like Fetch's errors.
+		// The pin is written before the catalog because a cached catalog is
+		// never fetched again: written after it, a failed or interrupted pin
+		// write would leave the catalog installed with no pin for good.
 		pinPath := pluginkit.CatalogPinPath(binariesDir, c)
 		localPin, err := readCatalogPin(pinPath)
 		if err != nil {
 			return nil, err
 		}
+		// Fetch read the pin before this point, so another install may have
+		// written one since. Cache nothing that does not match it.
+		if localPin != "" && localPin != strings.TrimSpace(verified.SignerIdentity) {
+			return nil, fmt.Errorf("installing %s: %w: got %q, pinned %q; %s",
+				c, verify.ErrIdentityMismatch, verified.SignerIdentity, localPin, rotateHint(pinPath))
+		}
 		if localPin == "" {
 			if err := writeCatalogPin(pinPath, verified.SignerIdentity); err != nil {
 				return nil, fmt.Errorf("saving catalog signer pin for %s: %w", c, err)
 			}
+		}
+		if err := utils.WriteFileAtomic(path, verified.YAML, 0o644); err != nil {
+			return nil, fmt.Errorf("writing catalog %s: %w", c, err)
 		}
 		_, _ = fmt.Fprintf(w, "Installed catalog %s (signed by %s)\n", c, verified.SignerIdentity)
 	}
