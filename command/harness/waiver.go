@@ -28,7 +28,7 @@ func waiverCmd(writerFn func() Writer) *cobra.Command {
 		Args: waiverArgs(cobra.NoArgs),
 	}
 	cmd.PersistentFlags().StringP("file", "f", waiver.DefaultFile, "Waiver file")
-	cmd.AddCommand(waiverAddCmd(writerFn), waiverListCmd(writerFn))
+	cmd.AddCommand(waiverAddCmd(writerFn), waiverListCmd(writerFn), waiverRemoveCmd(writerFn), waiverPruneCmd(writerFn))
 	setWaiverUsageErrors(cmd)
 	return cmd
 }
