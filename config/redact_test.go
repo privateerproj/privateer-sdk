@@ -76,3 +76,25 @@ func TestNameWords(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactURL(t *testing.T) {
+	for name, tc := range map[string]struct{ value, want string }{
+		"user and password": {"https://bot:s3cret@example.com/r.git", "https://REDACTED@example.com/r.git"},
+		"token as the user": {"https://s3cret@github.com/o/r", "https://REDACTED@github.com/o/r"},
+		"another scheme":    {"postgres://app:s3cret@db:5432/x", "postgres://REDACTED@db:5432/x"},
+		"token parameter":   {"https://h/p?access_token=s3cret&page=2", "https://h/p?access_token=REDACTED&page=2"},
+		"Azure SAS":         {"https://a.blob.core.windows.net/c?sv=1&sig=s3cret", "https://a.blob.core.windows.net/c?sig=REDACTED&sv=1"},
+		"S3 signature":      {"https://b.s3.amazonaws.com/k?X-Amz-Signature=s3cret", "https://b.s3.amazonaws.com/k?X-Amz-Signature=REDACTED"},
+		"unparsable":        {"https://bot:s3cret@exa mple.com", redacted},
+
+		// Left as written.
+		"plain URL":           {"https://example.com/path?page=2", "https://example.com/path?page=2"},
+		"unparsable, no user": {"https://exa mple.com", "https://exa mple.com"},
+		"email address":       {"someone@example.com", "someone@example.com"},
+		"ordinary text":       {"main", "main"},
+	} {
+		if got := redactURL(tc.value); got != tc.want {
+			t.Errorf("%s: redactURL(%q) = %q, want %q", name, tc.value, got, tc.want)
+		}
+	}
+}

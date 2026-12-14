@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/url"
 	"slices"
 	"strings"
 	"unicode"
@@ -49,6 +50,8 @@ func sanitizeValue(key string, value interface{}) interface{} {
 			sanitized[i] = sanitizeValue(key, elem)
 		}
 		return sanitized
+	case string:
+		return redactURL(typed)
 	default:
 		return value
 	}
@@ -82,4 +85,47 @@ func nameWords(key string) []string {
 	return strings.FieldsFunc(strings.ToLower(spaced.String()), func(r rune) bool {
 		return r == '_' || r == '-' || r == '.'
 	})
+}
+
+// redactURL removes the credentials a URL can carry: the user information
+// before the host, which is often a token on its own, and the values of query
+// parameters that are credentials or signatures. Anything that is not a URL
+// with such a part is returned as it is.
+func redactURL(value string) string {
+	if !strings.Contains(value, "://") {
+		return value
+	}
+	parsed, err := url.Parse(strings.TrimSpace(value))
+	if err != nil {
+		// It cannot be taken apart, so it is only safe to log if it has no
+		// place for user information.
+		if strings.Contains(value, "@") {
+			return redacted
+		}
+		return value
+	}
+	changed := false
+	if parsed.User != nil {
+		parsed.User = url.User(redacted)
+		changed = true
+	}
+	query := parsed.Query()
+	for name := range query {
+		if isSensitiveKey(name) || isSignatureParameter(name) {
+			query.Set(name, redacted)
+			changed = true
+		}
+	}
+	if !changed {
+		return value
+	}
+	parsed.RawQuery = query.Encode()
+	return parsed.String()
+}
+
+// isSignatureParameter reports whether name is a query parameter that signs a
+// URL, such as sig in an Azure SAS URL or X-Amz-Signature in an S3 one.
+func isSignatureParameter(name string) bool {
+	lower := strings.ToLower(name)
+	return lower == "sig" || strings.HasSuffix(lower, "signature")
 }
