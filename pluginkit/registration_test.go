@@ -72,9 +72,8 @@ func repositorySteps(ids ...string) map[string][]repositoryStep {
 	return steps
 }
 
-// loading returns a loader for payload. Mobilize tells loaders apart by their
-// code, not by what they capture, so two loaders that must stay distinct cannot
-// both come from here.
+// loading returns a loader for payload. Do not use it for two loaders that must
+// stay distinct: because of #524, Mobilize treats them as one.
 func loading(payload any, calls *int) pluginkit.DataLoader {
 	return func(*config.Config) (any, error) {
 		if calls != nil {
