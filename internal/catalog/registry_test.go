@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -18,10 +19,14 @@ import (
 	"github.com/privateerproj/privateer-sdk/pluginkit"
 )
 
-// These tests run Fetch against a real hub lookup and registry pull. Only
-// signature verification is replaced, where a test needs it to succeed.
+// These tests run Fetch against a real hub lookup and registry pull. Where a
+// test needs verification to succeed, the whole verify step is replaced: not
+// only the signature check but the digest walk, media type check and YAML
+// parse, which internal/verify covers.
 
 var servedCatalog = pluginkit.CatalogCoordinate{Namespace: "acme", ID: "baseline", Version: "v1"}
+
+const catalogYAML = "title: baseline\n"
 
 const hubSigner = "https://github.com/acme/catalogs/.github/workflows/release.yml"
 
@@ -32,7 +37,12 @@ func catalogServer(t *testing.T, recorded, signer string) *ocitest.Registry {
 	viper.Reset()
 	t.Cleanup(viper.Reset)
 	r := ocitest.New(t)
-	manifest := r.PutManifest("acme/baseline", "v1", ocispec.MediaTypeImageManifest, []byte(`{"schemaVersion":2}`))
+	layer := r.PutBlob("acme/baseline", "application/vnd.gemara.artifact.v1+yaml", []byte(catalogYAML))
+	data, err := json.Marshal(ocispec.Manifest{MediaType: ocispec.MediaTypeImageManifest, Layers: []ocispec.Descriptor{layer}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := r.PutManifest("acme/baseline", "v1", ocispec.MediaTypeImageManifest, data)
 	if recorded == "match" {
 		recorded = manifest.Digest.String()
 	}
@@ -44,13 +54,22 @@ func catalogServer(t *testing.T, recorded, signer string) *ocitest.Registry {
 	return r
 }
 
-// acceptingFetcher stands in for signature verification and records the policy
+// acceptingFetcher replaces the verify step with one that accepts what was
+// pulled, returning the manifest's first layer unchecked, and records the policy
 // Fetch asked it to enforce.
 func acceptingFetcher(w io.Writer, dir string, policy *verify.IdentityPolicy) *Fetcher {
 	f := NewFetcher(w, oci.NewClient(), nil).WithBinariesDir(dir)
-	f.verifyCatalog = func(_ context.Context, fetched *oci.FetchedIndex, p verify.IdentityPolicy) (*verify.VerifiedCatalog, error) {
+	f.verifyCatalog = func(ctx context.Context, fetched *oci.FetchedIndex, p verify.IdentityPolicy) (*verify.VerifiedCatalog, error) {
 		*policy = p
-		return &verify.VerifiedCatalog{YAML: fetched.IndexBytes, SignerIdentity: hubSigner}, nil
+		var manifest ocispec.Manifest
+		if err := json.Unmarshal(fetched.IndexBytes, &manifest); err != nil {
+			return nil, err
+		}
+		layer, err := oci.FetchBytes(ctx, fetched.Target(), manifest.Layers[0], 1<<20)
+		if err != nil {
+			return nil, err
+		}
+		return &verify.VerifiedCatalog{YAML: layer, SignerIdentity: hubSigner}, nil
 	}
 	return f
 }
@@ -65,8 +84,8 @@ func TestFetch_PullsFromTheAdvertisedRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	if string(got.YAML) != `{"schemaVersion":2}` {
-		t.Errorf("verified bytes = %q, want the registry's manifest", got.YAML)
+	if string(got.YAML) != catalogYAML {
+		t.Errorf("catalog = %q, want the registry's layer", got.YAML)
 	}
 	if policy.PinnedIdentity != hubSigner {
 		t.Errorf("pinned = %q, want the hub's identity on a first fetch", policy.PinnedIdentity)
@@ -182,7 +201,7 @@ func TestInstall_FromTheRegistry(t *testing.T) {
 	}
 
 	cached, err := os.ReadFile(pluginkit.CatalogCachePath(dir, servedCatalog))
-	if err != nil || string(cached) != `{"schemaVersion":2}` {
+	if err != nil || string(cached) != catalogYAML {
 		t.Errorf("cached = %q, %v", cached, err)
 	}
 	pin, err := readCatalogPin(pluginkit.CatalogPinPath(dir, servedCatalog))

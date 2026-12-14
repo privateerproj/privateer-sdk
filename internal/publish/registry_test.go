@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/internal/oci"
 	"github.com/privateerproj/privateer-sdk/internal/ocitest"
@@ -21,6 +22,11 @@ const helloRepository = "acme/plugins/hello"
 
 func publishTo(t *testing.T, r *ocitest.Registry, w io.Writer) error {
 	t.Helper()
+	// Without this the hub URL falls back to the real grc.store, and a call to
+	// it would leave the machine unnoticed.
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	viper.Set("hub-url", r.URL())
 	return Publish(context.Background(), w, Params{
 		DistDir:         writeMinimalDist(t),
 		Registry:        r.URL(),
