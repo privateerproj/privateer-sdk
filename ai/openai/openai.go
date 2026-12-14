@@ -67,6 +67,7 @@ type choice struct {
 // structured-output request sets Refusal and leaves Content null.
 type choiceMessage struct {
 	Content string `json:"content"`
+	Refusal string `json:"refusal"`
 }
 
 // chatCompletionsResponse models the slice of the response the adapter
@@ -171,6 +172,12 @@ func (c *Client) Analyze(ctx context.Context, prompt, content string, schema *pr
 	}
 	if len(parsed.Choices) == 0 {
 		return nil, &provider.Error{Kind: provider.ErrorKindInvalidResponse, Provider: Provider, Message: "openai response did not include any choices"}
+	}
+
+	// A model can decline with HTTP 200; there is no usable answer in that
+	// case, and an empty one must not read as the model's verdict.
+	if refusal := strings.TrimSpace(parsed.Choices[0].Message.Refusal); refusal != "" {
+		return nil, &provider.Error{Kind: provider.ErrorKindProviderError, Provider: Provider, Message: "openai declined the request: " + refusal}
 	}
 
 	messageContent := parsed.Choices[0].Message.Content
