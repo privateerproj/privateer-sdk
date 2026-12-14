@@ -78,6 +78,26 @@ func TestPublishManifest_DerivesEverythingFromFieldsAndCatalog(t *testing.T) {
 	}
 }
 
+// grc.store serves a catalog under slug(metadata.id), so a mixed-case id must
+// publish the slug: install fetches the evaluates coordinate and would otherwise
+// look for a catalog that does not exist.
+func TestPublishManifest_SlugsTheCatalogID(t *testing.T) {
+	orch := orchestratorWithCatalog("CCC.ObjStor.CN", "2026.04", "CCC.ObjStor.C01")
+	orch.Publisher = "acme"
+	setCatalogAuthor(orch, "CCC.ObjStor.CN", "finos-ccc")
+
+	m, err := orch.PublishManifest()
+	if err != nil {
+		t.Fatalf("PublishManifest: %v", err)
+	}
+	if len(m.Evaluates) != 1 {
+		t.Fatalf("expected 1 evaluates entry, got %d", len(m.Evaluates))
+	}
+	if got := m.Evaluates[0].Catalog; got != "finos-ccc/ccc.objstor.cn" {
+		t.Errorf("catalog = %q, want finos-ccc/ccc.objstor.cn (the grc.store slug)", got)
+	}
+}
+
 func TestPublishManifest_FailsClosed(t *testing.T) {
 	t.Run("no publisher", func(t *testing.T) {
 		orch := orchestratorWithCatalog("c", "1", "R1") // PluginName set, Publisher not
@@ -288,6 +308,80 @@ func TestPublishManifest_CatalogNamespaces(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "not a valid namespace") {
 			t.Errorf("expected 'not a valid namespace' error, got: %v", err)
+		}
+	})
+
+	// The hub serves namespaces in slug form, so a raw author id or override
+	// like "FINOS" or "FINOS CCC" names a coordinate nothing can fetch.
+	t.Run("author id that is not a slug errors", func(t *testing.T) {
+		orch := orchestratorWithCatalog("some-catalog", "1.0", "REQ-1")
+		orch.Publisher = "acme"
+		setCatalogAuthor(orch, "some-catalog", "FINOS CCC")
+
+		_, err := orch.PublishManifest()
+		if err == nil {
+			t.Fatal("expected error for a non-slug author id, got nil")
+		}
+		if !strings.Contains(err.Error(), "not a grc.store slug") {
+			t.Errorf("expected a slug error, got: %v", err)
+		}
+	})
+
+	t.Run("invalid override that is not a slug errors", func(t *testing.T) {
+		orch := orchestratorWithCatalog("some-catalog", "1.0", "REQ-1")
+		orch.Publisher = "acme"
+		orch.CatalogNamespaces = map[string]string{"some-catalog": "FINOS"}
+
+		_, err := orch.PublishManifest()
+		if err == nil {
+			t.Fatal("expected error for non-slug override, got nil")
+		}
+		if !strings.Contains(err.Error(), "not a valid namespace") {
+			t.Errorf("expected 'not a valid namespace' error, got: %v", err)
+		}
+	})
+}
+
+// Two raw ids can slug to one hub coordinate even though AddReferenceCatalogs
+// dedupes only the exact id. Publishing both would emit duplicate evaluates
+// entries and mix one catalog's requirement ids into the other.
+func TestPublishManifest_RejectsCollidingCatalogCoordinates(t *testing.T) {
+	for _, pair := range [][2]string{{"a_b", "a-b"}, {"CCC.X", "ccc.x"}} {
+		t.Run(pair[0]+" and "+pair[1], func(t *testing.T) {
+			orch := orchestratorWithCatalog(pair[0], "1.0", "R1")
+			orch.Publisher = "acme"
+			setCatalogAuthor(orch, pair[0], "acme")
+			orch.referenceCatalogs[pair[1]] = &gemara.ControlCatalog{
+				Metadata: gemara.Metadata{Id: pair[1], Version: "1.0", Author: gemara.Actor{Id: "acme"}},
+				Controls: []gemara.Control{{Id: "R2", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "R2.T01"}}}},
+			}
+
+			_, err := orch.PublishManifest()
+			if err == nil {
+				t.Fatalf("expected an error for %q and %q resolving to one coordinate", pair[0], pair[1])
+			}
+			if !strings.Contains(err.Error(), "both resolve to") {
+				t.Errorf("expected a collision error, got: %v", err)
+			}
+		})
+	}
+
+	// Different namespaces are different coordinates, so there is no collision.
+	t.Run("distinct namespaces do not collide", func(t *testing.T) {
+		orch := orchestratorWithCatalog("a_b", "1.0", "R1")
+		orch.Publisher = "acme"
+		setCatalogAuthor(orch, "a_b", "one")
+		orch.referenceCatalogs["a-b"] = &gemara.ControlCatalog{
+			Metadata: gemara.Metadata{Id: "a-b", Version: "1.0", Author: gemara.Actor{Id: "two"}},
+			Controls: []gemara.Control{{Id: "R2", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "R2.T01"}}}},
+		}
+
+		m, err := orch.PublishManifest()
+		if err != nil {
+			t.Fatalf("PublishManifest: %v", err)
+		}
+		if len(m.Evaluates) != 2 {
+			t.Fatalf("expected 2 evaluates entries, got %d", len(m.Evaluates))
 		}
 	})
 }
