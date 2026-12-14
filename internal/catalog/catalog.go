@@ -200,11 +200,11 @@ func Install(ctx context.Context, w io.Writer, src Source, binariesDir string, c
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return nil, fmt.Errorf("creating catalog cache dir: %w", err)
 		}
-		if err := utils.WriteFileAtomic(path, verified.YAML, 0o644); err != nil {
-			return nil, fmt.Errorf("writing catalog %s: %w", c, err)
-		}
 		// Pin on first install: Fetch enforced any existing pin, so only write
 		// when there is none. A failure here is fatal, like Fetch's errors.
+		// The pin is written before the catalog because a cached catalog is
+		// never fetched again: written after it, a failed or interrupted pin
+		// write would leave the catalog installed with no pin for good.
 		pinPath := pluginkit.CatalogPinPath(binariesDir, c)
 		localPin, err := readCatalogPin(pinPath)
 		if err != nil {
@@ -214,6 +214,9 @@ func Install(ctx context.Context, w io.Writer, src Source, binariesDir string, c
 			if err := writeCatalogPin(pinPath, verified.SignerIdentity); err != nil {
 				return nil, fmt.Errorf("saving catalog signer pin for %s: %w", c, err)
 			}
+		}
+		if err := utils.WriteFileAtomic(path, verified.YAML, 0o644); err != nil {
+			return nil, fmt.Errorf("writing catalog %s: %w", c, err)
 		}
 		_, _ = fmt.Fprintf(w, "Installed catalog %s (signed by %s)\n", c, verified.SignerIdentity)
 	}
