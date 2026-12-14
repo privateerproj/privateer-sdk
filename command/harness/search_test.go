@@ -3,9 +3,12 @@ package harness
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -17,12 +20,75 @@ import (
 // searchBufWriter is a minimal Writer capturing output and recording Flush.
 type searchBufWriter struct {
 	bytes.Buffer
-	flushed bool
+	flushed  bool
+	flushErr error
+	writeErr error
+}
+
+func (b *searchBufWriter) Write(p []byte) (int, error) {
+	if b.writeErr != nil {
+		return 0, b.writeErr
+	}
+	return b.Buffer.Write(p)
 }
 
 func (b *searchBufWriter) Flush() error {
 	b.flushed = true
-	return nil
+	return b.flushErr
+}
+
+func TestSearchCmd_FlushError(t *testing.T) {
+	searchFixture(t)
+	want := errors.New("output unavailable")
+	w := &searchBufWriter{flushErr: want}
+	cmd := GetSearchCmd(func() Writer { return w })
+	cmd.SetArgs([]string{"--json"})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	if err := cmd.Execute(); !errors.Is(err, want) {
+		t.Fatalf("Execute() error = %v, want flush error", err)
+	}
+}
+
+func TestSearchCmd_WriteErrorStillFlushes(t *testing.T) {
+	searchFixture(t)
+	writeErr := errors.New("write failed")
+	flushErr := errors.New("flush failed")
+	for _, args := range [][]string{{"github"}, {"github", "--json"}} {
+		w := &searchBufWriter{writeErr: writeErr, flushErr: flushErr}
+		cmd := GetSearchCmd(func() Writer { return w })
+		cmd.SetArgs(args)
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+		err := cmd.Execute()
+		if !w.flushed {
+			t.Errorf("args %v: writer was not flushed", args)
+		}
+		if !errors.Is(err, writeErr) || errors.Is(err, flushErr) {
+			t.Errorf("args %v: error = %v, want original write error", args, err)
+		}
+	}
+}
+
+func TestSearchCmd_SearchErrorStillFlushes(t *testing.T) {
+	searchFixture(t)
+	manifestPath := filepath.Join(viper.GetString("binaries-path"), "plugins.json")
+	if err := os.WriteFile(manifestPath, []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	flushErr := errors.New("flush failed")
+	w := &searchBufWriter{flushErr: flushErr}
+	cmd := GetSearchCmd(func() Writer { return w })
+	cmd.SetArgs([]string{"--json"})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	err := cmd.Execute()
+	if !w.flushed {
+		t.Error("writer was not flushed after search failure")
+	}
+	if err == nil || !strings.Contains(err.Error(), "loading plugin manifest") || errors.Is(err, flushErr) {
+		t.Errorf("error = %v, want manifest error rather than flush error", err)
+	}
 }
 
 // searchFixture serves a hub listing two plugins, one signed, and an empty

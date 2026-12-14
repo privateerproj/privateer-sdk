@@ -85,6 +85,21 @@ func runSearchText(t *testing.T, hub pluginBrowser, opts SearchOptions) (string,
 	return buf.String(), err
 }
 
+type searchWriteError struct{ err error }
+
+func (w searchWriteError) Write([]byte) (int, error) { return 0, w.err }
+
+func TestSearch_TextWriteError(t *testing.T) {
+	setupSearchManifest(t)
+	want := errors.New("output unavailable")
+	for _, items := range [][]oci.BrowseItem{nil, {searchItem("openssf/repo", "1.0.0", true)}} {
+		err := search(context.Background(), searchWriteError{want}, &searchHubStub{items: items}, searchHubURL, SearchOptions{})
+		if !errors.Is(err, want) {
+			t.Errorf("search with %d items: got %v, want output error", len(items), err)
+		}
+	}
+}
+
 func searchCoords(results []SearchResult) string {
 	var out []string
 	for _, r := range results {
