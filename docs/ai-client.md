@@ -25,8 +25,11 @@ not something a plugin hardcodes.
 
 `ai_provider` alone turns AI on. When it is unset, empty or `none`, AI is off
 and the other `ai_*` settings are ignored, so a target can opt out of settings
-it inherits. From the environment, use `none`: an empty `PVTR_AI_PROVIDER=`
-counts as unset. When AI is on and misconfigured, the run stops before
+it inherits. An empty
+`PVTR_AI_PROVIDER=` counts as unset, and `PVTR_AI_PROVIDER=none` overrides only
+the top-level key. To turn AI off for every target from the environment, see
+[Turning AI off for one target](ai-assist.md#turning-ai-off-for-one-target).
+When AI is on and misconfigured, the run stops before
 evaluation begins.
 
 `ai.NewClientWithAIConfig(ai.Config)` is the lower-level primitive that `NewClient`

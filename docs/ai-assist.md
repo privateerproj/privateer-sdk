@@ -50,7 +50,9 @@ targets:
 ### Turning AI off for one target
 
 Set `ai_provider` to `none` in the target's vars. It wins over the top level and
-the environment, so nothing from that target is sent to a model:
+over `PVTR_AI_PROVIDER`, so the config file alone keeps that target away from a
+model. The `PVTR_VARS_AI_PROVIDER` and `PVTR_TARGETS_<TARGET>_VARS_AI_PROVIDER`
+environment variables are applied after the target's vars and do override it:
 
 ```yaml
 ai_provider: openai
@@ -62,9 +64,18 @@ targets:
       ai_provider: none
 ```
 
-To turn AI off with an environment variable, use `PVTR_AI_PROVIDER=none`. An
-empty `PVTR_AI_PROVIDER=` counts as unset, so the config file's provider still
-applies.
+The environment variables differ in what they override:
+
+| Variable | Overrides |
+| --- | --- |
+| `PVTR_AI_PROVIDER` | The top-level `ai_provider` only. A target or `vars` block with its own provider keeps it |
+| `PVTR_VARS_AI_PROVIDER` | The config file for every target |
+| `PVTR_TARGETS_<TARGET>_VARS_AI_PROVIDER` | Everything, for that target, including `PVTR_VARS_AI_PROVIDER` |
+
+To turn AI off for a whole run, such as a CI job that must not send repository
+contents to a model, set `PVTR_VARS_AI_PROVIDER=none` and make sure no
+per-target variable turns it back on. An empty `PVTR_AI_PROVIDER=` counts as
+unset, so the config file's provider still applies.
 
 ### When the settings are wrong
 
