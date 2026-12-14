@@ -1,6 +1,7 @@
 package command
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -437,4 +438,109 @@ func TestGeneratePlugin_SourcePathLiteralPercent(t *testing.T) {
 			t.Errorf("expected InternalError (%d), got %d", InternalError, code)
 		}
 	})
+}
+
+// TestGeneratePlugin_DependencyUpdateErrorVisibleAtErrorLevel verifies issue #479:
+// when updateGeneratedPluginDependencies fails (during go get or go mod tidy),
+// generatePlugin must log an actionable diagnostic at Error level so it is visible
+// under the CLI default `-l error` log level, return InternalError (3), and leave
+// the scaffolded plugin files intact on disk.
+func TestGeneratePlugin_DependencyUpdateErrorVisibleAtErrorLevel(t *testing.T) {
+	origExecCommand := execCommand
+	t.Cleanup(func() { execCommand = origExecCommand })
+
+	tests := []struct {
+		name           string
+		failStep       string
+		underlyingErr  string
+		wantCmdCount   int
+		wantErrContext string
+	}{
+		{
+			name:           "go get failure",
+			failStep:       "get",
+			underlyingErr:  "simulated go get failure: executable file not found",
+			wantCmdCount:   1,
+			wantErrContext: "failed to get latest privateer-sdk",
+		},
+		{
+			name:           "go mod tidy failure",
+			failStep:       "mod",
+			underlyingErr:  "simulated go mod tidy failure: network disabled",
+			wantCmdCount:   2,
+			wantErrContext: "failed to tidy go.mod",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			prevExec := execCommand
+			t.Cleanup(func() { execCommand = prevExec })
+
+			var calls [][]string
+			execCommand = func(dir string, name string, args ...string) error {
+				calls = append(calls, append([]string{name}, args...))
+				if len(args) > 0 && args[0] == tc.failStep {
+					return errors.New(tc.underlyingErr)
+				}
+				return nil
+			}
+
+			catalogDir := t.TempDir()
+			sourcePath := writeTestCatalog(t, catalogDir, "catalog.yaml", "DEP-TEST")
+
+			templatesDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(templatesDir, "go.mod.tmpl"), []byte("module github.com/{{.Organization}}/{{.ServiceName}}\n\ngo 1.24\n"), 0644); err != nil {
+				t.Fatalf("failed to write go.mod template: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(templatesDir, "main.go.tmpl"), []byte("package main\n// {{.Metadata.Id}}\n"), 0644); err != nil {
+				t.Fatalf("failed to write main.go template: %v", err)
+			}
+
+			outDir := filepath.Join(t.TempDir(), "out-plugin")
+			var logBuf bytes.Buffer
+			logger := hclog.New(&hclog.LoggerOptions{
+				Level:  hclog.Error,
+				Output: &logBuf,
+			})
+
+			code := generatePlugin(logger, PluginConfig{
+				TemplatesDir: templatesDir,
+				SourcePath:   sourcePath,
+				OutputDir:    outDir,
+				ServiceName:  "dep-svc",
+				Organization: "dep-org",
+			})
+
+			if code != InternalError {
+				t.Fatalf("expected InternalError (%d), got %d", InternalError, code)
+			}
+			if len(calls) != tc.wantCmdCount {
+				t.Errorf("expected %d execCommand call(s), got %d (%v)", tc.wantCmdCount, len(calls), calls)
+			}
+
+			logged := logBuf.String()
+			for _, want := range []string{
+				"[ERROR]",
+				"plugin generated, but updating its dependencies failed:",
+				tc.wantErrContext,
+				tc.underlyingErr,
+				"run `go get github.com/privateerproj/privateer-sdk@latest && go mod tidy` in " + outDir,
+			} {
+				if !strings.Contains(logged, want) {
+					t.Errorf("expected error log to contain %q, got:\n%s", want, logged)
+				}
+			}
+
+			for _, relPath := range []string{
+				"go.mod",
+				"main.go",
+				filepath.Join("data", "catalogs", "catalog_DEP_TEST_1_0_0.yaml"),
+			} {
+				if _, err := os.Stat(filepath.Join(outDir, relPath)); err != nil {
+					t.Errorf("expected generated file %s to remain on disk: %v", relPath, err)
+				}
+			}
+		})
+	}
 }

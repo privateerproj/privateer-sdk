@@ -4,6 +4,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"testing"
 
@@ -374,5 +375,246 @@ func TestGetInt_Bounds(t *testing.T) {
 	}
 	if got := c.GetInt("min"); got != math.MinInt {
 		t.Errorf("GetInt(min) = %d", got)
+	}
+}
+
+func TestSliceGetters_TypedAndEdgeCases(t *testing.T) {
+	t.Run("typed slices and nil vs empty", func(t *testing.T) {
+		var nilStrs []string
+		var nilInts []int
+		var nilBools []bool
+		var nilAny []interface{}
+
+		c := Config{Vars: map[string]interface{}{
+			"typed_strs":     []string{"alpha", "beta"},
+			"typed_ints":     []int{80, 443},
+			"typed_bools":    []bool{true, false},
+			"empty_typed":    []string{},
+			"empty_any":      []interface{}{},
+			"nil_strs":       nilStrs,
+			"nil_ints":       nilInts,
+			"nil_bools":      nilBools,
+			"nil_any":        nilAny,
+			"int64_slice":    []int64{10, 20},
+			"float64_whole":  []float64{1, 2},
+			"float64_frac":   []float64{1, 2.5},
+			"comma_string":   "alpha,beta",
+			"scalar_int":     42,
+			"scalar_bool":    true,
+			"map_val":        map[string]interface{}{"a": 1},
+			"mixed_strs":     []interface{}{"alpha", 42},
+			"nil_elem_str":   []interface{}{"alpha", nil},
+			"mixed_int_str":  []interface{}{80, "443"},
+			"mixed_int_bool": []interface{}{80, true},
+			"nil_elem_int":   []interface{}{80, nil},
+			"frac_any":       []interface{}{80, 2.5},
+			"nan_any":        []interface{}{80, math.NaN()},
+			"inf_any":        []interface{}{80, math.Inf(1)},
+			"huge_float":     []interface{}{80, 1e30},
+			"at_2_63":        []interface{}{80, float64(1 << 63)},
+			"uint64_max":     []interface{}{uint64(1), uint64(math.MaxUint64)},
+			"mixed_bool_str": []interface{}{true, "false"},
+			"mixed_bool_int": []interface{}{true, 1},
+			"nil_elem_bool":  []interface{}{true, nil},
+		}}
+
+		if got, want := c.GetStringSlice("typed_strs"), []string{"alpha", "beta"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("GetStringSlice(typed_strs) = %#v, want %#v", got, want)
+		}
+		if got, want := c.GetIntSlice("typed_ints"), []int{80, 443}; !reflect.DeepEqual(got, want) {
+			t.Errorf("GetIntSlice(typed_ints) = %#v, want %#v", got, want)
+		}
+		if got, want := c.GetBoolSlice("typed_bools"), []bool{true, false}; !reflect.DeepEqual(got, want) {
+			t.Errorf("GetBoolSlice(typed_bools) = %#v, want %#v", got, want)
+		}
+
+		for _, key := range []string{"empty_typed", "empty_any"} {
+			if got := c.GetStringSlice(key); got == nil || len(got) != 0 {
+				t.Errorf("GetStringSlice(%s) = %#v, want non-nil empty slice", key, got)
+			}
+		}
+		if got := c.GetIntSlice("empty_any"); got == nil || len(got) != 0 {
+			t.Errorf("GetIntSlice(empty_any) = %#v, want non-nil empty slice", got)
+		}
+		if got := c.GetBoolSlice("empty_any"); got == nil || len(got) != 0 {
+			t.Errorf("GetBoolSlice(empty_any) = %#v, want non-nil empty slice", got)
+		}
+
+		for _, key := range []string{"missing", "nil_strs", "nil_any", "comma_string", "scalar_int", "scalar_bool", "map_val", "typed_ints", "typed_bools", "mixed_strs", "nil_elem_str"} {
+			if got := c.GetStringSlice(key); got != nil {
+				t.Errorf("GetStringSlice(%s) = %#v, want nil", key, got)
+			}
+		}
+
+		if got, want := c.GetIntSlice("int64_slice"), []int{10, 20}; !reflect.DeepEqual(got, want) {
+			t.Errorf("GetIntSlice(int64_slice) = %#v, want %#v", got, want)
+		}
+		if got, want := c.GetIntSlice("float64_whole"), []int{1, 2}; !reflect.DeepEqual(got, want) {
+			t.Errorf("GetIntSlice(float64_whole) = %#v, want %#v", got, want)
+		}
+		for _, key := range []string{"missing", "nil_ints", "nil_any", "comma_string", "scalar_int", "scalar_bool", "map_val", "typed_strs", "typed_bools", "float64_frac", "mixed_int_str", "mixed_int_bool", "nil_elem_int", "frac_any", "nan_any", "inf_any", "huge_float", "at_2_63", "uint64_max"} {
+			if got := c.GetIntSlice(key); got != nil {
+				t.Errorf("GetIntSlice(%s) = %#v, want nil", key, got)
+			}
+		}
+
+		for _, key := range []string{"missing", "nil_bools", "nil_any", "comma_string", "scalar_int", "scalar_bool", "map_val", "typed_strs", "typed_ints", "mixed_bool_str", "mixed_bool_int", "nil_elem_bool"} {
+			if got := c.GetBoolSlice(key); got != nil {
+				t.Errorf("GetBoolSlice(%s) = %#v, want nil", key, got)
+			}
+		}
+	})
+}
+
+var sliceConfigFiles = map[string]string{
+	"config.yaml": `
+vars:
+  names: [alpha, beta]
+  ports: [80, 443]
+  flags: [true, false]
+  empty: []
+  nullval:
+  mixed_str: [alpha, 1]
+  mixed_int: [80, "443"]
+  frac_int: [80, 2.5]
+  mixed_bool: [true, "false"]
+targets:
+  svc:
+    plugin: p
+    policy: {catalogs: [c], applicability: [a]}
+    vars:
+      target_names: [gamma, delta]
+      target_ports: [8080, 8443]
+      target_flags: [false, true]
+`,
+	"config.json": `{
+  "vars": {
+    "names": ["alpha", "beta"],
+    "ports": [80, 443],
+    "flags": [true, false],
+    "empty": [],
+    "nullval": null,
+    "mixed_str": ["alpha", 1],
+    "mixed_int": [80, "443"],
+    "frac_int": [80, 2.5],
+    "huge_int": [80, 1e30],
+    "mixed_bool": [true, "false"]
+  },
+  "targets": {
+    "svc": {
+      "plugin": "p",
+      "policy": {"catalogs": ["c"], "applicability": ["a"]},
+      "vars": {
+        "target_names": ["gamma", "delta"],
+        "target_ports": [8080, 8443],
+        "target_flags": [false, true]
+      }
+    }
+  }
+}`,
+	"config.toml": `
+[vars]
+names = ["alpha", "beta"]
+ports = [80, 443]
+flags = [true, false]
+empty = []
+mixed_str = ["alpha", 1]
+mixed_int = [80, "443"]
+frac_int = [80, 2.5]
+mixed_bool = [true, "false"]
+
+[targets.svc]
+plugin = "p"
+
+[targets.svc.policy]
+catalogs = ["c"]
+applicability = ["a"]
+
+[targets.svc.vars]
+target_names = ["gamma", "delta"]
+target_ports = [8080, 8443]
+target_flags = [false, true]
+`,
+}
+
+func TestSliceGetters_DecodedConfigFormats(t *testing.T) {
+	for name, body := range sliceConfigFiles {
+		t.Run(name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			path := filepath.Join(t.TempDir(), name)
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			viper.SetConfigFile(path)
+			if err := viper.ReadInConfig(); err != nil {
+				t.Fatalf("reading %s: %v", name, err)
+			}
+			viper.Set("service", "svc")
+			c := NewConfig(nil)
+			if c.Error != nil {
+				t.Fatalf("%s: %v", name, c.Error)
+			}
+
+			if got, want := c.GetStringSlice("names"), []string{"alpha", "beta"}; !reflect.DeepEqual(got, want) {
+				t.Errorf("GetStringSlice(names) = %#v, want %#v", got, want)
+			}
+			if got, want := c.GetIntSlice("ports"), []int{80, 443}; !reflect.DeepEqual(got, want) {
+				t.Errorf("GetIntSlice(ports) = %#v, want %#v", got, want)
+			}
+			if got, want := c.GetBoolSlice("flags"), []bool{true, false}; !reflect.DeepEqual(got, want) {
+				t.Errorf("GetBoolSlice(flags) = %#v, want %#v", got, want)
+			}
+
+			if got, want := c.GetStringSlice("target_names"), []string{"gamma", "delta"}; !reflect.DeepEqual(got, want) {
+				t.Errorf("GetStringSlice(target_names) = %#v, want %#v", got, want)
+			}
+			if got, want := c.GetIntSlice("target_ports"), []int{8080, 8443}; !reflect.DeepEqual(got, want) {
+				t.Errorf("GetIntSlice(target_ports) = %#v, want %#v", got, want)
+			}
+			if got, want := c.GetBoolSlice("target_flags"), []bool{false, true}; !reflect.DeepEqual(got, want) {
+				t.Errorf("GetBoolSlice(target_flags) = %#v, want %#v", got, want)
+			}
+
+			if got := c.GetStringSlice("empty"); got == nil || len(got) != 0 {
+				t.Errorf("GetStringSlice(empty) = %#v, want non-nil empty slice", got)
+			}
+			if got := c.GetIntSlice("empty"); got == nil || len(got) != 0 {
+				t.Errorf("GetIntSlice(empty) = %#v, want non-nil empty slice", got)
+			}
+			if got := c.GetBoolSlice("empty"); got == nil || len(got) != 0 {
+				t.Errorf("GetBoolSlice(empty) = %#v, want non-nil empty slice", got)
+			}
+
+			if got := c.GetIntSlice("frac_int"); got != nil {
+				t.Errorf("GetIntSlice(frac_int) = %#v, want nil", got)
+			}
+			if got := c.GetStringSlice("missing"); got != nil {
+				t.Errorf("GetStringSlice(missing) = %#v, want nil", got)
+			}
+
+			if name != "config.toml" {
+				if got := c.GetStringSlice("nullval"); got != nil {
+					t.Errorf("nullval = %#v, want nil", got)
+				}
+			}
+			for _, fn := range []struct {
+				key string
+				got interface{}
+			}{
+				{"mixed_str", c.GetStringSlice("mixed_str")},
+				{"mixed_int", c.GetIntSlice("mixed_int")},
+				{"mixed_bool", c.GetBoolSlice("mixed_bool")},
+			} {
+				if !reflect.ValueOf(fn.got).IsNil() {
+					t.Errorf("%s = %#v, want nil", fn.key, fn.got)
+				}
+			}
+			if name == "config.json" {
+				if got := c.GetIntSlice("huge_int"); got != nil {
+					t.Errorf("GetIntSlice(huge_int) = %#v, want nil", got)
+				}
+			}
+		})
 	}
 }
