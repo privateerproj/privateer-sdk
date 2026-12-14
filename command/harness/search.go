@@ -1,6 +1,8 @@
 package harness
 
 import (
+	"errors"
+
 	"github.com/spf13/cobra"
 
 	"github.com/privateerproj/privateer-sdk/internal/install"
@@ -21,8 +23,8 @@ func searchCmd(writerFn func() Writer) *cobra.Command {
 			"Presence on grc.store is discovery, not curation: install still verifies each plugin's " +
 			"signature. Use pvtr info <plugin> to see a plugin's releases and signer before installing.\n\n" +
 			"Exit status: 0 when the search completes, including when no plugins match; 3 when the " +
-			"hub cannot be reached, the manifest cannot be read, or output cannot be written or flushed; " +
-			"and 4 for an invalid flag.",
+			"hub lookup fails, the manifest cannot be read, or output cannot be written or flushed; " +
+			"and 4 for an unreadable config or invalid flag.",
 		Example: "  pvtr search github\n" +
 			"  pvtr search openssf repo\n" +
 			"  pvtr search --signed --json",
@@ -48,11 +50,13 @@ func searchCmd(writerFn func() Writer) *cobra.Command {
 	return cmd
 }
 
-// searchExitError maps operational failures to the shared internal-error code.
-// The wrapper retains the original error for errors.Is and errors.As.
+// searchExitError maps configuration and operational failures to their exit codes.
 func searchExitError(err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, install.ErrConfigUnreadable) {
+		return &ExitCodeError{Code: BadUsage, Err: err}
 	}
 	return &ExitCodeError{Code: InternalError, Err: err}
 }
