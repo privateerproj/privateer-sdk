@@ -112,15 +112,14 @@ func (v *EvaluationOrchestrator) apiCallsReported() (int, bool) {
 	}
 
 	add(v.Payload)
-	// possibleSuites, not Evaluation_Suites: payload-only mode leaves
-	// Evaluation_Suites empty. loadPayload runs only the planned suites'
-	// loaders and clears every other suite's payload, so add skips those as
-	// nil. The loader guard skips suites sharing v.Payload, so nothing
-	// double-counts.
-	for _, suite := range v.possibleSuites {
-		if suite.loader != nil {
-			add(suite.payload)
-		}
+	// Each payload a suite loader returned in this run, once. Suites that
+	// share a loader share its payload, and the pointer check above cannot
+	// tell a shared value payload apart, such as a struct that embeds
+	// *APICallCounter as APICallCounter documents, so counting per suite
+	// would add the same calls once for every suite. Suites without a loader
+	// use v.Payload, counted above.
+	for _, payload := range v.suitePayloads {
+		add(payload)
 	}
 	return total, found
 }

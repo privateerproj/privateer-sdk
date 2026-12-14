@@ -68,6 +68,10 @@ type EvaluationOrchestrator struct {
 	changeManager      *ChangeManager
 	targetBuilder      TargetBuilder
 	benchmark          *BenchmarkReport
+	// suitePayloads holds what each suite loader returned when it ran in this
+	// run's loadPayload, once per loader run, so the benchmark counts each
+	// payload's API calls once however many suites share it.
+	suitePayloads []any
 	// sarifConverter replaces SARIF conversion in tests. We can't force a
 	// failure that reaches the conversion error branch in WriteResults except
 	// by mocking the function, so tests replace it with a broken one. Nil uses
@@ -887,6 +891,7 @@ func (v *EvaluationOrchestrator) loadPayload(suites []*EvaluationSuite) (err err
 	for _, suite := range v.possibleSuites {
 		suite.payload = nil
 	}
+	v.suitePayloads = nil
 
 	if v.loader != nil {
 		key := loaderKey(v.loader)
@@ -915,6 +920,7 @@ func (v *EvaluationOrchestrator) loadPayload(suites []*EvaluationSuite) (err err
 			}
 			suite.payload = data
 			cache[key] = data
+			v.suitePayloads = append(v.suitePayloads, data)
 		} else {
 			suite.payload = v.Payload
 		}

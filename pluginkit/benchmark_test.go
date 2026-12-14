@@ -476,3 +476,102 @@ func TestBenchmark_UnwritableReport_FailsMobilize(t *testing.T) {
 		t.Errorf("expected InternalError so the harness reports the real cause, got %d", code)
 	}
 }
+
+// counterPayload is the payload shape APICallCounter documents: a struct
+// returned by value that embeds the counter pointer.
+type counterPayload struct {
+	Owner string
+	*APICallCounter
+}
+
+// payloadCounting returns a payload that reports calls API calls, as if
+// loading it had made that many requests.
+func payloadCounting(calls int64) (any, error) {
+	counter := &APICallCounter{}
+	counter.n.Add(calls)
+	return counterPayload{Owner: "acme", APICallCounter: counter}, nil
+}
+
+// Separate functions, not closures from one constructor: loaders are told
+// apart by their code.
+func loadFive(*config.Config) (any, error)  { return payloadCounting(5) }
+func loadThree(*config.Config) (any, error) { return payloadCounting(3) }
+func loadFour(*config.Config) (any, error)  { return payloadCounting(4) }
+
+// benchmarkAPICalls runs a benchmark over the catalogs in ids, each suite
+// with the loader at the same index, and returns the report's api-calls.
+func benchmarkAPICalls(t *testing.T, orchestratorLoader DataLoader, payloadOnly bool, ids []string, loaders []DataLoader) int {
+	t.Helper()
+	tmpDir := t.TempDir()
+	cfg := setBasicConfig()
+	cfg.Policy.ControlCatalogs = ids
+	cfg.Write = false
+	cfg.WriteDirectory = tmpDir
+	cfg.Benchmark = true
+	cfg.BenchmarkPayloadOnly = payloadOnly
+
+	orchestrator := &EvaluationOrchestrator{
+		ServiceName: "test-service",
+		PluginName:  "test-plugin",
+		config:      cfg,
+		loader:      orchestratorLoader,
+	}
+	for i, id := range ids {
+		catalog := getTestCatalogWithID(id)
+		orchestrator.possibleSuites = append(orchestrator.possibleSuites, &EvaluationSuite{
+			CatalogId: id, catalog: catalog, source: catalog, config: cfg,
+			steps: createPassingStepsMap(), loader: loaders[i],
+		})
+	}
+	if err := orchestrator.Mobilize(); err != nil {
+		t.Fatalf("Mobilize failed: %v", err)
+	}
+
+	data, err := os.ReadFile(path.Join(tmpDir, "test-service", BenchmarkFileName))
+	if err != nil {
+		t.Fatalf("expected benchmark report: %v", err)
+	}
+	var report BenchmarkReport
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatalf("benchmark report is not valid JSON: %v", err)
+	}
+	if report.APICalls == nil {
+		t.Fatal("expected api-calls in the report, got none")
+	}
+	return *report.APICalls
+}
+
+// Suites that share a loader share one payload, and its API calls are
+// counted once, not once per suite. The payload is a value, so the pointer
+// check alone cannot see that it is shared.
+func TestBenchmark_SharedValuePayloadCountedOnce(t *testing.T) {
+	ids := []string{"cat-a", "cat-b", "cat-c"}
+
+	t.Run("suites sharing a loader", func(t *testing.T) {
+		load := DataLoader(loadFive)
+		if got := benchmarkAPICalls(t, nil, false, ids, []DataLoader{load, load, load}); got != 5 {
+			t.Errorf("api-calls = %d, want 5", got)
+		}
+	})
+
+	t.Run("suites sharing the orchestrator's loader", func(t *testing.T) {
+		load := DataLoader(loadFive)
+		if got := benchmarkAPICalls(t, load, false, ids, []DataLoader{load, load, load}); got != 5 {
+			t.Errorf("api-calls = %d, want 5", got)
+		}
+	})
+
+	t.Run("payload-only run", func(t *testing.T) {
+		load := DataLoader(loadFive)
+		if got := benchmarkAPICalls(t, nil, true, ids, []DataLoader{load, load, load}); got != 5 {
+			t.Errorf("api-calls = %d, want 5", got)
+		}
+	})
+
+	t.Run("different loaders are each counted", func(t *testing.T) {
+		loaders := []DataLoader{loadFive, loadThree, loadFive}
+		if got := benchmarkAPICalls(t, loadFour, false, ids, loaders); got != 12 {
+			t.Errorf("api-calls = %d, want 12 (4 orchestrator + 5 shared + 3)", got)
+		}
+	})
+}
