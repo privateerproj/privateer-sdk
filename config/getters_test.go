@@ -568,3 +568,41 @@ func BenchmarkGetString_TypeMismatch(b *testing.B) {
 		_ = testConfig.GetString("intKey")
 	}
 }
+
+// The environment outranks the config file whichever alias each one uses.
+func TestTargetName_AcrossAliasesAndSources(t *testing.T) {
+	for name, tc := range map[string]struct {
+		file                  string
+		envTarget, envService string
+		ignoreEnv             bool
+		want                  string
+	}{
+		"env service over file target":  {file: "target: from-file", envService: "env-service", want: "env-service"},
+		"env target over file target":   {file: "target: from-file", envTarget: "env-target", want: "env-target"},
+		"env target over file service":  {file: "service: from-file", envTarget: "env-target", want: "env-target"},
+		"env service over file service": {file: "service: from-file", envService: "env-service", want: "env-service"},
+		"env target over env service":   {file: "target: from-file", envTarget: "env-target", envService: "env-service", want: "env-target"},
+		"file target over file service": {file: "target: from-file\nservice: other", want: "from-file"},
+		"empty env service":             {file: "target: from-file", want: "from-file"},
+		"env not read by viper":         {file: "target: from-file", envService: "env-service", ignoreEnv: true, want: "from-file"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			t.Setenv("PVTR_TARGET", tc.envTarget)
+			t.Setenv("PVTR_SERVICE", tc.envService)
+			if !tc.ignoreEnv {
+				viper.SetEnvPrefix("PVTR")
+				viper.AutomaticEnv()
+			}
+			viper.SetConfigType("yaml")
+			if err := viper.ReadConfig(strings.NewReader(tc.file)); err != nil {
+				t.Fatalf("ReadConfig: %v", err)
+			}
+
+			if got := TargetName(); got != tc.want {
+				t.Errorf("TargetName() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

@@ -80,8 +80,9 @@ func changedFlagValue(name string) (string, bool) {
 // "target" key with fallback to the legacy "service" alias. Explicitly passed
 // flags outrank env and config values regardless of which alias they use, so a
 // plugin subprocess launched with --service is immune to an inherited
-// PVTR_TARGET and an operator's -s overrides a config-file target. Within the
-// same tier, "target" wins over "service".
+// PVTR_TARGET and an operator's -s overrides a config-file target. PVTR_SERVICE
+// likewise outranks a "target" from the config file. Within the same tier,
+// "target" wins over "service".
 func TargetName() string {
 	if name, ok := changedFlagValue("target"); ok && name != "" {
 		return name
@@ -89,10 +90,24 @@ func TargetName() string {
 	if name, ok := changedFlagValue("service"); ok && name != "" {
 		return name
 	}
+	service := viper.GetString("service")
+	// Viper ranks env over file for one key, not across the two aliases, so a
+	// file's "target" would otherwise hide PVTR_SERVICE.
+	if viper.InConfig("target") && suppliedByEnv("service") && !suppliedByEnv("target") {
+		return service
+	}
 	if name := viper.GetString("target"); name != "" {
 		return name
 	}
-	return viper.GetString("service")
+	return service
+}
+
+// suppliedByEnv reports whether key's value in viper is the one in its PVTR_
+// environment variable. An empty variable supplies nothing, and neither does
+// one viper is not reading.
+func suppliedByEnv(key string) bool {
+	value := os.Getenv("PVTR_" + strings.ToUpper(key))
+	return value != "" && viper.GetString(key) == value
 }
 
 // targetsKey returns the config key holding the target definitions: "targets"
