@@ -13,9 +13,11 @@ import (
 
 	"github.com/gemaraproj/go-gemara"
 	hclog "github.com/hashicorp/go-hclog"
+	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/pluginkit"
 	"github.com/privateerproj/privateer-sdk/shared"
 )
@@ -160,6 +162,12 @@ func outcomeStep(payload any) (gemara.Result, string, gemara.ConfidenceLevel) {
 		return gemara.Failed, "test step failed", gemara.High
 	case "review":
 		return gemara.NeedsReview, "test step needs review", gemara.Low
+	case "loglevel":
+		want := cfg.GetString("want_loglevel")
+		if cfg.LogLevel != want {
+			return gemara.Failed, fmt.Sprintf("loglevel = %q, want %q", cfg.LogLevel, want), gemara.High
+		}
+		return gemara.Passed, fmt.Sprintf("loglevel = %q", cfg.LogLevel), gemara.High
 	case "panic":
 		panic("test step panicked")
 	default:
@@ -181,10 +189,11 @@ func (rawStart) Start() (int, error) {
 // processTarget is one target of a run: the plugin that serves it and the
 // vars its config gives it.
 type processTarget struct {
-	name string
-	mode string
-	vars map[string]any
-	env  []string
+	name     string
+	mode     string
+	loglevel string
+	vars     map[string]any
+	env      []string
 }
 
 // processRun sets up a host run of targets: a config file, a results
@@ -210,11 +219,15 @@ func newProcessRun(t *testing.T, targets ...processTarget) *processRun {
 	}
 	cfgTargets := map[string]any{}
 	for _, tg := range targets {
-		cfgTargets[tg.name] = map[string]any{
+		entry := map[string]any{
 			"plugin": "test/" + tg.mode,
 			"policy": map[string]any{"catalogs": []string{processCatalog}, "applicability": []string{"default"}},
 			"vars":   tg.vars,
 		}
+		if tg.loglevel != "" {
+			entry["loglevel"] = tg.loglevel
+		}
+		cfgTargets[tg.name] = entry
 	}
 	data, err := json.Marshal(map[string]any{"targets": cfgTargets})
 	if err != nil {
@@ -524,4 +537,64 @@ func TestRun_PluginProcessMerge(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestRun_PluginProcessLogLevelPrecedence runs a real plugin subprocess through
+// go-plugin's Client.Start to verify that SkipHostEnv preserves the harness's
+// PVTR_LOGLEVEL override even when the host environment already exports
+// PVTR_LOGLEVEL.
+func TestRun_PluginProcessLogLevelPrecedence(t *testing.T) {
+	tests := []struct {
+		name     string
+		hostEnv  string
+		flagArgs []string
+		want     string
+	}{
+		{
+			name:     "explicit --loglevel beats exported host PVTR_LOGLEVEL and target loglevel",
+			hostEnv:  "info",
+			flagArgs: []string{"--loglevel=debug"},
+			want:     "debug",
+		},
+		{
+			name:    "exported host PVTR_LOGLEVEL beats target loglevel when --loglevel is unset",
+			hostEnv: "info",
+			want:    "info",
+		},
+		{
+			name: "target loglevel applies when neither --loglevel nor PVTR_LOGLEVEL is set",
+			want: "warn",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PVTR_LOGLEVEL", tc.hostEnv)
+			t.Cleanup(func() { configload.BindBaseFlags(nil) })
+
+			r := newProcessRun(t, processTarget{
+				name:     "svc",
+				mode:     processPlugin,
+				loglevel: "warn",
+				vars:     map[string]any{"outcome": "loglevel", "want_loglevel": tc.want},
+			})
+
+			root := &cobra.Command{Use: "pvtr"}
+			SetBase(root)
+			if err := root.PersistentFlags().Parse(tc.flagArgs); err != nil {
+				t.Fatalf("Parse(%v): %v", tc.flagArgs, err)
+			}
+			// Rebuild the queued command now that Cobra flags have been parsed.
+			r.pkgs[0].queueCmd()
+			r.pkgs[0].Command.Env = append(r.pkgs[0].Command.Env,
+				pluginProcessEnv+"="+processPlugin,
+				startedDirEnv+"="+r.started,
+				targetEnv+"=svc",
+			)
+
+			if code := r.run(); code != TestPass {
+				t.Fatalf("exit = %d, want %d; result = %q; log:\n%s", code, TestPass, r.result("svc"), r.log.String())
+			}
+		})
+	}
 }

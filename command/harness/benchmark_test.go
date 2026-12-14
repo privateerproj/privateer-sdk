@@ -434,8 +434,22 @@ func TestBenchmarkPluginCmd_LogLevelForwarding(t *testing.T) {
 				t.Errorf("expected no --loglevel CLI arg, got %q", a)
 			}
 		}
-		if !slices.Contains(cmd.Env, "PVTR_LOGLEVEL=debug") {
-			t.Errorf("expected PVTR_LOGLEVEL=debug in env %v", cmd.Env)
+		var got string
+		for _, kv := range cmd.Env {
+			if val, ok := strings.CutPrefix(kv, "PVTR_LOGLEVEL="); ok {
+				got = val
+			}
+		}
+		if got != "debug" {
+			t.Errorf("expected last PVTR_LOGLEVEL=debug in env, got %q", got)
+		}
+	})
+
+	t.Run("benchmark client skips host env re-append", func(t *testing.T) {
+		cmd := benchmarkPluginCmd("/bin/true", "svc", "/tmp/out", false)
+		cfg := benchmarkClientConfig(cmd, hclog.NewNullLogger())
+		if !cfg.SkipHostEnv {
+			t.Error("expected SkipHostEnv=true so go-plugin does not re-append os.Environ() over PVTR_* overrides")
 		}
 	})
 }

@@ -205,6 +205,21 @@ func benchmarkPluginCmd(binPath, service, writeDir string, payloadOnly bool) *ex
 	return cmd
 }
 
+func benchmarkClientConfig(pluginCmd *exec.Cmd, logger hclog.Logger) *hcplugin.ClientConfig {
+	return &hcplugin.ClientConfig{
+		HandshakeConfig: shared.GetHandshakeConfig(),
+		Plugins:         map[string]hcplugin.Plugin{shared.PluginName: &shared.Plugin{}},
+		Cmd:             pluginCmd,
+		Logger:          logger,
+		SyncStdout:      os.Stdout,
+		SyncStderr:      os.Stderr,
+		// benchmarkPluginCmd already seeds cmd.Env from os.Environ() before
+		// appending PVTR_* overrides; skip go-plugin's second os.Environ()
+		// append so exported host env vars cannot overwrite them.
+		SkipHostEnv: true,
+	}
+}
+
 // runBenchmark executes the plugin once in benchmark mode and returns the
 // report it wrote. Failed controls are not errors — benchmarking a failing run
 // is valid — so the plugin's exit code is returned alongside the report.
@@ -223,14 +238,7 @@ func runBenchmark(binPath, service, writeDir string, payloadOnly bool) (*plugink
 		Level:  hclog.LevelFromString(viper.GetString("loglevel")),
 		Output: os.Stderr,
 	})
-	client := hcplugin.NewClient(&hcplugin.ClientConfig{
-		HandshakeConfig: shared.GetHandshakeConfig(),
-		Plugins:         map[string]hcplugin.Plugin{shared.PluginName: &shared.Plugin{}},
-		Cmd:             pluginCmd,
-		Logger:          logger,
-		SyncStdout:      os.Stdout,
-		SyncStderr:      os.Stderr,
-	})
+	client := hcplugin.NewClient(benchmarkClientConfig(pluginCmd, logger))
 	defer client.Kill()
 
 	// brackets startup, handshake, and RPC — what the plugin-side total can't see
