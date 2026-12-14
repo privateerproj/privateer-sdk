@@ -143,6 +143,12 @@ func TestResolveRelease(t *testing.T) {
 	if _, err := d.ResolveRelease("9.9.9"); err == nil {
 		t.Error("pin to a non-existent version must error")
 	}
+
+	// Hub-returned values are quoted so control characters do not reach a terminal.
+	evil := &PluginDetail{Namespace: "\x1b[2Jevil", PluginID: "p", LatestVersion: "\x1b[31m1.4.0"}
+	if _, err := evil.ResolveRelease("9.9.9"); err == nil || strings.ContainsAny(err.Error(), "\x1b") {
+		t.Errorf("control characters from the hub reached the error: %v", err)
+	}
 }
 
 func TestResolveRelease_NoVersionsPublished(t *testing.T) {
