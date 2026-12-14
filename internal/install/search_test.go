@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"text/tabwriter"
 
 	"github.com/spf13/viper"
 
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 	"github.com/privateerproj/privateer-sdk/internal/oci"
 )
@@ -24,9 +27,11 @@ const searchHubURL = "https://hub.example"
 type searchHubStub struct {
 	items []oci.BrowseItem
 	err   error
+	calls int
 }
 
 func (s *searchHubStub) Browse(context.Context) ([]oci.BrowseItem, error) {
+	s.calls++
 	return s.items, s.err
 }
 
@@ -311,5 +316,83 @@ func TestSearch_AgainstHubAPI(t *testing.T) {
 	}
 	if len(results) != 1 || results[0].Coordinate != "openssf/github-repo" || results[0].LatestVersion != "0.33.2" || !results[0].Signed {
 		t.Errorf("unexpected results: %+v", results)
+	}
+}
+
+func TestSearch_RefusesWhenConfigDidNotLoad(t *testing.T) {
+	t.Cleanup(func() {
+		configload.Record(nil)
+		viper.Reset()
+	})
+	setupSearchManifest(t)
+	manifestPath := filepath.Join(viper.GetString("binaries-path"), "plugins.json")
+	beforeManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	t.Setenv("PVTR_HUB_URL", srv.URL)
+
+	cfgPath := filepath.Join(t.TempDir(), "broken.yml")
+	viper.SetConfigFile(cfgPath)
+	loadErr := errors.New("yaml: line 2: did not find expected node content")
+	configload.Record(loadErr)
+
+	hub := searchListing()
+	for _, tc := range []struct {
+		name string
+		run  func(w *bytes.Buffer) error
+	}{
+		{
+			name: "search text",
+			run: func(w *bytes.Buffer) error {
+				return search(context.Background(), w, hub, srv.URL, SearchOptions{Terms: []string{"github"}})
+			},
+		},
+		{
+			name: "search json",
+			run: func(w *bytes.Buffer) error {
+				return search(context.Background(), w, hub, srv.URL, SearchOptions{JSON: true})
+			},
+		},
+		{
+			name: "exported Search",
+			run: func(w *bytes.Buffer) error {
+				return Search(context.Background(), w, SearchOptions{Terms: []string{"github"}, SignedOnly: true})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			err := tc.run(&out)
+			if !errors.Is(err, ErrConfigUnreadable) {
+				t.Fatalf("got %v, want ErrConfigUnreadable", err)
+			}
+			if !errors.Is(err, loadErr) {
+				t.Errorf("got %v, want underlying load error %v", err, loadErr)
+			}
+			if !strings.Contains(err.Error(), cfgPath) {
+				t.Errorf("err = %q, want config path %s", err, cfgPath)
+			}
+			if out.Len() != 0 {
+				t.Errorf("unexpected output on failed config: %q", out.String())
+			}
+		})
+	}
+	if hub.calls != 0 || hits != 0 {
+		t.Errorf("hub contacted on failed config: stub=%d http=%d", hub.calls, hits)
+	}
+	afterManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeManifest, afterManifest) {
+		t.Error("search modified plugins.json when refusing unreadable config")
 	}
 }
