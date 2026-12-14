@@ -3,10 +3,13 @@ package command
 import (
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 )
 
@@ -94,4 +97,75 @@ func TestQueueCmd_ForwardsRunFlagsToPlugin(t *testing.T) {
 			t.Errorf("plugin env lacks %s: %v", w, p.Command.Env)
 		}
 	}
+}
+
+func TestQueueCmd_LogLevelForwarding(t *testing.T) {
+	hasLogLevelArg := func(args []string) (string, bool) {
+		for _, a := range args {
+			if strings.HasPrefix(a, "--loglevel=") {
+				return a, true
+			}
+		}
+		return "", false
+	}
+
+	t.Run("omits --loglevel when flag was not explicitly passed", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(func() {
+			viper.Reset()
+			configload.BindBaseFlags(nil)
+		})
+		root := &cobra.Command{Use: "pvtr"}
+		SetBase(root)
+		if err := root.PersistentFlags().Parse(nil); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PVTR_LOGLEVEL", "debug")
+
+		p := &PluginPkg{Path: "/bin/true", ServiceTarget: "svc"}
+		p.queueCmd()
+		if arg, ok := hasLogLevelArg(p.Command.Args); ok {
+			t.Errorf("expected no --loglevel arg when flag was not set, got %q", arg)
+		}
+	})
+
+	for _, want := range []string{"debug", "error"} {
+		t.Run("forwards explicit --loglevel="+want, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(func() {
+				viper.Reset()
+				configload.BindBaseFlags(nil)
+			})
+			root := &cobra.Command{Use: "pvtr"}
+			SetBase(root)
+			if err := root.PersistentFlags().Parse([]string{"--loglevel=" + want}); err != nil {
+				t.Fatal(err)
+			}
+
+			p := &PluginPkg{Path: "/bin/true", ServiceTarget: "svc"}
+			p.queueCmd()
+			if arg, ok := hasLogLevelArg(p.Command.Args); !ok || arg != "--loglevel="+want {
+				t.Errorf("expected --loglevel=%s in args %v, got (%q, %v)", want, p.Command.Args, arg, ok)
+			}
+		})
+	}
+
+	t.Run("omits --loglevel when explicitly passed empty", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(func() {
+			viper.Reset()
+			configload.BindBaseFlags(nil)
+		})
+		root := &cobra.Command{Use: "pvtr"}
+		SetBase(root)
+		if err := root.PersistentFlags().Parse([]string{"--loglevel="}); err != nil {
+			t.Fatal(err)
+		}
+
+		p := &PluginPkg{Path: "/bin/true", ServiceTarget: "svc"}
+		p.queueCmd()
+		if arg, ok := hasLogLevelArg(p.Command.Args); ok {
+			t.Errorf("expected no --loglevel arg for empty value, got %q", arg)
+		}
+	})
 }

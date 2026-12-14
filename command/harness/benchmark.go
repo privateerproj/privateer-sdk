@@ -18,6 +18,7 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/command"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/pluginkit"
 	"github.com/privateerproj/privateer-sdk/shared"
 )
@@ -190,12 +191,15 @@ func runBenchmark(binPath, service, writeDir string, payloadOnly bool) (*plugink
 		return nil, InternalError, fmt.Errorf("clearing previous benchmark report %s: %w", reportPath, err)
 	}
 
-	pluginCmd := exec.Command(binPath,
+	pluginArgs := []string{
 		fmt.Sprintf("--config=%s", viper.GetString("config")),
-		fmt.Sprintf("--loglevel=%s", viper.GetString("loglevel")),
 		fmt.Sprintf("--service=%s", service),
 		fmt.Sprintf("--write-directory=%s", writeDir),
-	)
+	}
+	if lvl, ok := configload.ChangedFlagValue("loglevel"); ok && strings.TrimSpace(lvl) != "" {
+		pluginArgs = append(pluginArgs, fmt.Sprintf("--loglevel=%s", lvl))
+	}
+	pluginCmd := exec.Command(binPath, pluginArgs...)
 	// Deliberately env, not a flag: viper's AutomaticEnv maps these to the
 	// benchmark / benchmark-payload-only config keys, so they follow normal
 	// precedence without adding harness-only instrumentation to the flag set in
