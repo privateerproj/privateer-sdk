@@ -7,10 +7,10 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/gemaraproj/go-gemara"
 	"github.com/gemaraproj/go-gemara/gemaraconv"
@@ -241,6 +241,9 @@ func (v *EvaluationOrchestrator) loadDeclaredCatalogs() error {
 // provided, it overrides the orchestrator loader for this suite. If multiple suites
 // provide the same non-nil loader (or if it matches AddLoader), the loader is only
 // executed once during mobilization and its resulting payload is reused across matching suites.
+// The same loader is the same top-level function, or one closure or method value
+// passed more than once. Loaders built separately, such as repoA.Load and
+// repoB.Load or closures made in a loop, each run and keep their own payload.
 //
 // Steps registered this way are named by symbol lookup at report time, which
 // only resolves while the step is a plain function value. Plugins that adapt
@@ -841,13 +844,20 @@ func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result [
 	return nil
 }
 
-// loaderKey returns a unique comparable identifier for a DataLoader based on its
-// function pointer. Returns 0 if loader is nil.
-func loaderKey(loader DataLoader) uintptr {
+// loaderKey identifies a DataLoader so loadPayload runs each one once. It is
+// the func value's closure record, not its code pointer: closures built from
+// one function literal, and method values of one method on different
+// receivers, share their code but not their captured state, so keying on the
+// code gave one suite the payload another suite's loader returned. The same
+// top-level function, or one closure or method value passed to several
+// suites, keeps one record and still loads once. Returns nil if loader is nil.
+func loaderKey(loader DataLoader) unsafe.Pointer {
 	if loader == nil {
-		return 0
+		return nil
 	}
-	return reflect.ValueOf(loader).Pointer()
+	// A func value is a pointer to its closure record: the code pointer
+	// followed by any captured variables.
+	return *(*unsafe.Pointer)(unsafe.Pointer(&loader))
 }
 
 // loadPayload loads the payload data to be referenced in assessments by the
@@ -856,7 +866,7 @@ func loaderKey(loader DataLoader) uintptr {
 // suite) use the same DataLoader, the loader is only executed once and the
 // resulting payload is reused.
 func (v *EvaluationOrchestrator) loadPayload(suites []*EvaluationSuite) (err error) {
-	cache := make(map[uintptr]any)
+	cache := make(map[unsafe.Pointer]any)
 	// A suite not in this run keeps no payload, including one from an earlier
 	// Mobilize, so apiCallsReported counts only what this run loaded.
 	for _, suite := range v.possibleSuites {

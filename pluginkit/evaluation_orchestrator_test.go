@@ -4,6 +4,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1407,6 +1408,164 @@ func TestLoadPayload_DistinctLoadersExecutedIndependently(t *testing.T) {
 	}
 	if orchestrator.possibleSuites[2].payload != "payload-B" {
 		t.Errorf("expected suite-B1 to have 'payload-B'")
+	}
+}
+
+// repoLoader loads one repository. A plugin passes its Load method as the
+// DataLoader, one value per repository, so every loader shares Load's code.
+type repoLoader struct {
+	name  string
+	calls int
+}
+
+func (r *repoLoader) Load(*config.Config) (any, error) {
+	r.calls++
+	return r.name, nil
+}
+
+// loaderFor builds a loader for one name. It is not inlined, so every loader
+// it returns shares one function literal's code.
+//
+//go:noinline
+func loaderFor(name string, calls *int) DataLoader {
+	return func(*config.Config) (any, error) {
+		*calls++
+		return name, nil
+	}
+}
+
+// Loaders that share code but not captured state each load their own payload.
+func TestLoadPayload_LoadersSharingCodeLoadSeparately(t *testing.T) {
+	repoA, repoB := &repoLoader{name: "repo-a"}, &repoLoader{name: "repo-b"}
+	var helperCalls, loopCalls int
+	var loop []DataLoader
+	for _, name := range []string{"loop-a", "loop-b"} {
+		loop = append(loop, func(*config.Config) (any, error) {
+			loopCalls++
+			return name, nil
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		a, b   DataLoader
+		wantA  string
+		wantB  string
+		called func() int
+	}{
+		{"method values", repoA.Load, repoB.Load, "repo-a", "repo-b", func() int { return repoA.calls + repoB.calls }},
+		{"closures from a helper", loaderFor("helper-a", &helperCalls), loaderFor("helper-b", &helperCalls), "helper-a", "helper-b", func() int { return helperCalls }},
+		{"closures in a loop", loop[0], loop[1], "loop-a", "loop-b", func() int { return loopCalls }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := &EvaluationOrchestrator{possibleSuites: []*EvaluationSuite{
+				{CatalogId: "suite-A", loader: tc.a},
+				{CatalogId: "suite-B", loader: tc.b},
+			}}
+			if err := o.loadPayload(o.possibleSuites); err != nil {
+				t.Fatalf("loadPayload: %v", err)
+			}
+			if got := o.possibleSuites[0].payload; got != tc.wantA {
+				t.Errorf("suite-A payload = %v, want %s", got, tc.wantA)
+			}
+			if got := o.possibleSuites[1].payload; got != tc.wantB {
+				t.Errorf("suite-B payload = %v, want %s", got, tc.wantB)
+			}
+			if got := tc.called(); got != 2 {
+				t.Errorf("loaders ran %d times, want 2", got)
+			}
+		})
+	}
+
+	t.Run("orchestrator and suite method values", func(t *testing.T) {
+		repoA, repoB := &repoLoader{name: "repo-a"}, &repoLoader{name: "repo-b"}
+		o := &EvaluationOrchestrator{loader: repoA.Load, possibleSuites: []*EvaluationSuite{
+			{CatalogId: "suite-B", loader: repoB.Load},
+		}}
+		if err := o.loadPayload(o.possibleSuites); err != nil {
+			t.Fatalf("loadPayload: %v", err)
+		}
+		if o.Payload != "repo-a" || o.possibleSuites[0].payload != "repo-b" {
+			t.Errorf("orchestrator payload = %v, suite-B payload = %v; want repo-a, repo-b", o.Payload, o.possibleSuites[0].payload)
+		}
+	})
+}
+
+var sharedLoaderCalls int
+
+func loadShared(*config.Config) (any, error) {
+	sharedLoaderCalls++
+	return "shared", nil
+}
+
+// One loader passed to several suites still loads once, whether it is a
+// top-level function or a method value kept in a variable.
+func TestLoadPayload_ReusedLoaderLoadsOnce(t *testing.T) {
+	repo := &repoLoader{name: "repo"}
+	method := DataLoader(repo.Load)
+	sharedLoaderCalls = 0
+	for _, tc := range []struct {
+		name   string
+		loader DataLoader
+		want   string
+		called func() int
+	}{
+		{"top-level function", loadShared, "shared", func() int { return sharedLoaderCalls }},
+		{"method value", method, "repo", func() int { return repo.calls }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := &EvaluationOrchestrator{loader: tc.loader, possibleSuites: []*EvaluationSuite{
+				{CatalogId: "suite-1", loader: tc.loader},
+				{CatalogId: "suite-2", loader: tc.loader},
+				{CatalogId: "suite-3"},
+			}}
+			if err := o.loadPayload(o.possibleSuites); err != nil {
+				t.Fatalf("loadPayload: %v", err)
+			}
+			if got := tc.called(); got != 1 {
+				t.Errorf("loader ran %d times, want 1", got)
+			}
+			for _, suite := range o.possibleSuites {
+				if suite.payload != tc.want {
+					t.Errorf("%s payload = %v, want %s", suite.CatalogId, suite.payload, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// Each catalog's steps judge the data its own loader returned, so one
+// repository's result never describes another repository.
+func TestMobilize_EachSuiteJudgesItsOwnLoadersData(t *testing.T) {
+	cfg := setBasicConfig()
+	cfg.Write = false
+	cfg.Policy.ControlCatalogs = []string{"cat-a", "cat-b"}
+	expect := func(want string) gemara.AssessmentStep {
+		return func(payload any) (gemara.Result, string, gemara.ConfidenceLevel) {
+			if payload != want {
+				return gemara.Failed, fmt.Sprintf("judged %v instead of %s", payload, want), gemara.High
+			}
+			return gemara.Passed, "judged " + want, gemara.High
+		}
+	}
+	repoA, repoB := &repoLoader{name: "repo-a"}, &repoLoader{name: "repo-b"}
+	catA, catB := getTestCatalogWithID("cat-a"), getTestCatalogWithID("cat-b")
+	o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
+		{CatalogId: "cat-a", catalog: catA, source: catA, config: cfg, loader: repoA.Load,
+			steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {expect("repo-a")}}},
+		{CatalogId: "cat-b", catalog: catB, source: catB, config: cfg, loader: repoB.Load,
+			steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {expect("repo-b")}}},
+	}}
+	if err := o.Mobilize(); err != nil {
+		t.Fatalf("Mobilize: %v", err)
+	}
+	if len(o.Evaluation_Suites) != 2 {
+		t.Fatalf("got %d suites, want 2", len(o.Evaluation_Suites))
+	}
+	for _, suite := range o.Evaluation_Suites {
+		if suite.Result != gemara.Passed {
+			msg := suite.EvaluationLog.Evaluations[0].AssessmentLogs[0].Message
+			t.Errorf("%s: %v: %s", suite.CatalogId, suite.Result, msg)
+		}
 	}
 }
 
