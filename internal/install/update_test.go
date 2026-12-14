@@ -546,8 +546,8 @@ func TestUpdate_PruneFailureIsReported(t *testing.T) {
 
 	var buf bytes.Buffer
 	err := update(context.Background(), &buf, updater{hub: hub, install: inst.install, uninstall: failing}, UpdateOptions{Prune: true})
-	if !errors.Is(err, ErrUpdateFailed) || !strings.Contains(err.Error(), "acme/scanner") {
-		t.Fatalf("expected ErrUpdateFailed naming acme/scanner, got %v", err)
+	if !errors.Is(err, ErrUpdateFailed) || errors.Is(err, ErrConfigUnreadable) || !strings.Contains(err.Error(), "acme/scanner") {
+		t.Fatalf("expected ErrUpdateFailed (not ErrConfigUnreadable) naming acme/scanner, got %v", err)
 	}
 	out := buf.String()
 	for _, want := range []string{
@@ -668,38 +668,91 @@ func TestUpdate_PruneDryRunGoesThroughUninstall(t *testing.T) {
 	}
 }
 
-// --prune refuses to run, before installing anything, when the config pvtr
-// found cannot be read: its pins would be lost and pinned versions pruned.
-func TestUpdate_PruneRefusesWhenTheConfigDidNotLoad(t *testing.T) {
-	_, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"))
-	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.0.0")
+// Update must fail fast before any manifest lookup, hub call, install, dry-run
+// summary, or prune runs whenever the active config failed to load.
+func TestUpdate_RefusesWhenConfigDidNotLoad(t *testing.T) {
 	loadErr := errors.New("yaml: bad config")
-	configload.Record(loadErr)
-	t.Cleanup(func() { configload.Record(nil) })
-
-	_, err := runUpdate(t, hub, inst, UpdateOptions{Prune: true})
-	if !errors.Is(err, loadErr) || !strings.Contains(err.Error(), "--prune keeps the versions the config's targets pin") {
-		t.Fatalf("expected --prune to be refused, got %v", err)
+	modes := []struct {
+		name string
+		opts UpdateOptions
+	}{
+		{name: "normal", opts: UpdateOptions{}},
+		{name: "dry-run", opts: UpdateOptions{DryRun: true}},
+		{name: "prune", opts: UpdateOptions{Prune: true}},
+		{name: "dry-run and prune", opts: UpdateOptions{DryRun: true, Prune: true}},
 	}
-	if len(inst.calls) != 0 {
-		t.Errorf("installed %v before refusing", inst.calls)
-	}
+	for _, m := range modes {
+		t.Run(m.name, func(t *testing.T) {
+			t.Cleanup(func() { configload.Record(nil) })
+			binDir, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"))
+			hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.0.0")
+			beforeManifest, err := os.ReadFile(filepath.Join(binDir, "plugins.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfgPath := filepath.Join(t.TempDir(), "broken.yml")
+			viper.SetConfigFile(cfgPath)
+			configload.Record(loadErr)
 
-	// Without --prune nothing depends on the pins, so the update runs.
-	if _, err := runUpdate(t, hub, inst, UpdateOptions{}); err != nil {
-		t.Errorf("update without --prune: %v", err)
+			out, err := runUpdate(t, hub, inst, m.opts)
+			if err == nil {
+				t.Fatalf("expected Update to refuse on broken config (%s), got nil", m.name)
+			}
+			if !errors.Is(err, ErrConfigUnreadable) {
+				t.Errorf("error = %v, want it to match ErrConfigUnreadable", err)
+			}
+			if !errors.Is(err, loadErr) {
+				t.Errorf("error = %v, want it to match %v", err, loadErr)
+			}
+			if !strings.Contains(err.Error(), cfgPath) {
+				t.Errorf("error = %q, want it to name %s", err, cfgPath)
+			}
+			if strings.Contains(err.Error(), "run without --prune") || strings.Contains(out, "Would update") {
+				t.Errorf("misleading error/output on broken config: err=%v out=%q", err, out)
+			}
+			if out != "" {
+				t.Errorf("expected no report output before refusal, got %q", out)
+			}
+			if len(hub.calls) != 0 {
+				t.Errorf("hub contacted despite unreadable config: %v", hub.calls)
+			}
+			if len(inst.calls) != 0 {
+				t.Errorf("installed despite unreadable config: %v", inst.calls)
+			}
+			afterManifest, _ := os.ReadFile(filepath.Join(binDir, "plugins.json"))
+			if !bytes.Equal(beforeManifest, afterManifest) {
+				t.Error("plugins.json modified despite unreadable config")
+			}
+			if !exists(filepath.Join(binDir, "acme", "scanner", "1.0.0", "scanner")) {
+				t.Error("existing binary was removed despite unreadable config")
+			}
+		})
 	}
 }
 
-// With no config file at all there are no pins to lose, so --prune runs.
-func TestUpdate_PruneWithoutAConfig(t *testing.T) {
-	_, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"))
-	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.0.0")
-	if viper.ConfigFileUsed() != "" {
-		t.Fatalf("fixture has a config file: %s", viper.ConfigFileUsed())
-	}
-	if _, err := runUpdate(t, hub, inst, UpdateOptions{Prune: true}); err != nil {
-		t.Errorf("update --prune without a config: %v", err)
+// With no config file at all, normal, dry-run, and prune update workflows proceed.
+func TestUpdate_AllowsAbsentConfigAcrossModes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts UpdateOptions
+	}{
+		{name: "normal", opts: UpdateOptions{}},
+		{name: "dry-run", opts: UpdateOptions{DryRun: true}},
+		{name: "prune", opts: UpdateOptions{Prune: true}},
+		{name: "dry-run and prune", opts: UpdateOptions{DryRun: true, Prune: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() { configload.Record(nil) })
+			configload.Record(nil)
+			_, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"))
+			hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.0.0")
+			if viper.ConfigFileUsed() != "" {
+				t.Fatalf("fixture has a config file: %s", viper.ConfigFileUsed())
+			}
+			if _, err := runUpdate(t, hub, inst, tc.opts); err != nil {
+				t.Errorf("update (%s) without a config: %v", tc.name, err)
+			}
+		})
 	}
 }
 

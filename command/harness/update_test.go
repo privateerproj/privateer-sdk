@@ -1,15 +1,21 @@
 package harness
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/spf13/viper"
 
+	"github.com/privateerproj/privateer-sdk/command"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/install"
 )
 
@@ -175,10 +181,303 @@ func TestUpdateExitError(t *testing.T) {
 	}{
 		{install.ErrUpdateFailed, InternalError},
 		{install.ErrNotInstalled, BadUsage},
+		{install.ErrConfigUnreadable, BadUsage},
+		{errors.Join(errors.New("context"), install.ErrConfigUnreadable), BadUsage},
 		{errors.New("loading plugin manifest: bad"), InternalError},
 	} {
 		if got := ExitCode(updateExitError(tt.err)); got != tt.want {
 			t.Errorf("exit code for %v = %d, want %d", tt.err, got, tt.want)
 		}
 	}
+}
+
+func TestUpdateCmd_ConfigLoadLifecycle(t *testing.T) {
+	const (
+		brokenYAML        = "require-signed-plugins: true\nservices:\n  broken: [\n"
+		validSignedYAML   = "require-signed-plugins: true\nservices: {}\n"
+		validUnsignedYAML = "require-signed-plugins: false\nservices: {}\n"
+	)
+
+	newCountingHub := func(t *testing.T, latest string) (*httptest.Server, *atomic.Int64) {
+		t.Helper()
+		var hits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if r.URL.Path != "/v1/plugins/acme/scanner" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"namespace": "acme", "plugin_id": "scanner", "latest_version": latest,
+				"releases": []map[string]any{{"version": latest}, {"version": "1.0.0"}},
+			})
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &hits
+	}
+
+	setupFixture := func(t *testing.T, work, binDir, hubURL string) ([]byte, string) {
+		t.Helper()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("PVTR_CONFIG", "")
+		t.Setenv("PVTR_HUB_URL", hubURL)
+		t.Setenv("PVTR_BINARIES_PATH", binDir)
+		t.Chdir(work)
+
+		binPath := filepath.Join(binDir, "acme", "scanner", "1.0.0", "scanner")
+		if err := os.MkdirAll(filepath.Dir(binPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		manifestJSON := `{"plugins":{"acme/scanner@1.0.0":{"name":"acme/scanner","version":"1.0.0","binaryPath":"acme/scanner/1.0.0/scanner","coordinate":"acme/scanner"}}}`
+		manifestPath := filepath.Join(binDir, "plugins.json")
+		if err := os.WriteFile(manifestPath, []byte(manifestJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return []byte(manifestJSON), binPath
+	}
+
+	modes := []struct {
+		name string
+		args []string
+	}{
+		{name: "normal", args: nil},
+		{name: "dry-run", args: []string{"--dry-run"}},
+		{name: "prune", args: []string{"--prune"}},
+		{name: "dry-run and prune", args: []string{"--dry-run", "--prune"}},
+	}
+
+	assertUnreadableRefusal := func(t *testing.T, args []string, wantPath string, wantCause error, binDir, binPath string, beforeManifest []byte, hits *atomic.Int64) {
+		t.Helper()
+		beforeHits := hits.Load()
+		w, err := runUpdateCmd(t, args...)
+		if err == nil {
+			t.Fatalf("expected update %v to fail on unreadable config", args)
+		}
+		if ExitCode(err) != BadUsage {
+			t.Errorf("update %v exit code = %d, want BadUsage (%d) (err=%v)", args, ExitCode(err), BadUsage, err)
+		}
+		if !errors.Is(err, install.ErrConfigUnreadable) {
+			t.Errorf("update %v err = %v, want ErrConfigUnreadable", args, err)
+		}
+		if !errors.Is(err, wantCause) {
+			t.Errorf("update %v err = %v, want cause %v", args, err, wantCause)
+		}
+		if !strings.Contains(err.Error(), wantPath) {
+			t.Errorf("update %v err = %q, want config path %s", args, err, wantPath)
+		}
+		if strings.Contains(err.Error(), "run without --prune") {
+			t.Errorf("update %v err still contains stale prune advice: %q", args, err)
+		}
+		if strings.Contains(w.String(), "Would update") || w.Len() != 0 {
+			t.Errorf("update %v produced unexpected output on broken config: %q", args, w.String())
+		}
+		if hits.Load() != beforeHits {
+			t.Errorf("update %v contacted hub (%d requests)", args, hits.Load()-beforeHits)
+		}
+		afterManifest, err := os.ReadFile(filepath.Join(binDir, "plugins.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(beforeManifest, afterManifest) {
+			t.Errorf("update %v modified plugins.json", args)
+		}
+		if _, err := os.Stat(binPath); err != nil {
+			t.Errorf("update %v removed/altered installed binary: %v", args, err)
+		}
+	}
+
+	t.Run("malformed YAML refuses all four update modes with BadUsage and zero side effects", func(t *testing.T) {
+		for _, m := range modes {
+			t.Run(m.name, func(t *testing.T) {
+				viper.Reset()
+				t.Cleanup(viper.Reset)
+				t.Cleanup(func() { configload.Record(nil) })
+				configload.Record(nil)
+
+				hub, hits := newCountingHub(t, "1.2.0")
+				work := t.TempDir()
+				binDir := t.TempDir()
+				beforeManifest, binPath := setupFixture(t, work, binDir, hub.URL)
+
+				cfgPath := filepath.Join(work, "config.yml")
+				if err := os.WriteFile(cfgPath, []byte(brokenYAML), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				command.ReadConfig()
+				loadErr := configload.Err()
+				if loadErr == nil {
+					t.Fatal("expected ReadConfig to record YAML parse error")
+				}
+
+				assertUnreadableRefusal(t, m.args, cfgPath, loadErr, binDir, binPath, beforeManifest, hits)
+			})
+		}
+	})
+
+	t.Run("explicit missing --config refuses all four update modes with BadUsage and zero side effects", func(t *testing.T) {
+		for _, m := range modes {
+			t.Run(m.name, func(t *testing.T) {
+				viper.Reset()
+				t.Cleanup(viper.Reset)
+				t.Cleanup(func() { configload.Record(nil) })
+				configload.Record(nil)
+
+				hub, hits := newCountingHub(t, "1.2.0")
+				work := t.TempDir()
+				binDir := t.TempDir()
+				beforeManifest, binPath := setupFixture(t, work, binDir, hub.URL)
+
+				missingPath := filepath.Join(work, "missing.yml")
+				viper.Set("config", missingPath)
+				command.ReadConfig()
+				loadErr := configload.Err()
+				if loadErr == nil {
+					t.Fatal("expected ReadConfig to record missing explicit config error")
+				}
+
+				assertUnreadableRefusal(t, m.args, missingPath, loadErr, binDir, binPath, beforeManifest, hits)
+			})
+		}
+	})
+
+	t.Run("missing default config preserves normal, dry-run, and prune update behavior", func(t *testing.T) {
+		for _, m := range modes {
+			t.Run(m.name, func(t *testing.T) {
+				viper.Reset()
+				t.Cleanup(viper.Reset)
+				t.Cleanup(func() { configload.Record(nil) })
+				configload.Record(nil)
+
+				// Serve latest=1.0.0 so all four modes reach the hub and complete cleanly offline.
+				hub, hits := newCountingHub(t, "1.0.0")
+				work := t.TempDir()
+				binDir := t.TempDir()
+				_, _ = setupFixture(t, work, binDir, hub.URL)
+				command.ReadConfig()
+
+				w, err := runUpdateCmd(t, m.args...)
+				if err != nil {
+					t.Fatalf("update %v without default config failed: %v\n%s", m.args, err, w.String())
+				}
+				if hits.Load() == 0 {
+					t.Errorf("update %v did not contact hub", m.args)
+				}
+				if !strings.Contains(w.String(), "acme/scanner 1.0.0 is up to date") {
+					t.Errorf("unexpected output for update %v:\n%s", m.args, w.String())
+				}
+			})
+		}
+	})
+
+	t.Run("valid configurations with signing enabled and disabled preserve update behavior", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			content string
+		}{
+			{name: "signing required", content: validSignedYAML},
+			{name: "signing disabled", content: validUnsignedYAML},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				viper.Reset()
+				t.Cleanup(viper.Reset)
+				t.Cleanup(func() { configload.Record(nil) })
+				configload.Record(nil)
+
+				hub, hits := newCountingHub(t, "1.2.0")
+				work := t.TempDir()
+				binDir := t.TempDir()
+				_, _ = setupFixture(t, work, binDir, hub.URL)
+				if err := os.WriteFile(filepath.Join(work, "config.yml"), []byte(tc.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				command.ReadConfig()
+
+				w, err := runUpdateCmd(t, "--dry-run", "--prune")
+				if err != nil {
+					t.Fatalf("update --dry-run --prune on valid config (%s): %v", tc.name, err)
+				}
+				if hits.Load() == 0 {
+					t.Error("expected hub request on valid config")
+				}
+				if !strings.Contains(w.String(), "Would update acme/scanner 1.0.0 -> 1.2.0") {
+					t.Errorf("unexpected output:\n%s", w.String())
+				}
+			})
+		}
+	})
+
+	t.Run("subsequent valid ReadConfig clears stale configload error for update", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		t.Cleanup(func() { configload.Record(nil) })
+		configload.Record(nil)
+
+		hub, hits := newCountingHub(t, "1.2.0")
+		brokenDir := t.TempDir()
+		cleanDir := t.TempDir()
+		binDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(brokenDir, "config.yml"), []byte(brokenYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cleanDir, "config.yml"), []byte(validUnsignedYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		setupFixture(t, brokenDir, binDir, hub.URL)
+		command.ReadConfig()
+
+		if _, err := runUpdateCmd(t, "--dry-run"); err == nil || ExitCode(err) != BadUsage {
+			t.Fatalf("expected first broken update to fail with BadUsage, got %v", err)
+		}
+
+		viper.Reset()
+		setupFixture(t, cleanDir, binDir, hub.URL)
+		command.ReadConfig()
+		if err := configload.Err(); err != nil {
+			t.Fatalf("expected valid reload to clear configload error, got %v", err)
+		}
+		w, err := runUpdateCmd(t, "--dry-run")
+		if err != nil {
+			t.Fatalf("expected subsequent valid update --dry-run to succeed, got %v", err)
+		}
+		if hits.Load() == 0 || !strings.Contains(w.String(), "Would update acme/scanner 1.0.0 -> 1.2.0") {
+			t.Errorf("unexpected output after reload (hits=%d):\n%s", hits.Load(), w.String())
+		}
+	})
+
+	t.Run("genuine prune error on valid config stays InternalError and is not masked", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		t.Cleanup(func() { configload.Record(nil) })
+		configload.Record(nil)
+
+		hub, _ := newCountingHub(t, "1.2.0")
+		work := t.TempDir()
+		binDir := t.TempDir()
+		setupFixture(t, work, binDir, hub.URL)
+		// Replace manifest with an escaping binaryPath that Uninstall refuses during --dry-run --prune.
+		badPathManifest := `{"plugins":{"acme/scanner@1.0.0":{"name":"acme/scanner","version":"1.0.0","binaryPath":"../escape","coordinate":"acme/scanner"}}}`
+		if err := os.WriteFile(filepath.Join(binDir, "plugins.json"), []byte(badPathManifest), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(work, "config.yml"), []byte(validUnsignedYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		command.ReadConfig()
+
+		w, err := runUpdateCmd(t, "--dry-run", "--prune")
+		if !errors.Is(err, install.ErrUpdateFailed) || errors.Is(err, install.ErrConfigUnreadable) {
+			t.Fatalf("expected ErrUpdateFailed (not ErrConfigUnreadable), got %v", err)
+		}
+		if ExitCode(err) != InternalError {
+			t.Errorf("exit code = %d, want InternalError (%d)", ExitCode(err), InternalError)
+		}
+		if !strings.Contains(w.String(), "Could not prune acme/scanner 1.0.0:") {
+			t.Errorf("expected prune failure guidance in output:\n%s", w.String())
+		}
+	})
 }

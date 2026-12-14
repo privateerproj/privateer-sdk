@@ -10,10 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/spf13/viper"
-
 	"github.com/privateerproj/privateer-sdk/config"
-	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 	"github.com/privateerproj/privateer-sdk/internal/oci"
 )
@@ -55,8 +52,8 @@ type UpdateOptions struct {
 	DryRun bool
 	// Prune removes the versions an update replaced, except any version a
 	// target in the active config pins with its version key. Only the active
-	// config's pins are seen, and Update refuses to prune when that config
-	// was found but could not be read.
+	// config's pins are seen, and Update refuses to run when that config was
+	// found but could not be read.
 	Prune bool
 	// JSON prints the results as JSON instead of text.
 	JSON bool
@@ -165,6 +162,9 @@ func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) err
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ensureConfigLoaded(); err != nil {
+		return err
+	}
 	binDir := config.GetBinariesPath()
 	m, err := manifest.Load(binDir)
 	if err != nil {
@@ -173,13 +173,6 @@ func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) err
 	names, err := pluginsToCheck(m, binDir, opts.Plugins)
 	if err != nil {
 		return err
-	}
-	if opts.Prune {
-		// ReadConfig only logs a config it cannot read, which would leave no
-		// pins and let --prune remove versions a target pins.
-		if err := configload.Err(); err != nil {
-			return fmt.Errorf("--prune keeps the versions the config's targets pin, but the config %s could not be read: %w; fix it, or run without --prune", viper.ConfigFileUsed(), err)
-		}
 	}
 
 	// Install progress goes to w for the text report. JSON output must stay
