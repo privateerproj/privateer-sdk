@@ -158,6 +158,13 @@ func entriesToVerify(m *manifest.Manifest, binDir string, requested []string) ([
 				}
 			}
 			if len(matches) == 0 {
+				if local := m.LocalName(name); local != "" {
+					suggest := local
+					if pinned {
+						suggest += "@" + version
+					}
+					return nil, fmt.Errorf("%s is not installed in %s; did you mean %s?", arg, binDir, suggest)
+				}
 				return nil, fmt.Errorf("%s is not installed in %s", arg, binDir)
 			}
 			for _, p := range matches {
