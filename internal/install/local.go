@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/privateerproj/privateer-sdk/config"
 	"github.com/privateerproj/privateer-sdk/internal/catalog"
@@ -46,18 +47,19 @@ func Local(ctx context.Context, w io.Writer, binaryPath string) error {
 		return fmt.Errorf("creating local plugin directory: %w", err)
 	}
 
-	digest, err := moveFileWithCrashProtection(binaryPath, destDir, binaryName)
+	fileName := localFileName(runtime.GOOS, binaryName)
+	digest, err := moveFileWithCrashProtection(binaryPath, destDir, fileName)
 	if err != nil {
 		return err
 	}
 
-	err = saveManifestInMem(binDirPath, binaryName, digest)
+	err = saveManifestInMem(binDirPath, binaryName, fileName, digest)
 	if err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(w, "Installed local plugin %s\n", binaryName)
 
-	declared, err := ReadDeclaredCatalogs(ctx, filepath.Join(destDir, binaryName))
+	declared, err := ReadDeclaredCatalogs(ctx, filepath.Join(destDir, fileName))
 	if err != nil {
 		// Any failure to ASK the plugin is non-fatal: it may predate the
 		// publish-manifest command (older SDK, embeds its catalogs and needs
@@ -110,6 +112,17 @@ func getSourceName(binaryPath string) (string, error) {
 	return binaryName, err
 }
 
+// localFileName returns the file name a local plugin is installed under.
+// On Windows os/exec does not run a file with no extension, which is what
+// `go build -o my-plugin .` produces, so that file gets .exe. The plugin keeps
+// the name it was given, as a grc.store install does.
+func localFileName(goos, binaryName string) string {
+	if goos == "windows" && filepath.Ext(binaryName) == "" {
+		return binaryName + ".exe"
+	}
+	return binaryName
+}
+
 // Read file and then write it to the new location with atomic write
 // (temp + rename) so a crash mid-copy can't leave a partial binary
 // that would be detected as if it were a complete plugin. It returns the
@@ -128,9 +141,16 @@ func moveFileWithCrashProtection(binaryPath, destDir, binaryName string) (string
 	return manifest.DigestBytes(src), nil
 }
 
-func saveManifestInMem(binDirPath, binaryName, digest string) error {
-	manifestBinaryPath := filepath.Join("local", binaryName)
+func saveManifestInMem(binDirPath, binaryName, fileName, digest string) error {
+	manifestBinaryPath := filepath.Join("local", fileName)
 	if err := manifest.Update(binDirPath, func(m *manifest.Manifest) error {
+		// On Windows my-plugin and my-plugin.exe are the same file. Drop the
+		// other name, since its digest is for the binary just replaced.
+		for _, p := range m.Plugins {
+			if p.BinaryPath == manifestBinaryPath {
+				m.RemoveVersion(p.Name, p.Version)
+			}
+		}
 		m.Add(manifest.Plugin{
 			Name:         "local/" + binaryName,
 			Version:      "local",

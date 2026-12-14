@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -79,5 +80,68 @@ func TestMoveFileWithCrashProtection_ReturnsDigest(t *testing.T) {
 	}
 	if want := manifest.DigestBytes([]byte("bytes")); digest != want {
 		t.Errorf("got %q, want %q", digest, want)
+	}
+}
+
+// `go build -o my-plugin .` gives a file with no extension on every OS, and
+// Windows will not run one. The installed copy must be runnable, and the plugin
+// must keep the name it was given.
+func TestLocal_InstalledBinaryIsRunnable(t *testing.T) {
+	binDir := setupInstalled(t, nil)
+	src := filepath.Join(t.TempDir(), "my-plugin")
+	if err := os.WriteFile(src, []byte("not a real binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Local(context.Background(), &bytes.Buffer{}, src); err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.Load(binDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := m.Find("local/my-plugin")
+	if entry == nil {
+		t.Fatalf("local/my-plugin is not in the manifest: %v", m.Plugins)
+	}
+	if _, err := exec.LookPath(filepath.Join(binDir, entry.BinaryPath)); err != nil {
+		t.Errorf("installed binary cannot be run: %v", err)
+	}
+}
+
+// On Windows my-plugin and my-plugin.exe install to the same file. Only the
+// name installed last may stay: the other one's digest no longer matches.
+func TestSaveManifest_DropsOtherNameForSameFile(t *testing.T) {
+	old := manifest.Plugin{Name: "local/my-plugin.exe", Version: "local", BinaryPath: filepath.Join("local", "my-plugin.exe"), BinaryDigest: "sha256:old"}
+	other := manifest.Plugin{Name: "local/other", Version: "local", BinaryPath: filepath.Join("local", "other")}
+	binDir := setupInstalled(t, []manifest.Plugin{old, other})
+
+	if err := saveManifestInMem(binDir, "my-plugin", "my-plugin.exe", "sha256:new"); err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.Load(binDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Find("local/my-plugin.exe") != nil {
+		t.Error("local/my-plugin.exe still points at the replaced file")
+	}
+	if m.Find("local/my-plugin") == nil || m.Find("local/other") == nil {
+		t.Errorf("want local/my-plugin and local/other installed, got %v", m.Plugins)
+	}
+}
+
+func TestLocalFileName(t *testing.T) {
+	for _, tt := range []struct{ goos, name, want string }{
+		{"windows", "my-plugin", "my-plugin.exe"},
+		{"windows", "my-plugin.exe", "my-plugin.exe"},
+		{"windows", "my-plugin.EXE", "my-plugin.EXE"},
+		{"windows", "my-plugin-1.2", "my-plugin-1.2"}, // runs as it is
+		{"linux", "my-plugin", "my-plugin"},
+		{"darwin", "my-plugin", "my-plugin"},
+	} {
+		if got := localFileName(tt.goos, tt.name); got != tt.want {
+			t.Errorf("localFileName(%q, %q) = %q, want %q", tt.goos, tt.name, got, tt.want)
+		}
 	}
 }

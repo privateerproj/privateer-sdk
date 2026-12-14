@@ -91,6 +91,11 @@ type UpdateResult struct {
 	// --json, where install's progress is not printed; the text report shows
 	// them as install prints them.
 	Warnings []string `json:"warnings,omitempty"`
+
+	// coordinate is the grc.store coordinate the update installed. It is not
+	// reported; prune uses it to remove only versions of the plugin that was
+	// actually replaced, not same-name installs from another source.
+	coordinate string
 }
 
 // ConfigPin is a target in the active config that pins a plugin version with
@@ -234,6 +239,7 @@ func updateOne(ctx context.Context, w io.Writer, u updater, entry *manifest.Plug
 	}
 
 	r.To = o.Latest
+	r.coordinate = o.coordinate
 	if o.IdentityChanged {
 		r.Status = UpdateStatusIdentityChanged
 		r.Reason = fmt.Sprintf("grc.store now declares signer %s, but %s is pinned locally, so update does not attempt %s. pvtr install %s@%s still checks the release against your pin; verify the rotation with the publisher before re-pinning",
@@ -328,14 +334,17 @@ func pinsVersion(pins []ConfigPin, version string) bool {
 
 // prune removes the versions of r's plugin that were installed before the
 // update (m is the manifest as loaded before any install), keeping the ones a
-// target pins. Each removal goes through Uninstall, so its manifest-first
+// target pins. Only entries recorded from the same grc.store coordinate count:
+// a same-name install from another source (a GitHub Releases install, a legacy
+// entry, a local binary) is a different plugin to the hub, and the update did
+// not replace it. Each removal goes through Uninstall, so its manifest-first
 // ordering and symlink-safe deletes apply; with dryRun it goes through
 // Uninstall's dry run, so the same planning and containment checks decide
 // what would be pruned, and a version the real run would refuse is reported
 // as a prune error rather than listed. Uninstall's own output is dropped; the
 // result reports each version.
 func prune(u updater, m *manifest.Manifest, r *UpdateResult, pins []ConfigPin, dryRun bool) {
-	for _, old := range m.Versions(r.Name) {
+	for _, old := range m.FromCoordinate(r.coordinate) {
 		switch {
 		case manifest.CompareVersions(old.Version, r.To) == 0:
 			// Already the new version; nothing to prune.
