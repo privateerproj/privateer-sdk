@@ -57,18 +57,26 @@ type jsonSchemaWrap struct {
 	Schema      json.RawMessage `json:"schema"`
 }
 
+// choice is one completion in a response.
+type choice struct {
+	FinishReason string        `json:"finish_reason"`
+	Message      choiceMessage `json:"message"`
+}
+
+// choiceMessage is what the model answered. A model that declines a
+// structured-output request sets Refusal and leaves Content null.
+type choiceMessage struct {
+	Content string `json:"content"`
+	Refusal string `json:"refusal"`
+}
+
 // chatCompletionsResponse models the slice of the response the adapter
 // reads: request id, served model, the first choice, and a failure envelope.
 type chatCompletionsResponse struct {
-	ID      string `json:"id"`
-	Model   string `json:"model"`
-	Choices []struct {
-		FinishReason string `json:"finish_reason"`
-		Message      struct {
-			Content string `json:"content"`
-		} `json:"message"`
-	} `json:"choices"`
-	Error *struct {
+	ID      string   `json:"id"`
+	Model   string   `json:"model"`
+	Choices []choice `json:"choices"`
+	Error   *struct {
 		Message string `json:"message"`
 	} `json:"error,omitempty"`
 }
@@ -166,7 +174,21 @@ func (c *Client) Analyze(ctx context.Context, prompt, content string, schema *pr
 		return nil, &provider.Error{Kind: provider.ErrorKindInvalidResponse, Provider: Provider, Message: "openai response did not include any choices"}
 	}
 
+	// A model can decline with HTTP 200; there is no usable answer in that
+	// case, and an empty one must not read as the model's verdict.
+	if refusal := strings.TrimSpace(parsed.Choices[0].Message.Refusal); refusal != "" {
+		return nil, &provider.Error{Kind: provider.ErrorKindProviderError, Provider: Provider, Message: "openai declined the request: " + refusal}
+	}
+
 	messageContent := parsed.Choices[0].Message.Content
+	// With a schema, ParseStructuredOutput rejects empty content below.
+	if schema == nil && strings.TrimSpace(messageContent) == "" {
+		message := "openai response did not include any text content"
+		if parsed.Choices[0].FinishReason == "length" {
+			message += "; the max_tokens limit was reached first, so increase ai_max_tokens"
+		}
+		return nil, &provider.Error{Kind: provider.ErrorKindInvalidResponse, Provider: Provider, Message: message}
+	}
 	response := &provider.AnalyzeResponse{
 		Text: messageContent,
 		Metadata: provider.ResponseMetadata{

@@ -148,7 +148,7 @@ func NewConfig(requiredVars []string) Config {
 
 	var missingVars []string
 	for _, key := range requiredVars {
-		if _, ok := vars[key]; !ok {
+		if _, ok := lookupVar(vars, key); !ok {
 			missingVars = append(missingVars, key)
 		}
 	}
@@ -440,6 +440,21 @@ func (c *Config) setupLoggingFilesAndDirectories(logFilePath string) io.Writer {
 
 	writer := io.MultiWriter(logFileObj, os.Stderr)
 	return writer
+}
+
+// lookupVar finds key in vars by its exact name, then by its lower case form.
+// Viper lowercases every key it reads from a config file, so a var a plugin
+// names apiToken is stored as apitoken; without the second lookup a plugin
+// could never read a var whose name has an upper case letter, and requiring
+// one would fail although the config sets it. An exact match comes first,
+// because a var set only in the environment keeps the name the plugin
+// required.
+func lookupVar(vars map[string]interface{}, key string) (interface{}, bool) {
+	if val, ok := vars[key]; ok {
+		return val, true
+	}
+	val, ok := vars[strings.ToLower(key)]
+	return val, ok
 }
 
 // cloneVars returns a deep copy of vars, so the Config owns its vars and
