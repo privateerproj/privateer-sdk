@@ -1,11 +1,14 @@
 package pluginkit
 
 import (
+	"bytes"
+	"errors"
 	"maps"
 	"strings"
 	"testing"
 
 	"github.com/gemaraproj/go-gemara"
+	"github.com/hashicorp/go-hclog"
 	"github.com/privateerproj/privateer-sdk/shared"
 )
 
@@ -680,5 +683,94 @@ func TestEvaluate_MalformedRequirements(t *testing.T) {
 				t.Errorf("ExitCodeFor: got = %d, want = %d", got, tt.wantExit)
 			}
 		})
+	}
+}
+
+// panickingRun sets up an invasive run of catalog "cat" whose one step
+// applies the change "setting" and then panics. revertErr is what the
+// change's revert returns.
+func panickingRun(t *testing.T, revertErr error) (*EvaluationOrchestrator, *ChangeManager, *bool, *bytes.Buffer) {
+	t.Helper()
+	cfg := setBasicConfig()
+	cfg.Write = false
+	cfg.Invasive = true
+	cfg.Policy.ControlCatalogs = []string{"cat"}
+	var log bytes.Buffer
+	cfg.Logger = hclog.New(&hclog.LoggerOptions{Output: &log, Level: hclog.Error})
+
+	reverted := false
+	cm := &ChangeManager{}
+	change := Change{TargetName: "repo", Description: "turn on a setting"}
+	change.AddFunctions(goodApplyFunc, func(any) error {
+		reverted = revertErr == nil
+		return revertErr
+	})
+	cm.AddChange("setting", change)
+	step := func(any) (gemara.Result, string, gemara.ConfidenceLevel) {
+		if ok, _ := cm.Apply("setting", "", nil); !ok {
+			t.Errorf("the step could not apply its change")
+		}
+		panic("step bug")
+	}
+	cat := getTestCatalogWithID("cat")
+	o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
+		{CatalogId: "cat", catalog: cat, source: cat, config: cfg, steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step}}},
+	}}
+	o.AddChangeManager(cm)
+	return o, cm, &reverted, &log
+}
+
+// mobilizePanic runs Mobilize and returns what it panicked with.
+func mobilizePanic(o *EvaluationOrchestrator) (recovered any) {
+	defer func() { recovered = recover() }()
+	_ = o.Mobilize()
+	return nil
+}
+
+// A step that panics after applying a change still crashes the plugin, but
+// the change is reverted first, so the target is not left changed.
+func TestEvaluate_StepPanicRevertsChanges(t *testing.T) {
+	o, cm, reverted, log := panickingRun(t, nil)
+	if got := mobilizePanic(o); got != "step bug" {
+		t.Fatalf("Mobilize panicked with %v, want the step's panic", got)
+	}
+	if !*reverted || !cm.Changes["setting"].Reverted {
+		t.Errorf("the change applied before the panic was not reverted")
+	}
+	if cm.CorruptedState {
+		t.Errorf("a clean revert marked the target corrupted")
+	}
+	if !strings.Contains(log.String(), "a step panicked; reverted the changes applied before it") {
+		t.Errorf("log does not say the changes were reverted:\n%s", log.String())
+	}
+}
+
+// When the revert fails too, the log says the target may be in a bad state.
+func TestEvaluate_StepPanicRevertFails(t *testing.T) {
+	o, cm, reverted, log := panickingRun(t, errors.New("revert failed"))
+	if got := mobilizePanic(o); got != "step bug" {
+		t.Fatalf("Mobilize panicked with %v, want the step's panic", got)
+	}
+	if *reverted || !cm.CorruptedState {
+		t.Errorf("reverted = %v, corrupted = %v; want a failed revert to mark the target corrupted", *reverted, cm.CorruptedState)
+	}
+	if !strings.Contains(log.String(), "a change failed to revert; the target may be in a bad state") {
+		t.Errorf("log does not warn about a bad state:\n%s", log.String())
+	}
+}
+
+// Without a change manager there is nothing to revert, and the panic is the
+// step's own.
+func TestEvaluate_StepPanicWithoutChangeManager(t *testing.T) {
+	cfg := setBasicConfig()
+	cfg.Write = false
+	cfg.Policy.ControlCatalogs = []string{"cat"}
+	step := func(any) (gemara.Result, string, gemara.ConfidenceLevel) { panic("step bug") }
+	cat := getTestCatalogWithID("cat")
+	o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
+		{CatalogId: "cat", catalog: cat, source: cat, config: cfg, steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step}}},
+	}}
+	if got := mobilizePanic(o); got != "step bug" {
+		t.Fatalf("Mobilize panicked with %v, want the step's panic", got)
 	}
 }

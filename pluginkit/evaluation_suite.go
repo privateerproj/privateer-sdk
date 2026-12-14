@@ -61,6 +61,7 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 	if e.config == nil {
 		return CONFIG_NOT_INITIALIZED("ev10")
 	}
+	defer e.revertOnPanic()
 
 	// Reset state that belongs to the current evaluation.
 	e.Result = gemara.NotRun
@@ -173,6 +174,28 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 		e.config.Logger.Error(output)
 	}
 	return nil
+}
+
+// revertOnPanic undoes the changes applied so far when a step panics, then
+// panics again. Nothing recovers a step's panic, so the plugin process still
+// crashes and the run still fails, but it no longer leaves an invasive change
+// on the target. It must be deferred directly so recover sees the panic.
+func (e *EvaluationSuite) revertOnPanic() {
+	if e.changeManager == nil {
+		return
+	}
+	r := recover()
+	if r == nil {
+		return
+	}
+	e.changeManager.RevertAll()
+	e.CorruptedState = e.changeManager.CorruptedState
+	if e.CorruptedState {
+		e.config.Logger.Error("a step panicked and a change failed to revert; the target may be in a bad state", "catalog", e.CatalogId, "panic", r)
+	} else {
+		e.config.Logger.Error("a step panicked; reverted the changes applied before it", "catalog", e.CatalogId, "panic", r)
+	}
+	panic(r)
 }
 
 // failInvalid marks each assessment of a malformed requirement Failed with the

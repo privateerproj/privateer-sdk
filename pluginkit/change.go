@@ -3,7 +3,9 @@ package pluginkit
 
 import (
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 
 	"github.com/hashicorp/go-hclog"
 )
@@ -41,6 +43,9 @@ type ChangeManager struct {
 	logger hclog.Logger
 	// warned holds the warnings already logged, so each is logged once.
 	warned map[string]bool
+	// applied names the changes Apply applied, in the order it applied them,
+	// so RevertAll can undo the latest first.
+	applied []string
 	// CorruptedState is true if any change has failed to apply or revert, indicating that the system may be in a bad state.
 	CorruptedState bool `yaml:"bad-state,omitempty"`
 }
@@ -145,9 +150,13 @@ func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput
 	if !exists {
 		return false, nil
 	}
+	wasApplied := change.Applied && !change.Reverted
 	success, target = change.apply(targetName, changeInput)
 	if change.CorruptedState {
 		cm.CorruptedState = true
+	}
+	if success && !wasApplied {
+		cm.applied = append(cm.applied, changeName)
 	}
 	return success, target
 }
@@ -193,23 +202,32 @@ func stderrLogger() hclog.Logger {
 
 // Revert reverts a specific change by name.
 func (cm *ChangeManager) Revert(changeName string) {
-	change, exists := cm.Changes[changeName]
-	if !exists {
+	cm.revert(cm.Changes[changeName])
+}
+
+// RevertAll reverts every applied change, the most recently applied first,
+// so a change that builds on an earlier one, such as a rule on a branch
+// another change created, is undone before the change it builds on. A change
+// marked applied without Apply is reverted after those, in name order.
+func (cm *ChangeManager) RevertAll() {
+	for i := len(cm.applied) - 1; i >= 0; i-- {
+		cm.revert(cm.Changes[cm.applied[i]])
+	}
+	cm.applied = nil
+	for _, name := range slices.Sorted(maps.Keys(cm.Changes)) {
+		cm.revert(cm.Changes[name])
+	}
+}
+
+// revert reverts change, if there is one, and marks the manager corrupted
+// when it fails.
+func (cm *ChangeManager) revert(change *Change) {
+	if change == nil {
 		return
 	}
 	change.revert(change.TargetObject)
 	if change.CorruptedState {
 		cm.CorruptedState = true
-	}
-}
-
-// RevertAll reverts all changes managed by the change manager.
-func (cm *ChangeManager) RevertAll() {
-	for _, change := range cm.Changes {
-		change.revert(change.TargetObject)
-		if change.CorruptedState {
-			cm.CorruptedState = true
-		}
 	}
 }
 

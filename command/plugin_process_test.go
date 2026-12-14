@@ -44,6 +44,10 @@ const (
 	// until that many plugin processes have started. Only a run that starts
 	// them at the same time gets past it.
 	barrierEnv = "SDK_TEST_PLUGIN_BARRIER"
+	// changeFileEnv is the file the pluginkit plugin's change creates when it
+	// is applied and removes when it is reverted. Applying it also creates
+	// the file with an ".applied" suffix, which the revert leaves.
+	changeFileEnv = "SDK_TEST_PLUGIN_CHANGE_FILE"
 
 	// processPlugin is a plugin built with pluginkit, like a real one.
 	processPlugin = "pluginkit"
@@ -120,6 +124,7 @@ func servePluginProcess(mode string) int {
 			return cfg, nil
 		})
 		orchestrator.AddRequiredVars([]string{"outcome"})
+		orchestrator.AddChangeManager(fileChange())
 		if err := orchestrator.AddReferenceCatalogs("catalogs", os.DirFS(filepath.Join("testdata", "plugin-process"))); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return InternalError
@@ -171,9 +176,35 @@ func outcomeStep(payload any) (gemara.Result, string, gemara.ConfidenceLevel) {
 		return gemara.Passed, fmt.Sprintf("loglevel = %q", cfg.LogLevel), gemara.High
 	case "panic":
 		panic("test step panicked")
+	case "change-then-panic":
+		if ok, _ := processChanges.Apply("file", "", nil); !ok {
+			return gemara.Unknown, "the change was refused", gemara.Undetermined
+		}
+		panic("test step panicked after a change")
 	default:
 		return gemara.Unknown, "test step got outcome " + outcome, gemara.Undetermined
 	}
+}
+
+// processChanges is the pluginkit plugin's change manager, for its steps.
+var processChanges *pluginkit.ChangeManager
+
+// fileChange returns a change manager with one change, "file", that creates
+// the file changeFileEnv names and removes it when reverted.
+func fileChange() *pluginkit.ChangeManager {
+	path := os.Getenv(changeFileEnv)
+	change := pluginkit.Change{TargetName: "process-target", Description: "create the change file"}
+	change.AddFunctions(func(any) (any, error) {
+		if err := os.WriteFile(path+".applied", nil, 0o600); err != nil {
+			return nil, err
+		}
+		return nil, os.WriteFile(path, nil, 0o600)
+	}, func(any) error {
+		return os.Remove(path)
+	})
+	processChanges = &pluginkit.ChangeManager{}
+	processChanges.AddChange("file", change)
+	return processChanges
 }
 
 // rawStart returns whatever rawCodeEnv and rawErrEnv ask for.
@@ -364,6 +395,23 @@ func TestRun_PluginProcess(t *testing.T) {
 				t.Errorf("Successful = %v for exit %d", pkg.Successful, tc.code)
 			}
 		})
+	}
+}
+
+// A step that panics after applying a change still fails the run, but the
+// plugin reverts the change before its process dies.
+func TestRun_PluginProcessPanicRevertsChange(t *testing.T) {
+	changeFile := filepath.Join(t.TempDir(), "change")
+	r := newProcessRun(t, processTarget{name: "svc", mode: processPlugin, vars: outcome("change-then-panic"),
+		env: []string{"PVTR_INVASIVE=true", changeFileEnv + "=" + changeFile}})
+	if code := r.run(); code != InternalError {
+		t.Fatalf("exit = %d, want InternalError; log:\n%s", code, r.log.String())
+	}
+	if _, err := os.Stat(changeFile + ".applied"); err != nil {
+		t.Fatalf("the step never applied its change: %v; log:\n%s", err, r.log.String())
+	}
+	if _, err := os.Stat(changeFile); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the change is still on the target after the plugin crashed (stat: %v)", err)
 	}
 }
 
