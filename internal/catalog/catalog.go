@@ -212,14 +212,21 @@ func Install(ctx context.Context, w io.Writer, src Source, binariesDir string, c
 		}
 		// Fetch read the pin before this point, so another install may have
 		// written one since. Cache nothing that does not match it.
+		if localPin == "" {
+			err := writeCatalogPin(pinPath, verified.SignerIdentity)
+			switch {
+			case errors.Is(err, fs.ErrExist):
+				// Another install pinned it since the read above. Its pin holds.
+				if localPin, err = readCatalogPin(pinPath); err != nil {
+					return nil, err
+				}
+			case err != nil:
+				return nil, fmt.Errorf("saving catalog signer pin for %s: %w", c, err)
+			}
+		}
 		if localPin != "" && localPin != strings.TrimSpace(verified.SignerIdentity) {
 			return nil, fmt.Errorf("installing %s: %w: got %q, pinned %q; %s",
 				c, verify.ErrIdentityMismatch, verified.SignerIdentity, localPin, rotateHint(pinPath))
-		}
-		if localPin == "" {
-			if err := writeCatalogPin(pinPath, verified.SignerIdentity); err != nil {
-				return nil, fmt.Errorf("saving catalog signer pin for %s: %w", c, err)
-			}
 		}
 		if err := utils.WriteFileAtomic(path, verified.YAML, 0o644); err != nil {
 			return nil, fmt.Errorf("writing catalog %s: %w", c, err)
@@ -248,12 +255,41 @@ func readCatalogPin(path string) (string, error) {
 	return pin, nil
 }
 
+// writeCatalogPin creates the pin file at path. It never replaces one: when a
+// pin is already there it returns an error wrapping fs.ErrExist, so of two first
+// installs only one decides the signer.
 func writeCatalogPin(path, identity string) error {
 	if identity == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("creating catalog dir for signer pin: %w", err)
 	}
-	return utils.WriteFileAtomic(path, []byte(strings.TrimSpace(identity)+"\n"), 0o644)
+	data := []byte(strings.TrimSpace(identity) + "\n")
+
+	// Written aside and then linked into place, the pin appears complete or not
+	// at all, and linking fails when the name is taken.
+	temp, err := os.CreateTemp(dir, ".signer.tmp-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(temp.Name()) }()
+	_, err = temp.Write(data)
+	if err := errors.Join(err, temp.Chmod(0o644), temp.Close()); err != nil {
+		return err
+	}
+	err = os.Link(temp.Name(), path)
+	if err == nil || errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	// Not every filesystem has hard links. An exclusive create still lets only
+	// one install win, though an interrupted one can leave an empty pin, which
+	// readCatalogPin refuses.
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(data)
+	return errors.Join(err, file.Close())
 }
