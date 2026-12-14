@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/gemaraproj/go-gemara"
+	"github.com/revanite-io/grc-store-protocol/slug"
 )
 
 // PublishManifestCommand is the plugin subcommand that emits the grc.store
@@ -67,9 +68,11 @@ type EvaluatesDeclaration struct {
 // own owner (metadata.author.id), with id/version/control-ids read from the
 // catalog itself. It fails closed (no manifest) when Publisher or PluginName is
 // unset, when no catalogs are loaded, when a catalog has no version or controls,
-// or when a catalog has no author id and no CatalogNamespaces override (we will
+// when a catalog has no author id and no CatalogNamespaces override (we will
 // not synthesize an owner — claiming an unattributed catalog under any namespace
-// is a false claim). Every case is a "this plugin cannot be published yet" error
+// is a false claim), when the resolved namespace is not a grc.store slug, or
+// when two catalogs resolve to the same namespace/slug coordinate. Every case is
+// a "this plugin cannot be published yet" error
 // the author fixes in code or catalog metadata. A plugin RUNS without these; it
 // cannot be PUBLISHED without them.
 func (v *EvaluationOrchestrator) PublishManifest() (PublishManifest, error) {
@@ -99,6 +102,12 @@ func (v *EvaluationOrchestrator) PublishManifest() (PublishManifest, error) {
 	}
 
 	evals := make([]EvaluatesDeclaration, 0, len(v.referenceCatalogs))
+	// resolved maps an emitted "<namespace>/<slug>" coordinate to the raw
+	// catalog id that produced it. Two different raw ids can slugify to the same
+	// segment (a_b and a-b, CCC.X and ccc.x) even though referenceCatalogs only
+	// dedupes the exact id; publishing both would emit duplicate evaluates
+	// entries and mix one catalog's requirement ids into the other.
+	resolved := make(map[string]string, len(v.referenceCatalogs))
 	for id, catalog := range v.referenceCatalogs {
 		if v.declaredCatalog(id) != nil {
 			continue // a declared coordinate is linked by pvtr publish, not here
@@ -139,20 +148,33 @@ func (v *EvaluationOrchestrator) PublishManifest() (PublishManifest, error) {
 		ns := strings.TrimSpace(catalog.Metadata.Author.Id)
 		if override, ok := v.CatalogNamespaces[id]; ok {
 			override = strings.TrimSpace(override)
-			if override == "" || strings.Contains(override, "/") {
-				return PublishManifest{}, fmt.Errorf("CatalogNamespaces[%q] = %q is not a valid namespace", id, override)
+			if override == "" || strings.Contains(override, "/") || !slug.IsSlug(override) {
+				return PublishManifest{}, fmt.Errorf("CatalogNamespaces[%q] = %q is not a valid namespace (want a grc.store slug: lowercase letters, digits, '.', '-')", id, override)
 			}
 			ns = override
 		}
 		if ns == "" {
 			return PublishManifest{}, fmt.Errorf("evaluated catalog %q has no metadata.author.id and no CatalogNamespaces override; cannot determine its owning grc.store namespace (set the catalog's author id, or map it in CatalogNamespaces)", id)
 		}
-		if strings.Contains(ns, "/") {
-			return PublishManifest{}, fmt.Errorf("catalog %q owner namespace %q (from metadata.author.id) must not contain '/'", id, ns)
+		// The hub serves namespaces in slug form, so an author id like "FINOS"
+		// or "FINOS CCC" would publish a coordinate nothing can fetch. Fail
+		// closed instead of slugifying it: that could silently land on someone
+		// else's namespace.
+		if !slug.IsSlug(ns) {
+			return PublishManifest{}, fmt.Errorf("catalog %q owner namespace %q (from metadata.author.id) is not a grc.store slug; use lowercase letters, digits, '.', '-' (set the catalog's author id, or map it in CatalogNamespaces)", id, ns)
 		}
 
+		coord := ns + "/" + slug.Slugify(id)
+		if other, ok := resolved[coord]; ok {
+			return PublishManifest{}, fmt.Errorf("catalogs %q and %q both resolve to %q; the hub serves them as one catalog and would mix their requirement ids (rename one catalog id or map it in CatalogNamespaces)", other, id, coord)
+		}
+		resolved[coord] = id
+
 		evals = append(evals, EvaluatesDeclaration{
-			Catalog:        ns + "/" + id,
+			// grc.store serves a catalog under slug(metadata.id) (internal/verify
+			// enforces it on fetch), so the raw id would name a catalog install
+			// cannot find.
+			Catalog:        coord,
 			CatalogVersion: version,
 			RequirementIDs: reqs,
 		})

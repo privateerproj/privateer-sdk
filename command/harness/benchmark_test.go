@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/go-hclog"
+	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/command"
@@ -19,6 +20,59 @@ import (
 type benchBufWriter struct{ bytes.Buffer }
 
 func (b *benchBufWriter) Flush() error { return nil }
+
+type benchErrorWriter struct {
+	writeErr error
+	flushErr error
+}
+
+func (w *benchErrorWriter) Write(p []byte) (int, error) {
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
+	return len(p), nil
+}
+
+func (w *benchErrorWriter) Flush() error { return w.flushErr }
+
+func TestBenchmarkOutputErrors(t *testing.T) {
+	report := &pluginkit.BenchmarkReport{PluginName: "demo", ServiceName: "test"}
+	writeErr := errors.New("write failed")
+	flushErr := errors.New("flush failed")
+
+	t.Run("text write", func(t *testing.T) {
+		w := &benchErrorWriter{writeErr: writeErr}
+		err := writeBenchmarkOutput(&cobra.Command{}, func() Writer { return w }, report, TestPass, t.TempDir(), false)
+		if !errors.Is(err, writeErr) {
+			t.Errorf("expected write error, got %v", err)
+		}
+	})
+
+	t.Run("text flush", func(t *testing.T) {
+		w := &benchErrorWriter{flushErr: flushErr}
+		err := writeBenchmarkOutput(&cobra.Command{}, func() Writer { return w }, report, TestPass, t.TempDir(), false)
+		if !errors.Is(err, flushErr) {
+			t.Errorf("expected flush error, got %v", err)
+		}
+	})
+
+	t.Run("text write and flush", func(t *testing.T) {
+		w := &benchErrorWriter{writeErr: writeErr, flushErr: flushErr}
+		err := writeBenchmarkOutput(&cobra.Command{}, func() Writer { return w }, report, TestPass, t.TempDir(), false)
+		if !errors.Is(err, writeErr) || !errors.Is(err, flushErr) {
+			t.Errorf("expected both output errors, got %v", err)
+		}
+	})
+
+	t.Run("json write", func(t *testing.T) {
+		cmd := &cobra.Command{}
+		cmd.SetOut(&benchErrorWriter{writeErr: writeErr})
+		err := writeBenchmarkOutput(cmd, func() Writer { t.Fatal("unexpected text writer request"); return nil }, report, TestPass, t.TempDir(), true)
+		if !errors.Is(err, writeErr) {
+			t.Errorf("expected JSON write error, got %v", err)
+		}
+	})
+}
 
 func TestGetBenchmarkCmd_Shape(t *testing.T) {
 	cmd := GetBenchmarkCmd(func() Writer { return &benchBufWriter{} })
@@ -185,7 +239,9 @@ func TestRenderBenchmark(t *testing.T) {
 	}
 
 	w := &benchBufWriter{}
-	renderBenchmark(w, report, 0, "/tmp/out")
+	if err := renderBenchmark(w, report, 0, "/tmp/out"); err != nil {
+		t.Fatalf("render benchmark: %v", err)
+	}
 	out := w.String()
 
 	for _, want := range []string{

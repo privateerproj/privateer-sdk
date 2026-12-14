@@ -321,53 +321,92 @@ func (c *Config) GetMap(key string) map[string]interface{} {
 }
 
 // GetStringSlice retrieves the value associated with the given key as a slice of strings.
-// If the value is not of type []string, it returns nil.
+// Both typed []string values and decoded config lists (such as YAML, JSON, or TOML
+// arrays stored as []interface{}) are accepted when every element is a string.
 //
 // Parameters:
 //   - key: The key name in the config vars.
 //
 // Returns:
-//   - []string: The value associated with the key as a slice of strings
-//   - nil: If the value is not of type []string or the key does not exist.
+//   - []string: The list of strings, or an empty slice for an explicit empty list
+//   - nil: If the key is missing, not a slice, or contains any non-string element.
 func (c *Config) GetStringSlice(key string) []string {
-	val, valType := c.GetVar(key)
-	if valType != "[]string" {
-		return nil
-	}
-	return val.([]string)
+	val, _ := c.GetVar(key)
+	return sliceOf(val, stringValue)
 }
 
 // GetIntSlice retrieves the value associated with the given key as a slice of integers.
-// If the value is not of type []int, it returns nil.
+// Both typed []int values and decoded config number lists (YAML int, JSON float64,
+// TOML int64) are accepted when every element is a whole number that fits in an int.
 //
 // Parameters:
 //   - key: The key name in the config vars.
 //
 // Returns:
-//   - []int: The value associated with the key as a slice of integers
-//   - nil: If the value is not of type []int or the key does not exist.
+//   - []int: The list of integers, or an empty slice for an explicit empty list
+//   - nil: If the key is missing, not a slice, or contains any non-integer,
+//     fractional, or out-of-range element.
 func (c *Config) GetIntSlice(key string) []int {
-	val, valType := c.GetVar(key)
-	if valType != "[]int" {
-		return nil
-	}
-	return val.([]int)
+	val, _ := c.GetVar(key)
+	return sliceOf(val, intSliceValue)
 }
 
 // GetBoolSlice retrieves a slice of boolean values from the configuration
-// based on the provided key. If the key does not exist or the value is not
-// of type []bool, it returns nil.
+// based on the provided key. Both typed []bool values and decoded config lists
+// (such as YAML, JSON, or TOML arrays stored as []interface{}) are accepted when
+// every element is a boolean.
 //
 // Parameters:
 //   - key: The key name in the config vars.
 //
 // Returns:
-//   - []bool: A slice of boolean values if the key exists and the value is of type []bool.
-//   - nil: If the key does not exist or the value is not of type []bool.
+//   - []bool: The list of booleans, or an empty slice for an explicit empty list
+//   - nil: If the key is missing, not a slice, or contains any non-boolean element.
 func (c *Config) GetBoolSlice(key string) []bool {
-	val, valType := c.GetVar(key)
-	if valType != "[]bool" {
+	val, _ := c.GetVar(key)
+	return sliceOf(val, strictBoolValue)
+}
+
+// sliceOf converts val (either an existing []T or any non-nil slice whose
+// elements all satisfy convert) into a []T.
+func sliceOf[T any](val interface{}, convert func(interface{}) (T, bool)) []T {
+	if val == nil {
 		return nil
 	}
-	return val.([]bool)
+	if s, ok := val.([]T); ok {
+		return s
+	}
+	rv := reflect.ValueOf(val)
+	if rv.Kind() != reflect.Slice || rv.IsNil() {
+		return nil
+	}
+	n := rv.Len()
+	out := make([]T, n)
+	for i := range n {
+		elem, ok := convert(rv.Index(i).Interface())
+		if !ok {
+			return nil
+		}
+		out[i] = elem
+	}
+	return out
+}
+
+func stringValue(val interface{}) (string, bool) {
+	s, ok := val.(string)
+	return s, ok
+}
+
+func intSliceValue(val interface{}) (int, bool) {
+	// Scalar GetInt accepts numeric strings for PVTR_* env vars, which cannot
+	// represent config lists; reject strings here so mixed lists like [80, "443"] return nil.
+	if reflect.ValueOf(val).Kind() == reflect.String {
+		return 0, false
+	}
+	return intValue(val)
+}
+
+func strictBoolValue(val interface{}) (bool, bool) {
+	b, ok := val.(bool)
+	return b, ok
 }

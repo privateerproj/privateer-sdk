@@ -2,13 +2,24 @@ package install
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/spf13/viper"
+
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
+	"github.com/privateerproj/privateer-sdk/internal/oci"
 	"github.com/privateerproj/privateer-sdk/internal/verify"
 )
 
@@ -307,4 +318,255 @@ func TestCommitVerifiedInstall_CatalogFailureKeepsExistingInstall(t *testing.T) 
 			}
 		})
 	}
+}
+
+func TestFromStore_RefusesWhenConfigDidNotLoad(t *testing.T) {
+	loadErr := errors.New("yaml: line 3: did not find expected node content")
+	for _, tc := range []struct {
+		name       string
+		configPath string
+		wantPrefix string
+	}{
+		{
+			name:       "no active config path",
+			wantPrefix: "the active config could not be read",
+		},
+		{
+			name:       "explicit config path",
+			configPath: filepath.Join(t.TempDir(), "broken.yml"),
+			wantPrefix: "broken.yml could not be read",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			t.Cleanup(func() { configload.Record(nil) })
+
+			var hubHits atomic.Int64
+			hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hubHits.Add(1)
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			t.Cleanup(hub.Close)
+			t.Setenv("PVTR_HUB_URL", hub.URL)
+			viper.Set("binaries-path", t.TempDir())
+			if tc.configPath != "" {
+				viper.SetConfigFile(tc.configPath)
+			}
+			configload.Record(loadErr)
+
+			var out bytes.Buffer
+			err := FromStore(context.Background(), &out, "acme/hello")
+			if err == nil {
+				t.Fatal("expected FromStore to refuse when config failed to load, got nil")
+			}
+			if !errors.Is(err, ErrConfigUnreadable) {
+				t.Errorf("error = %v, want it to match ErrConfigUnreadable", err)
+			}
+			if !errors.Is(err, loadErr) {
+				t.Errorf("error = %v, want it to wrap %v", err, loadErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantPrefix) {
+				t.Errorf("error = %q, want substring %q", err, tc.wantPrefix)
+			}
+			if hubHits.Load() != 0 {
+				t.Errorf("hub received %d requests, want 0 when config failed to load", hubHits.Load())
+			}
+			if out.Len() != 0 {
+				t.Errorf("unexpected output before refusing: %q", out.String())
+			}
+		})
+	}
+}
+
+func TestFromStore_ProceedsWhenConfigLoadedOrAbsent(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		setSigning    bool
+		requireSigned bool
+	}{
+		{name: "no config"},
+		{name: "valid config signing required", setSigning: true, requireSigned: true},
+		{name: "valid config signing disabled", setSigning: true, requireSigned: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			t.Cleanup(func() { configload.Record(nil) })
+			configload.Record(nil)
+
+			pullHit := false
+			hub := mockInstallHub(t, true, &pullHit)
+			t.Cleanup(hub.Close)
+			t.Setenv("PVTR_HUB_URL", hub.URL)
+			viper.Set("binaries-path", t.TempDir())
+			if tc.setSigning {
+				viper.Set("require-signed-plugins", tc.requireSigned)
+			}
+
+			var out bytes.Buffer
+			err := FromStore(context.Background(), &out, "acme/hello")
+			if err == nil {
+				t.Fatal("expected FromStore to reach pull/verify and fail against mock registry")
+			}
+			if strings.Contains(err.Error(), "could not be read") {
+				t.Fatalf("unexpected config-load refusal: %v", err)
+			}
+			if !pullHit {
+				t.Errorf("expected FromStore to proceed to hub resolution and registry pull, got err=%v", err)
+			}
+		})
+	}
+}
+
+type stubIndexVerifier struct {
+	signer     string
+	seenPolicy verify.IdentityPolicy
+}
+
+func (v *stubIndexVerifier) Index(_ context.Context, fetched *oci.FetchedIndex, policy verify.IdentityPolicy) (*verify.VerifiedPlugin, error) {
+	v.seenPolicy = policy
+	if policy.PinnedIdentity != "" && v.signer != policy.PinnedIdentity {
+		return nil, fmt.Errorf("%w: got %q, pinned %q", verify.ErrIdentityMismatch, v.signer, policy.PinnedIdentity)
+	}
+	return &verify.VerifiedPlugin{
+		Coordinate:     fetched.Coordinate,
+		Version:        fetched.Version,
+		IndexDigest:    fetched.IndexDescriptor.Digest.String(),
+		SignerIdentity: v.signer,
+		Entrypoint:     "scanner",
+		Binary:         []byte("verified-binary"),
+	}, nil
+}
+
+// Reproduces the mixed-source signer-pin regression: a newer GitHub Releases
+// entry (empty Coordinate, empty SignerIdentity) must not clear the local pin
+// recorded by an older grc.store install, even when the hub declares no
+// signer identity.
+func TestVerifyAndInstall_MixedSourcePreservesGRCStorePin(t *testing.T) {
+	const (
+		coord   = "acme/scanner"
+		trusted = "keyless:https://token.actions.githubusercontent.com#trusted-workflow"
+		evil    = "keyless:https://token.actions.githubusercontent.com#evil-workflow"
+		rotated = "keyless:https://token.actions.githubusercontent.com#rotated-workflow"
+	)
+
+	seedMixedManifest := func(t *testing.T, entries ...manifest.Plugin) string {
+		t.Helper()
+		t.Cleanup(viper.Reset)
+		binDir := t.TempDir()
+		viper.Set("binaries-path", binDir)
+		m := &manifest.Manifest{Plugins: map[string]manifest.Plugin{}}
+		for _, e := range entries {
+			m.Add(e)
+		}
+		if err := m.Save(binDir); err != nil {
+			t.Fatalf("save manifest: %v", err)
+		}
+		return binDir
+	}
+
+	grcPlugin := func(ver, id string) manifest.Plugin {
+		return manifest.Plugin{
+			Name:           coord,
+			Version:        ver,
+			BinaryPath:     filepath.Join(coord, ver, "scanner"),
+			Coordinate:     coord,
+			IndexDigest:    "sha256:" + ver,
+			SignerIdentity: id,
+		}
+	}
+
+	ghRelease := func(ver, id string) manifest.Plugin {
+		return manifest.Plugin{
+			Name:           coord,
+			Version:        ver,
+			BinaryPath:     filepath.Join("released", "scanner-"+ver),
+			SignerIdentity: id,
+		}
+	}
+
+	callVerify := func(signer, hubSigner, ver string) (*stubIndexVerifier, string, error) {
+		detail := &oci.PluginDetail{Namespace: "acme", PluginID: "scanner", SignerIdentity: hubSigner}
+		release := &oci.PluginRelease{Version: ver, IndexDigest: "sha256:" + ver}
+		fetched := oci.NewFetchedIndex(coord, ver, ocispec.Descriptor{Digest: digest.Digest("sha256:" + ver)}, nil, nil, nil)
+		v := &stubIndexVerifier{signer: signer}
+		var out bytes.Buffer
+		err := verifyAndInstall(context.Background(), &out, nil, detail, release, fetched, v)
+		return v, out.String(), err
+	}
+
+	t.Run("rejects mismatched signer when hub identity is empty and newer GitHub Releases exists", func(t *testing.T) {
+		binDir := seedMixedManifest(t, grcPlugin("1.1.0", trusted), ghRelease("1.5.0", ""))
+
+		v, out, err := callVerify(evil, "", "1.2.0")
+		if !errors.Is(err, verify.ErrIdentityMismatch) {
+			t.Fatalf("expected ErrIdentityMismatch, got %v", err)
+		}
+		if v.seenPolicy.PinnedIdentity != trusted {
+			t.Errorf("policy PinnedIdentity = %q, want %q", v.seenPolicy.PinnedIdentity, trusted)
+		}
+		if strings.Contains(out, "Successfully installed") {
+			t.Errorf("reported success on mismatched signer:\n%s", out)
+		}
+		if _, statErr := os.Stat(filepath.Join(binDir, coord, "1.2.0", "scanner")); !os.IsNotExist(statErr) {
+			t.Errorf("untrusted 1.2.0 binary was written: %v", statErr)
+		}
+		m, err := manifest.Load(binDir)
+		if err != nil {
+			t.Fatalf("load manifest: %v", err)
+		}
+		if m.FindVersion(coord, "1.2.0") != nil {
+			t.Error("rejected 1.2.0 entry was added to manifest")
+		}
+		if m.FindVersion(coord, "1.1.0") == nil || m.FindVersion(coord, "1.5.0") == nil {
+			t.Errorf("existing entries lost on rejected update: %+v", m.Plugins)
+		}
+	})
+
+	t.Run("accepts matching trusted signer when hub identity is empty and newer GitHub Releases exists", func(t *testing.T) {
+		binDir := seedMixedManifest(t, grcPlugin("1.1.0", trusted), ghRelease("1.5.0", ""))
+
+		v, _, err := callVerify(trusted, "", "1.2.0")
+		if err != nil {
+			t.Fatalf("expected matching signer to succeed, got %v", err)
+		}
+		if v.seenPolicy.PinnedIdentity != trusted {
+			t.Errorf("policy PinnedIdentity = %q, want %q", v.seenPolicy.PinnedIdentity, trusted)
+		}
+		m, err := manifest.Load(binDir)
+		if err != nil {
+			t.Fatalf("load manifest: %v", err)
+		}
+		if got := m.FindVersion(coord, "1.2.0"); got == nil || got.SignerIdentity != trusted {
+			t.Errorf("installed 1.2.0 entry = %+v, want SignerIdentity %q", got, trusted)
+		}
+	})
+
+	t.Run("first-time grc.store install ignores non-grc.store entry with empty Coordinate", func(t *testing.T) {
+		_ = seedMixedManifest(t, ghRelease("1.5.0", evil))
+
+		v, _, err := callVerify(trusted, "", "1.2.0")
+		if err != nil {
+			t.Fatalf("expected first-time grc.store TOFU install to succeed, got %v", err)
+		}
+		if v.seenPolicy.PinnedIdentity != "" {
+			t.Errorf("policy PinnedIdentity = %q, want empty for first grc.store install", v.seenPolicy.PinnedIdentity)
+		}
+	})
+
+	t.Run("warns and enforces grc.store pin when hub rotates identity alongside newer GitHub Releases", func(t *testing.T) {
+		_ = seedMixedManifest(t, grcPlugin("1.0.0", "keyless:older"), grcPlugin("1.1.0", trusted), ghRelease("1.5.0", ""))
+
+		v, out, err := callVerify(rotated, rotated, "1.2.0")
+		if !errors.Is(err, verify.ErrIdentityMismatch) {
+			t.Fatalf("expected ErrIdentityMismatch against local pin, got %v", err)
+		}
+		if v.seenPolicy.PinnedIdentity != trusted {
+			t.Errorf("policy PinnedIdentity = %q, want newest grc.store pin %q", v.seenPolicy.PinnedIdentity, trusted)
+		}
+		if !strings.Contains(out, "Warning:") || !strings.Contains(out, trusted) {
+			t.Errorf("expected identity mismatch warning naming local pin, got:\n%s", out)
+		}
+	})
 }

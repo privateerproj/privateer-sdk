@@ -38,6 +38,32 @@ targets:
     version: 1.4.0   # optional; omit for the latest installed version
 ```
 
+## Plugin keys
+
+These are read by a plugin serving itself (`config.NewConfig`), not by the
+harness. Keys marked *per target* can also be set on a target entry: a
+non-empty target value wins over the top-level one, and `invasive` is on when
+either enables it. `vars` merges the two instead (see
+[Plugin vars](#plugin-vars)).
+
+<!-- markdownlint-disable MD013 -->
+
+| Config key | Flag | Env var | Default | Purpose |
+| --- | --- | --- | --- | --- |
+| `write` | `--write` | `PVTR_WRITE` | `true` | Write result files. Disabling it does not disable log files. |
+| `output` | `-o`, `--output` | `PVTR_OUTPUT` | `yaml` | Result format: `yaml`, `json`, `sarif` or `gemara`. |
+| `include-payload` | `--include-payload` | `PVTR_INCLUDE_PAYLOAD` | `false` | Include the raw evaluated payload in the results (large; useful for tracing). |
+| `write-directory` | `-w`, `--write-directory` | `PVTR_WRITE_DIRECTORY` | `evaluation_results` | Directory for the run's logs and results, under a directory named for the target. |
+| `loglevel` | `-l`, `--loglevel` | `PVTR_LOGLEVEL` | `error` | `trace`, `debug`, `info`, `warn`, `error` or `off`. Per target. |
+| `invasive` | -- | `PVTR_INVASIVE` | `false` | Let assessment steps apply and revert changes to the target. Per target. |
+| `policy.catalogs` | -- | -- | -- | Control catalogs the target evaluates, in run order. Each entry is a full `<namespace>/<id>@<version>` coordinate, a bare `<namespace>/<id>` when the plugin declares one version of it, or a catalog id. Required for a target. Per target. |
+| `policy.applicability` | -- | -- | -- | Applicability values the target's requirements are matched against; a requirement listing none of them is not evaluated. Required for a target. Per target. |
+| `vars` | -- | `PVTR_VARS_<KEY>` | -- | Plugin settings. A target's `vars` override the top-level ones, and `PVTR_TARGETS_<TARGET>_VARS_<KEY>` overrides one target. See [Plugin vars](#plugin-vars). |
+
+<!-- markdownlint-enable MD013 -->
+
+The `ai_*` keys a plugin reads are listed in [AI-assisted assessments](ai-assist.md).
+
 ## Plugin vars
 
 A plugin's settings are the `vars` of its target, on top of the top-level
@@ -53,6 +79,10 @@ these, and whose `GetBool` reads a bool or a string such as `true` or `0`. A
 value that is not one of those, such as `2.5` for `GetInt`, reads as `0` or
 `false`. `LookupInt` and `LookupBool` also report whether the value was there
 and well formed, to tell an explicit `0` or `false` from a missing one.
+`GetStringSlice`, `GetIntSlice`, and `GetBoolSlice` read lists decoded from
+YAML, JSON, or TOML configs, returning `nil` if the key is missing, not a
+slice, or contains any element of an unexpected type. A list can't come from
+the environment: an env var that overrides a list var makes these return `nil`.
 
 ## Targets and the legacy `services` alias
 

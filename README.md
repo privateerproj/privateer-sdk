@@ -40,6 +40,8 @@ import (
 
 See the [plugin development guide](https://privateerproj.com/developer-reference/build-a-plugin/) for detailed usage examples.
 
+Plugin binaries created with `command.NewPluginCommands` provide a `version` command. Use `version --verbose` for build details; either form returns an error if its output cannot be written.
+
 ## API Reference
 
 - **[pkg.go.dev Documentation](https://pkg.go.dev/github.com/privateerproj/privateer-sdk)** - Complete API reference
@@ -90,6 +92,7 @@ make testcov
 - `make testcov` - Run tests with coverage report
 - `make tidy` - Clean up go.mod dependencies
 - `make quick` - Alias for `make build`
+- `make fuzz` - Run every fuzz target (see [docs/fuzzing.md](docs/fuzzing.md))
 
 ## Project Structure
 
