@@ -3,6 +3,8 @@ package command
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -140,8 +142,43 @@ func TestVersionCommand(t *testing.T) {
 	if cmd.Short != "Display version details." {
 		t.Errorf("Expected cmd.Short to be 'Display version details.', but got %s", cmd.Short)
 	}
-	if cmd.Run == nil {
-		t.Error("Expected cmd.Run to be set")
+	if cmd.RunE == nil {
+		t.Error("Expected cmd.RunE to be set")
+	}
+}
+
+type versionFailWriter struct{}
+
+func (versionFailWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestVersionCommand_ReturnsOutputErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "plain", args: []string{}},
+		{name: "verbose", args: []string{"--verbose"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			cmd := versionCommand(buildVersion, buildGitCommitHash, buildTime)
+			var stderr bytes.Buffer
+			cmd.SetOut(versionFailWriter{})
+			cmd.SetErr(&stderr)
+			cmd.SetArgs(tc.args)
+
+			err := cmd.Execute()
+			if !errors.Is(err, io.ErrClosedPipe) {
+				t.Fatalf("expected output error, got %v", err)
+			}
+			if !strings.Contains(err.Error(), "writing version output") {
+				t.Errorf("missing error context: %v", err)
+			}
+			if strings.Contains(stderr.String(), "Usage:") {
+				t.Errorf("output failure printed usage: %q", stderr.String())
+			}
+		})
 	}
 }
 
