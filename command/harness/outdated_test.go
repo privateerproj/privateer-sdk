@@ -10,10 +10,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/spf13/viper"
 
+	"github.com/privateerproj/privateer-sdk/command"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/install"
 )
 
@@ -190,4 +193,277 @@ func TestExitCode(t *testing.T) {
 	if wrapped.Error() != "context: bad" {
 		t.Errorf("unexpected message %q", wrapped.Error())
 	}
+}
+
+func TestOutdatedExitError(t *testing.T) {
+	if outdatedExitError(nil) != nil {
+		t.Error("expected nil for nil")
+	}
+	for _, tt := range []struct {
+		err  error
+		want int
+	}{
+		{install.ErrHubLookup, InternalError},
+		{install.ErrNotInstalled, BadUsage},
+		{install.ErrUpdatesAvailable, TestFail},
+		{install.ErrConfigUnreadable, BadUsage},
+		{errors.Join(errors.New("context"), install.ErrConfigUnreadable), BadUsage},
+		{errors.New("loading plugin manifest: bad"), InternalError},
+	} {
+		if got := ExitCode(outdatedExitError(tt.err)); got != tt.want {
+			t.Errorf("exit code for %v = %d, want %d", tt.err, got, tt.want)
+		}
+	}
+}
+
+func TestOutdatedCmd_ConfigLoadLifecycle(t *testing.T) {
+	newCountingHub := func(t *testing.T, latest string) (*httptest.Server, *atomic.Int64) {
+		t.Helper()
+		var hits atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if r.URL.Path != "/v1/plugins/acme/scanner" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"namespace": "acme", "plugin_id": "scanner", "latest_version": latest,
+				"releases": []map[string]any{{"version": latest}, {"version": "1.0.0"}},
+			})
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &hits
+	}
+
+	setupFixture := func(t *testing.T, work, binDir, hubURL string) []byte {
+		t.Helper()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("PVTR_CONFIG", "")
+		t.Setenv("PVTR_HUB_URL", hubURL)
+		t.Setenv("PVTR_BINARIES_PATH", binDir)
+		t.Chdir(work)
+
+		manifestJSON := `{"plugins":{"acme/scanner@1.0.0":{"name":"acme/scanner","version":"1.0.0","binaryPath":"acme/scanner/1.0.0/scanner","coordinate":"acme/scanner"}}}`
+		if err := os.WriteFile(filepath.Join(binDir, "plugins.json"), []byte(manifestJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return []byte(manifestJSON)
+	}
+
+	modes := []struct {
+		name string
+		args []string
+	}{
+		{name: "normal", args: nil},
+		{name: "json", args: []string{"--json"}},
+		{name: "exit-code", args: []string{"--exit-code"}},
+		{name: "json and exit-code", args: []string{"--json", "--exit-code"}},
+	}
+
+	assertUnreadableRefusal := func(t *testing.T, args []string, wantPath string, wantCause error, binDir string, beforeManifest []byte, hits *atomic.Int64) {
+		t.Helper()
+		beforeHits := hits.Load()
+		w, err := runOutdatedCmd(t, args...)
+		if err == nil {
+			t.Fatalf("expected outdated %v to fail on unreadable config", args)
+		}
+		if ExitCode(err) != BadUsage {
+			t.Errorf("outdated %v exit code = %d, want BadUsage (%d) (err=%v)", args, ExitCode(err), BadUsage, err)
+		}
+		if !errors.Is(err, install.ErrConfigUnreadable) {
+			t.Errorf("outdated %v err = %v, want ErrConfigUnreadable", args, err)
+		}
+		if wantCause != nil && !errors.Is(err, wantCause) {
+			t.Errorf("outdated %v err = %v, want cause %v", args, err, wantCause)
+		}
+		if !strings.Contains(err.Error(), wantPath) {
+			t.Errorf("outdated %v err = %q, want config path %s", args, err, wantPath)
+		}
+		if w.Len() != 0 {
+			t.Errorf("outdated %v produced unexpected output on broken config: %q", args, w.String())
+		}
+		if hits.Load() != beforeHits {
+			t.Errorf("outdated %v contacted hub (%d requests)", args, hits.Load()-beforeHits)
+		}
+		afterManifest, err := os.ReadFile(filepath.Join(binDir, "plugins.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(beforeManifest, afterManifest) {
+			t.Errorf("outdated %v modified plugins.json", args)
+		}
+	}
+
+	t.Run("malformed YAML with private hub-url refuses all modes without fallback", func(t *testing.T) {
+		for _, m := range modes {
+			t.Run(m.name, func(t *testing.T) {
+				viper.Reset()
+				t.Cleanup(viper.Reset)
+				t.Cleanup(func() { configload.Record(nil) })
+				configload.Record(nil)
+
+				hub, hits := newCountingHub(t, "1.2.0")
+				work := t.TempDir()
+				binDir := t.TempDir()
+				// Clear PVTR_HUB_URL so only the broken YAML carries the private hub-url.
+				beforeManifest := setupFixture(t, work, binDir, "")
+
+				cfgPath := filepath.Join(work, "config.yml")
+				brokenYAML := fmt.Sprintf("hub-url: %s\nservices:\n  broken: [\n", hub.URL)
+				if err := os.WriteFile(cfgPath, []byte(brokenYAML), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				command.ReadConfig()
+				if configload.Err() == nil {
+					t.Fatal("expected ReadConfig to record YAML parse error")
+				}
+
+				assertUnreadableRefusal(t, m.args, cfgPath, configload.Err(), binDir, beforeManifest, hits)
+			})
+		}
+	})
+
+	t.Run("explicit missing --config refuses all modes with zero hub hits", func(t *testing.T) {
+		for _, m := range modes {
+			t.Run(m.name, func(t *testing.T) {
+				viper.Reset()
+				t.Cleanup(viper.Reset)
+				t.Cleanup(func() { configload.Record(nil) })
+				configload.Record(nil)
+
+				hub, hits := newCountingHub(t, "1.2.0")
+				work := t.TempDir()
+				binDir := t.TempDir()
+				beforeManifest := setupFixture(t, work, binDir, hub.URL)
+
+				missingPath := filepath.Join(work, "does-not-exist.yml")
+				viper.Set("config", missingPath)
+				command.ReadConfig()
+
+				assertUnreadableRefusal(t, m.args, missingPath, os.ErrNotExist, binDir, beforeManifest, hits)
+			})
+		}
+	})
+
+	t.Run("discovered non-YAML config.toml refuses outdated with BadUsage", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		t.Cleanup(func() { configload.Record(nil) })
+		configload.Record(nil)
+
+		hub, hits := newCountingHub(t, "1.2.0")
+		work := t.TempDir()
+		binDir := t.TempDir()
+		beforeManifest := setupFixture(t, work, binDir, hub.URL)
+
+		// ReadConfig searches for "config" with type forced to YAML, so a
+		// discovered config.toml fails deterministically across OSes.
+		cfgPath := filepath.Join(work, "config.toml")
+		if err := os.WriteFile(cfgPath, []byte("[targets.a]\nplugin = \"acme/scanner\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		command.ReadConfig()
+		if configload.Err() == nil {
+			t.Fatal("expected ReadConfig to record an error for discovered config.toml")
+		}
+
+		assertUnreadableRefusal(t, []string{"--json"}, cfgPath, configload.Err(), binDir, beforeManifest, hits)
+	})
+
+	t.Run("missing default config preserves normal and json outdated behavior", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		t.Cleanup(func() { configload.Record(nil) })
+		configload.Record(nil)
+
+		hub, hits := newCountingHub(t, "1.2.0")
+		work := t.TempDir()
+		binDir := t.TempDir()
+		setupFixture(t, work, binDir, hub.URL)
+
+		command.ReadConfig()
+		if err := configload.Err(); err != nil {
+			t.Fatalf("expected missing default config to record nil, got %v", err)
+		}
+
+		w, err := runOutdatedCmd(t, "--json", "--exit-code")
+		if !errors.Is(err, install.ErrUpdatesAvailable) || ExitCode(err) != TestFail {
+			t.Fatalf("got %v (exit %d), want ErrUpdatesAvailable (TestFail)", err, ExitCode(err))
+		}
+		if hits.Load() == 0 || !strings.Contains(w.String(), `"update-available"`) {
+			t.Errorf("expected hub check and update report, hits=%d out=%s", hits.Load(), w.String())
+		}
+	})
+
+	t.Run("valid config with private hub-url uses configured hub", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		t.Cleanup(func() { configload.Record(nil) })
+		configload.Record(nil)
+
+		hub, hits := newCountingHub(t, "1.2.0")
+		work := t.TempDir()
+		binDir := t.TempDir()
+		setupFixture(t, work, binDir, "")
+		t.Setenv("PVTR_BINARIES_PATH", "")
+
+		cfgYAML := fmt.Sprintf("hub-url: %s\nbinaries-path: %s\n", hub.URL, binDir)
+		if err := os.WriteFile(filepath.Join(work, "config.yml"), []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		command.ReadConfig()
+
+		w, err := runOutdatedCmd(t, "--json", "--exit-code")
+		if !errors.Is(err, install.ErrUpdatesAvailable) || ExitCode(err) != TestFail {
+			t.Fatalf("got %v (exit %d), want ErrUpdatesAvailable (TestFail)", err, ExitCode(err))
+		}
+		if hits.Load() != 1 || !strings.Contains(w.String(), `"1.2.0"`) {
+			t.Errorf("expected private hub lookup, hits=%d out=%s", hits.Load(), w.String())
+		}
+	})
+
+	t.Run("subsequent valid ReadConfig clears stale configload error", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		t.Cleanup(func() { configload.Record(nil) })
+		configload.Record(nil)
+
+		hub, hits := newCountingHub(t, "1.2.0")
+		brokenDir := t.TempDir()
+		cleanDir := t.TempDir()
+		binDir := t.TempDir()
+		setupFixture(t, brokenDir, binDir, "")
+		t.Setenv("PVTR_BINARIES_PATH", "")
+
+		if err := os.WriteFile(filepath.Join(brokenDir, "config.yml"), []byte("hub-url: "+hub.URL+"\nservices:\n  broken: [\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		command.ReadConfig()
+		if _, err := runOutdatedCmd(t); err == nil || ExitCode(err) != BadUsage {
+			t.Fatalf("expected broken outdated to fail with BadUsage, got %v", err)
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 hub hits on broken config, got %d", hits.Load())
+		}
+
+		if err := os.WriteFile(filepath.Join(cleanDir, "config.yml"), []byte(fmt.Sprintf("hub-url: %s\nbinaries-path: %s\n", hub.URL, binDir)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		viper.Reset()
+		t.Chdir(cleanDir)
+		command.ReadConfig()
+		if err := configload.Err(); err != nil {
+			t.Fatalf("expected valid ReadConfig to clear stale error, got %v", err)
+		}
+
+		w, err := runOutdatedCmd(t, "--json")
+		if err != nil {
+			t.Fatalf("expected outdated after valid ReadConfig to succeed, got %v", err)
+		}
+		if hits.Load() != 1 || !strings.Contains(w.String(), `"update-available"`) {
+			t.Errorf("expected hub check after recovery, hits=%d out=%s", hits.Load(), w.String())
+		}
+	})
 }

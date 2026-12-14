@@ -16,6 +16,7 @@ import (
 
 	"github.com/spf13/viper"
 
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 	"github.com/privateerproj/privateer-sdk/internal/oci"
 )
@@ -580,4 +581,81 @@ func TestOutdated_PrefersGRCStoreOverGitHubReleases(t *testing.T) {
 			t.Errorf("got %+v, want installed=1.2.0 latest=1.3.0 status=%q", report, StatusUpdateAvailable)
 		}
 	})
+}
+
+func TestOutdated_RefusesWhenConfigDidNotLoad(t *testing.T) {
+	t.Cleanup(func() {
+		configload.Record(nil)
+		viper.Reset()
+	})
+	binDir := setupOutdatedManifest(t, []manifest.Plugin{pinned("acme/scanner", "1.0.0")})
+	manifestPath := filepath.Join(binDir, "plugins.json")
+	beforeManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	t.Setenv("PVTR_HUB_URL", srv.URL)
+
+	cfgPath := filepath.Join(t.TempDir(), "broken.yml")
+	viper.SetConfigFile(cfgPath)
+	loadErr := errors.New("yaml: line 2: did not find expected node content")
+	configload.Record(loadErr)
+
+	for _, tc := range []struct {
+		name string
+		run  func(w *bytes.Buffer) error
+	}{
+		{
+			name: "outdated text",
+			run: func(w *bytes.Buffer) error {
+				return outdated(context.Background(), w, &stubHub{}, OutdatedOptions{})
+			},
+		},
+		{
+			name: "outdated json exit-code",
+			run: func(w *bytes.Buffer) error {
+				return outdated(context.Background(), w, &stubHub{}, OutdatedOptions{JSON: true, ExitCode: true})
+			},
+		},
+		{
+			name: "exported Outdated",
+			run: func(w *bytes.Buffer) error {
+				return Outdated(context.Background(), w, OutdatedOptions{ExitCode: true})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			err := tc.run(&out)
+			if !errors.Is(err, ErrConfigUnreadable) {
+				t.Fatalf("got %v, want ErrConfigUnreadable", err)
+			}
+			if !errors.Is(err, loadErr) {
+				t.Errorf("got %v, want underlying load error %v", err, loadErr)
+			}
+			if !strings.Contains(err.Error(), cfgPath) {
+				t.Errorf("err = %q, want config path %s", err, cfgPath)
+			}
+			if out.Len() != 0 {
+				t.Errorf("unexpected output on failed config: %q", out.String())
+			}
+		})
+	}
+	if hits != 0 {
+		t.Errorf("exported Outdated contacted hub (%d hits)", hits)
+	}
+	afterManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeManifest, afterManifest) {
+		t.Error("outdated modified plugins.json when refusing unreadable config")
+	}
 }

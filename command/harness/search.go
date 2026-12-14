@@ -1,6 +1,8 @@
 package harness
 
 import (
+	"errors"
+
 	"github.com/spf13/cobra"
 
 	"github.com/privateerproj/privateer-sdk/internal/install"
@@ -33,10 +35,20 @@ func searchCmd(writerFn func() Writer) *cobra.Command {
 				}
 			}()
 			opts.Terms = args
-			return install.Search(cmd.Context(), w, opts)
+			return searchExitError(install.Search(cmd.Context(), w, opts))
 		},
 	}
 	cmd.Flags().BoolVar(&opts.SignedOnly, "signed", false, "Only list plugins whose latest release is signed")
 	cmd.Flags().BoolVar(&opts.JSON, "json", false, "Print the results as JSON")
 	return cmd
+}
+
+// searchExitError maps unreadable active configuration to BadUsage, matching
+// install, outdated, info, and update, while keeping other search and output
+// errors unchanged.
+func searchExitError(err error) error {
+	if errors.Is(err, install.ErrConfigUnreadable) {
+		return &ExitCodeError{Code: BadUsage, Err: err}
+	}
+	return err
 }

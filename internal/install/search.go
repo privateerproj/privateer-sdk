@@ -52,6 +52,9 @@ func search(ctx context.Context, w io.Writer, hub pluginBrowser, hubURL string, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ensureConfigLoaded(); err != nil {
+		return err
+	}
 	terms := searchTerms(opts.Terms)
 
 	m, err := manifest.Load(config.GetBinariesPath())
