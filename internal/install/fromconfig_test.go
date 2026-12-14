@@ -33,7 +33,8 @@ func TestFromConfigRefusesAConfigThatDidNotLoad(t *testing.T) {
 	viper.Reset()
 	t.Cleanup(viper.Reset)
 	t.Cleanup(func() { configload.Record(nil) })
-	configload.Record(errors.New("parse error"))
+	loadErr := errors.New("parse error")
+	configload.Record(loadErr)
 
 	err := FromConfig(context.Background(), io.Discard, "")
 	if err == nil {
@@ -41,6 +42,14 @@ func TestFromConfigRefusesAConfigThatDidNotLoad(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "could not be read") || !strings.Contains(err.Error(), "parse error") {
 		t.Errorf("error = %v, want it to name the read failure and its cause", err)
+	}
+	// Callers map the sentinel to a usage exit code; the recorded error stays
+	// matchable for anyone who wants the cause.
+	if !errors.Is(err, ErrConfigUnreadable) {
+		t.Errorf("error = %v, want it to match ErrConfigUnreadable", err)
+	}
+	if !errors.Is(err, loadErr) {
+		t.Errorf("error = %v, want it to match the recorded load error", err)
 	}
 }
 

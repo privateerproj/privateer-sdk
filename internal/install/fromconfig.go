@@ -3,6 +3,7 @@ package install
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -15,6 +16,30 @@ import (
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 	"github.com/spf13/viper"
 )
+
+// ErrConfigUnreadable marks a refusal to act on a config that did not load:
+// ReadConfig only logs the failure, so callers that must not proceed check
+// configload.Err and report it. An error matching it also matches the recorded
+// load error under errors.Is, so a caller can inspect either.
+var ErrConfigUnreadable = errors.New("config could not be read")
+
+// configUnreadableError reports the active config did not load. Unwrap returns
+// both the sentinel and the load error, so errors.Is finds either.
+type configUnreadableError struct {
+	path string
+	err  error
+}
+
+func (e *configUnreadableError) Error() string {
+	if e.path == "" {
+		return fmt.Sprintf("the active config could not be read: %s", e.err)
+	}
+	return fmt.Sprintf("config %s could not be read: %s", e.path, e.err)
+}
+
+func (e *configUnreadableError) Unwrap() []error {
+	return []error{ErrConfigUnreadable, e.err}
+}
 
 // maxConcurrentInstalls bounds how many plugins FromConfig pulls + verifies at
 // once. Installs are network- and verification-bound, so a small pool gives a
@@ -46,10 +71,7 @@ func FromConfig(ctx context.Context, w io.Writer, target string) error {
 	// requested nothing. Installing from it would install nothing and still
 	// exit 0, so refuse instead.
 	if err := configload.Err(); err != nil {
-		if path := viper.ConfigFileUsed(); path != "" {
-			return fmt.Errorf("config %s could not be read: %w", path, err)
-		}
-		return fmt.Errorf("the active config could not be read: %w", err)
+		return &configUnreadableError{path: viper.ConfigFileUsed(), err: err}
 	}
 	args, err := missingFromConfig(target)
 	if err != nil {
