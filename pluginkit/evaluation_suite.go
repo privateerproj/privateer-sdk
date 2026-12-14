@@ -42,6 +42,8 @@ type EvaluationSuite struct {
 
 	evalNotApplicable int // evaluations the configured applicability left out
 
+	stopRequested func() bool // reports an interrupt; Evaluate then stops before the next control
+
 	durationNs  int64        // benchmark mode only
 	stepTimings []StepTiming // benchmark mode only
 }
@@ -101,6 +103,12 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 	e.config.Logger.Trace("Starting evaluation", "name", e.Name, "time", e.StartTime)
 
 	for _, evaluation := range e.EvaluationLog.Evaluations {
+		// Stop between controls, never inside one, so a step is not cut off
+		// halfway through a change. The changes applied so far are reverted
+		// below as usual, and the controls left out stay Not Run.
+		if e.stopRequested != nil && e.stopRequested() {
+			break
+		}
 		evaluation.Evaluate(e.payload, e.config.Policy.Applicability)
 		// gemara cannot fail a requirement whose catalog entry is malformed: it
 		// marks one with no applicability NotApplicable and one with no objective

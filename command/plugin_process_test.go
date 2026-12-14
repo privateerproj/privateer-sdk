@@ -1,12 +1,14 @@
 package command
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -49,9 +51,11 @@ const (
 	// is applied and removes when it is reverted. Applying it also creates
 	// the file with an ".applied" suffix, which the revert leaves.
 	changeFileEnv = "SDK_TEST_PLUGIN_CHANGE_FILE"
-	// rawBusyEnv makes the raw plugin's Start create the file it names and
-	// then stay busy for rawBusyFor, like a long evaluation.
+	// rawBusyEnv makes the raw plugin's Start, or the pluginkit plugin's
+	// "change-then-wait" step, create the file it names and then stay busy,
+	// like a long evaluation: for rawBusyFor, or busyForEnv when it is set.
 	rawBusyEnv = "SDK_TEST_PLUGIN_BUSY_FILE"
+	busyForEnv = "SDK_TEST_PLUGIN_BUSY_FOR"
 
 	// processPlugin is a plugin built with pluginkit, like a real one.
 	processPlugin = "pluginkit"
@@ -180,6 +184,14 @@ func outcomeStep(payload any) (gemara.Result, string, gemara.ConfidenceLevel) {
 		return gemara.Passed, fmt.Sprintf("loglevel = %q", cfg.LogLevel), gemara.High
 	case "panic":
 		panic("test step panicked")
+	case "change-then-wait":
+		if ok, _ := processChanges.Apply("file", "", nil); !ok {
+			return gemara.Unknown, "the change was refused", gemara.Undetermined
+		}
+		if err := stayBusy(); err != nil {
+			return gemara.Unknown, err.Error(), gemara.Undetermined
+		}
+		return gemara.Passed, "applied the change and finished", gemara.High
 	case "change-then-panic":
 		if ok, _ := processChanges.Apply("file", "", nil); !ok {
 			return gemara.Unknown, "the change was refused", gemara.Undetermined
@@ -215,11 +227,8 @@ func fileChange() *pluginkit.ChangeManager {
 type rawStart struct{}
 
 func (rawStart) Start() (int, error) {
-	if path := os.Getenv(rawBusyEnv); path != "" {
-		if err := os.WriteFile(path, nil, 0o600); err != nil {
-			return InternalError, err
-		}
-		time.Sleep(rawBusyFor)
+	if err := stayBusy(); err != nil {
+		return InternalError, err
 	}
 	code, _ := strconv.Atoi(os.Getenv(rawCodeEnv))
 	if msg := os.Getenv(rawErrEnv); msg != "" {
@@ -228,9 +237,27 @@ func (rawStart) Start() (int, error) {
 	return code, nil
 }
 
-// rawBusyFor is how long a busy raw plugin stays in Start. A test that
-// stops the plugin waits far less than this for Run to return.
+// rawBusyFor is how long a busy plugin stays busy by default. A test that
+// kills the plugin waits far less than this for Run to return.
 const rawBusyFor = time.Minute
+
+// stayBusy creates the file rawBusyEnv names, when it is set, and then stays
+// busy for rawBusyFor or busyForEnv.
+func stayBusy() error {
+	path := os.Getenv(rawBusyEnv)
+	if path == "" {
+		return nil
+	}
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		return err
+	}
+	busyFor := rawBusyFor
+	if d, err := time.ParseDuration(os.Getenv(busyForEnv)); err == nil {
+		busyFor = d
+	}
+	time.Sleep(busyFor)
+	return nil
+}
 
 // processTarget is one target of a run: the plugin that serves it and the
 // vars its config gives it.
@@ -319,8 +346,28 @@ func newProcessRun(t *testing.T, targets ...processTarget) *processRun {
 
 // run runs every target through Run and returns the exit code.
 func (r *processRun) run() int {
+	return r.runContext(context.Background())
+}
+
+// runContext runs every target through RunContext and returns the exit code.
+func (r *processRun) runContext(ctx context.Context) int {
 	logger := hclog.New(&hclog.LoggerOptions{Output: &r.log, Level: hclog.Error})
-	return Run(logger, func() []*PluginPkg { return r.pkgs })
+	return RunContext(ctx, logger, func() []*PluginPkg { return r.pkgs })
+}
+
+// waitFor waits for the file at path to appear.
+func waitFor(t *testing.T, path, what string, log *strings.Builder) {
+	t.Helper()
+	deadline := time.Now().Add(barrierTimeout)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s never happened; log:\n%s", what, log.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // ranPlugin reports whether the target's plugin process started.
@@ -440,16 +487,7 @@ func TestRun_PluginProcessStoppedByCleanupClients(t *testing.T) {
 	done := make(chan int, 1)
 	go func() { done <- r.run() }()
 
-	deadline := time.Now().Add(barrierTimeout)
-	for {
-		if _, err := os.Stat(busy); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the plugin never entered Start; log:\n%s", r.log.String())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitFor(t, busy, "the plugin entering Start", &r.log)
 
 	hcplugin.CleanupClients()
 	select {
@@ -462,6 +500,80 @@ func TestRun_PluginProcessStoppedByCleanupClients(t *testing.T) {
 		}
 	case <-time.After(rawBusyFor / 3):
 		t.Fatal("Run still waits on a plugin after hcplugin.CleanupClients: the plugin was not killed")
+	}
+}
+
+// Cancelling a run while an invasive plugin is busy interrupts the plugin
+// instead of killing it: it finishes the control, reverts its change and
+// returns Aborted, and the target queued after it never starts.
+func TestRun_PluginProcessCancelRevertsChange(t *testing.T) {
+	dir := t.TempDir()
+	busy, changeFile := filepath.Join(dir, "busy"), filepath.Join(dir, "change")
+	r := newProcessRun(t,
+		processTarget{name: "svc", mode: processPlugin, vars: outcome("change-then-wait"), env: []string{
+			"PVTR_INVASIVE=true", changeFileEnv + "=" + changeFile, rawBusyEnv + "=" + busy, busyForEnv + "=1s"}},
+		processTarget{name: "after", mode: processPlugin, vars: outcome("pass")})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() { done <- r.runContext(ctx) }()
+	waitFor(t, busy, "the step applying its change", &r.log)
+	cancel()
+
+	if code := <-done; code != Aborted {
+		t.Errorf("exit = %d, want Aborted; log:\n%s", code, r.log.String())
+	}
+	if _, err := os.Stat(changeFile + ".applied"); err != nil {
+		t.Fatalf("the step never applied its change: %v", err)
+	}
+	if _, err := os.Stat(changeFile); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the change is still on the target after the cancel (stat: %v)", err)
+	}
+	if r.ranPlugin("after") {
+		t.Error("the target queued after the cancel started")
+	}
+	// The interrupt itself cannot be sent on Windows; there the plugin
+	// finishes its run, which also reverts, and the run is still Aborted.
+	if runtime.GOOS != "windows" {
+		if err := r.pkgs[0].Error; err == nil || !strings.Contains(err.Error(), "interrupted") {
+			t.Errorf("plugin error = %v, want the plugin to report that it was interrupted", err)
+		}
+	}
+	if got := r.result("svc"); got != "Passed" {
+		t.Errorf("PROC.C01.TR01 = %q, want the control that was running to finish as Passed", got)
+	}
+}
+
+// A plugin built without the interrupt handling ignores the interrupt, as
+// go-plugin servers do, and finishes its run. The run still exits Aborted.
+func TestRun_PluginProcessCancelLetsAnOlderPluginFinish(t *testing.T) {
+	busy := filepath.Join(t.TempDir(), "busy")
+	r := newProcessRun(t, processTarget{name: "svc", mode: rawPlugin, env: []string{rawBusyEnv + "=" + busy, busyForEnv + "=1s"}})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() { done <- r.runContext(ctx) }()
+	waitFor(t, busy, "the plugin entering Start", &r.log)
+	cancel()
+
+	if code := <-done; code != Aborted {
+		t.Errorf("exit = %d, want Aborted; log:\n%s", code, r.log.String())
+	}
+	if !r.pkgs[0].Successful {
+		t.Errorf("the plugin did not finish its run; error: %v", r.pkgs[0].Error)
+	}
+}
+
+// A run cancelled before it starts runs no plugin.
+func TestRun_PluginProcessCancelledBeforeStart(t *testing.T) {
+	r := newProcessRun(t, processTarget{name: "svc", mode: processPlugin, vars: outcome("pass")})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if code := r.runContext(ctx); code != Aborted {
+		t.Errorf("exit = %d, want Aborted; log:\n%s", code, r.log.String())
+	}
+	if r.ranPlugin("svc") {
+		t.Error("a plugin started after the run was cancelled")
 	}
 }
 

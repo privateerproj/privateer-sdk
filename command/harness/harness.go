@@ -151,7 +151,9 @@ func GeneratePlugin(logger hclog.Logger) (exitCode int) {
 // than a convention each caller must remember; it is a no-op when autoinstall is
 // disabled, leaving the usual "not installed" failure.
 //
-// ctx bounds the preflight's hub/registry calls. w receives install progress and
+// ctx bounds the preflight's hub/registry calls and the run: once it is done,
+// no plugin starts, running plugins are interrupted so they revert their
+// changes and stop, and the run exits Aborted. w receives install progress and
 // is flushed before plugins start. logger and getPlugins drive the run loop.
 func Run(ctx context.Context, w Writer, logger hclog.Logger, getPlugins func() []*PluginPkg) (exitCode int) {
 	// Announce on w rather than the logger: the shipped default loglevel is
@@ -165,7 +167,7 @@ func Run(ctx context.Context, w Writer, logger hclog.Logger, getPlugins func() [
 		return command.BadUsage
 	}
 	_ = w.Flush()
-	return command.Run(logger, getPlugins) //nolint:staticcheck // intentional forwarding during migration
+	return command.RunContext(ctx, logger, getPlugins) //nolint:staticcheck // intentional forwarding during migration
 }
 
 // GetPlugins forwards to command.GetPlugins.
