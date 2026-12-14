@@ -1,0 +1,205 @@
+package results_test
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/gemaraproj/go-gemara"
+	"github.com/spf13/viper"
+
+	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/pluginkit"
+	"github.com/privateerproj/privateer-sdk/results"
+)
+
+const catalog = `metadata:
+  id: test-catalog
+  author: {id: test, name: test, type: Software}
+title: Test
+controls:
+  - id: C1
+    title: Passes
+    objective: o
+    assessment-requirements:
+      - {id: C1.1, text: t, applicability: [all]}
+  - id: C2
+    title: Fails
+    objective: o
+    assessment-requirements:
+      - {id: C2.1, text: t, applicability: [all], recommendation: fix it}
+`
+
+func step(result gemara.Result, message string) gemara.AssessmentStep {
+	return func(any) (gemara.Result, string, gemara.ConfidenceLevel) {
+		return result, message, gemara.High
+	}
+}
+
+// writeRun evaluates a small catalog and writes its results the way a plugin
+// does, so these tests fail if the writer's format changes under the reader.
+func writeRun(t *testing.T, dir, output string) {
+	t.Helper()
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	viper.Set("service", "repo")
+	viper.Set("write", true)
+	viper.Set("write-directory", dir)
+	viper.Set("output", output)
+	viper.Set("loglevel", "off")
+	viper.Set("targets.repo.policy.catalogs", []string{"test-catalog"})
+	viper.Set("targets.repo.policy.applicability", []string{"all"})
+
+	orchestrator := &pluginkit.EvaluationOrchestrator{PluginName: "scanner", PluginVersion: "1.2.3"}
+	orchestrator.AddLoader(func(*config.Config) (any, error) { return "payload", nil })
+	if err := orchestrator.AddReferenceCatalogs("data", fstest.MapFS{"data/c.yaml": {Data: []byte(catalog)}}); err != nil {
+		t.Fatalf("catalog: %v", err)
+	}
+	steps := map[string][]gemara.AssessmentStep{
+		"C1.1": {step(gemara.Passed, "fine")},
+		"C2.1": {step(gemara.Failed, "broken")},
+	}
+	if err := orchestrator.AddEvaluationSuite("test-catalog", nil, steps); err != nil {
+		t.Fatalf("suite: %v", err)
+	}
+	if err := orchestrator.Mobilize(); err != nil {
+		t.Fatalf("mobilize: %v", err)
+	}
+}
+
+func TestSummarize_ReadsWhatPluginkitWrites(t *testing.T) {
+	for _, output := range []string{"yaml", "json", "gemara"} {
+		t.Run(output, func(t *testing.T) {
+			dir := t.TempDir()
+			writeRun(t, dir, output)
+
+			report, err := results.Summarize(dir, "")
+			if err != nil {
+				t.Fatalf("Summarize: %v", err)
+			}
+			if len(report.Targets) != 1 || len(report.Targets[0].Suites) != 1 {
+				t.Fatalf("report = %+v", report)
+			}
+			target := report.Targets[0]
+			if target.Target != "repo" || target.Result != "Failed" {
+				t.Errorf("target = %s, result = %s", target.Target, target.Result)
+			}
+			if report.Count("Passed") != 1 || report.Count("Failed") != 1 || report.Count("Passed", "Failed") != 2 {
+				t.Errorf("counts = %v", report.Counts)
+			}
+			var failed results.Control
+			for _, control := range target.Suites[0].Controls {
+				if control.ID == "C2" {
+					failed = control
+				}
+			}
+			if len(failed.Assessments) != 1 || failed.Assessments[0].Requirement != "C2.1" ||
+				failed.Assessments[0].Message != "broken" || failed.Assessments[0].Recommendation != "fix it" {
+				t.Errorf("C2 = %+v", failed)
+			}
+			// The bare gemara log carries no plugin identity.
+			if output != "gemara" && (target.Plugin != "scanner" || target.PluginVersion != "1.2.3") {
+				t.Errorf("plugin = %s %s", target.Plugin, target.PluginVersion)
+			}
+		})
+	}
+}
+
+func write(t *testing.T, dir, target, name, content string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, target, name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestSummarize_Corrupted(t *testing.T) {
+	const control = "[{name: C, result: Passed, control: {entry-id: C}}]"
+	for name, content := range map[string]string{
+		"envelope field":  "evaluation-suites:\n- corrupted-state: true\n  control-evaluations:\n    evaluations: " + control + "\n",
+		"bare log marker": "- metadata: {id: x, description: 'x; corrupted-state: true'}\n  evaluations: " + control + "\n",
+	} {
+		dir := t.TempDir()
+		write(t, dir, "repo", "repo.yaml", content)
+		report, err := results.Summarize(dir, "")
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if target := report.Targets[0]; target.Result != "Failed" || !target.Suites[0].Corrupted {
+			t.Errorf("%s: a corrupted target must not pass: %+v", name, target)
+		}
+	}
+}
+
+func TestSummarize_UnknownResultIsNotAPass(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "repo", "repo.json", `{"evaluation-suites":[{"control-evaluations":{"evaluations":[{"name":"C","result":"Splendid"}]}}]}`)
+	report, err := results.Summarize(dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := report.Targets[0]; got.Result != "Unknown" || got.Suites[0].Controls[0].ID != "C" {
+		t.Errorf("target = %+v", got)
+	}
+}
+
+func TestSummarize_NewestFileAndTargetFilter(t *testing.T) {
+	dir := t.TempDir()
+	stale := write(t, dir, "repo", "repo.json", "{")
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(stale, past, past); err != nil {
+		t.Fatal(err)
+	}
+	write(t, dir, "repo", "repo.sarif", "{}")
+	write(t, dir, "other", "other.yaml", "evaluation-suites: []\n")
+
+	report, err := results.Summarize(dir, "REPO")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Targets) != 1 || report.Targets[0].Note == "" || report.Targets[0].Result != "Unknown" {
+		t.Errorf("targets = %+v", report.Targets)
+	}
+	report, err = results.Summarize(dir, "other")
+	if err != nil || report.Targets[0].Result != "Not Run" {
+		t.Errorf("empty run: %v %+v", err, report.Targets)
+	}
+}
+
+func TestSummarize_Errors(t *testing.T) {
+	broken := t.TempDir()
+	write(t, broken, "repo", "repo.json", "{")
+	empty := t.TempDir()
+	for name, tc := range map[string]struct{ dir, target, want string }{
+		"no directory":   {dir: filepath.Join(empty, "none"), want: "no results directory"},
+		"nothing in it":  {dir: empty, want: "no result files"},
+		"unknown target": {dir: broken, target: "nope", want: `no results for target "nope"`},
+		"broken file":    {dir: broken, want: "parsing"},
+	} {
+		_, err := results.Summarize(tc.dir, tc.target)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
+		}
+	}
+	// A caller can tell a missing directory apart to add its own advice.
+	if _, err := results.Summarize(filepath.Join(empty, "none"), ""); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("err = %v, want fs.ErrNotExist", err)
+	}
+}
+
+func TestOrderIsACopy(t *testing.T) {
+	order := results.Order()
+	order[0] = "changed"
+	if results.Order()[0] != "Failed" {
+		t.Error("Order must not expose the package's slice")
+	}
+}
