@@ -12,6 +12,7 @@ import (
 	"github.com/gemaraproj/go-gemara"
 	"github.com/spf13/viper"
 
+	"github.com/privateerproj/privateer-sdk/pluginkit"
 	"github.com/privateerproj/privateer-sdk/pluginkit/plugintest"
 )
 
@@ -216,6 +217,28 @@ controls:
 		})
 		f.wantFatal(t, "no requirement in it has a step")
 	})
+}
+
+// RunSuite reads Catalogs.Dir the way the SDK loader does, so a Dir built
+// with filepath.Join, data\catalogs on Windows, works for both or neither.
+func TestRunSuite_DirLikeTheLoader(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "catalogs", "storage.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := fstest.MapFS{"data/catalogs/storage.yaml": {Data: data}}
+	for _, dir := range []string{"data/catalogs", filepath.Join("data", "catalogs"), `data\catalogs`} {
+		t.Run(dir, func(t *testing.T) {
+			loaderErr := (&pluginkit.EvaluationOrchestrator{}).AddReferenceCatalogs(dir, files)
+			// No Applicability, so RunSuite reads Dir itself for the values.
+			f := record(t, func(tb testing.TB) {
+				plugintest.RunSuite(tb, plugintest.Catalogs{FS: files, Dir: dir}, "EXAMPLE.Storage", Suite_EXAMPLE_Storage, Payload{}, plugintest.Options{})
+			})
+			if (loaderErr == nil) != (f.fatal == "") {
+				t.Errorf("the loader says %v, RunSuite says %q", loaderErr, f.fatal)
+			}
+		})
+	}
 }
 
 func TestRunSuite_ResetsConfigAndWritesNothing(t *testing.T) {

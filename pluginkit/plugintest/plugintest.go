@@ -22,6 +22,7 @@ import (
 	"io/fs"
 	"maps"
 	"path"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -138,6 +139,9 @@ func catalogApplicability(catalogs Catalogs) ([]string, error) {
 	if catalogs.FS == nil {
 		return nil, fmt.Errorf("Catalogs.FS is nil")
 	}
+	// fs.FS paths use forward slashes on every OS. Normalize as the SDK
+	// loader does, since a plugin usually builds Dir with filepath.Join.
+	catalogs.Dir = filepath.ToSlash(catalogs.Dir)
 	entries, err := fs.ReadDir(catalogs.FS, catalogs.Dir)
 	if err != nil {
 		return nil, fmt.Errorf("reading catalogs in %q: %w", catalogs.Dir, err)
