@@ -66,13 +66,15 @@ type Finding struct {
 // stable output contract.
 type Outcome struct {
 	Findings []Finding `json:"findings"`
+	// Blockers are problems that no waiver can accept.
+	Blockers []Blocker `json:"blockers,omitempty"`
 	Unwaived int       `json:"unwaived"`
 	Waived   int       `json:"waived"`
 	Expired  int       `json:"expired"`
 }
 
-// Passed reports whether every finding is waived.
-func (o Outcome) Passed() bool { return o.Unwaived == 0 && o.Expired == 0 }
+// Passed reports whether every finding is waived and nothing blocks.
+func (o Outcome) Passed() bool { return o.Unwaived == 0 && o.Expired == 0 && len(o.Blockers) == 0 }
 
 // Options controls Apply.
 type Options struct {
@@ -91,6 +93,7 @@ func Apply(report results.Report, file File, opts Options) (Outcome, error) {
 		return outcome, err
 	}
 	for _, target := range report.Targets {
+		outcome.Blockers = append(outcome.Blockers, blockers(target, failing)...)
 		for _, suite := range target.Suites {
 			for _, control := range suite.Controls {
 				if !slices.Contains(failing, control.Result) {
