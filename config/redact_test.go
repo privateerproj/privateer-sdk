@@ -56,6 +56,9 @@ func TestIsSensitiveKey_ShortWords(t *testing.T) {
 		"path": false, "repo_path": false, "pattern": false, "compat": false,
 		"patch_level": false, "bypass": false, "passed": false, "compass": false,
 		"pass_rate": false, "pass_threshold": false,
+		// As viper delivers camel case keys from a config file.
+		"githubpat": true, "adopat": true, "smtppass": true, "dbpwd": true, "db_githubpat": true,
+		"enablebypass": false, "repocompat": false,
 	} {
 		if got := isSensitiveKey(key); got != want {
 			t.Errorf("isSensitiveKey(%q) = %t, want %t", key, got, want)
@@ -86,6 +89,8 @@ func TestRedactURL(t *testing.T) {
 		"Azure SAS":         {"https://a.blob.core.windows.net/c?sv=1&sig=s3cret", "https://a.blob.core.windows.net/c?sig=REDACTED&sv=1"},
 		"S3 signature":      {"https://b.s3.amazonaws.com/k?X-Amz-Signature=s3cret", "https://b.s3.amazonaws.com/k?X-Amz-Signature=REDACTED"},
 		"unparsable":        {"https://bot:s3cret@exa mple.com", redacted},
+		"unparsable, query": {"https://exa mple.com/p?access_token=s3cret", redacted},
+		"bad escape, query": {"https://example.com/%zz?access_token=s3cret", redacted},
 
 		// Left as written.
 		"plain URL":           {"https://example.com/path?page=2", "https://example.com/path?page=2"},

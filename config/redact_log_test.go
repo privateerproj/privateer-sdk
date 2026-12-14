@@ -18,6 +18,8 @@ func TestNewConfig_TraceLogHoldsNoCredentials(t *testing.T) {
 vars:
   private_key: LEAK-yaml-1
   github_pat: LEAK-yaml-2
+  adoPat: LEAK-yaml-5
+  smtpPass: LEAK-yaml-6
   repo_url: https://bot:LEAK-yaml-3@example.com/r.git
   accounts:
     - {user: visible-user, passwd: LEAK-yaml-4}

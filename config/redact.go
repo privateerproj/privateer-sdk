@@ -18,10 +18,15 @@ var sensitivePatterns = []string{
 	"apikey", "accesskey", "privatekey", "signingkey", "clientkey", "connectionstring",
 }
 
-// sensitiveWords mark a var as a credential only when one is the last word of
-// its name: github_pat and smtp_pass hold credentials, and path and pass_rate
-// do not.
+// sensitiveWords mark a var as a credential when the last word of its name ends
+// in one: github_pat and smtp_pass hold credentials, and path and pass_rate do
+// not. The end of the word is matched, not the whole of it, because viper
+// lower cases config keys, so githubPat arrives as githubpat.
 var sensitiveWords = []string{"pat", "pwd", "pass"}
+
+// ordinaryEndings are words that end in a sensitive word and are not
+// credentials.
+var ordinaryEndings = []string{"bypass", "compass", "compat"}
 
 var nameSeparators = strings.NewReplacer("_", "", "-", "", ".", "")
 
@@ -58,7 +63,7 @@ func sanitizeValue(key string, value interface{}) interface{} {
 }
 
 func isSensitiveKey(key string) bool {
-	if words := nameWords(key); len(words) > 0 && slices.Contains(sensitiveWords, words[len(words)-1]) {
+	if words := nameWords(key); len(words) > 0 && endsInSensitiveWord(words[len(words)-1]) {
 		return true
 	}
 	name := nameSeparators.Replace(strings.ToLower(key))
@@ -68,6 +73,11 @@ func isSensitiveKey(key string) bool {
 		}
 	}
 	return false
+}
+
+func endsInSensitiveWord(word string) bool {
+	ends := func(suffix string) bool { return strings.HasSuffix(word, suffix) }
+	return slices.ContainsFunc(sensitiveWords, ends) && !slices.ContainsFunc(ordinaryEndings, ends)
 }
 
 // nameWords splits a var name at "_", "-", "." and where a lower case letter is
@@ -98,8 +108,8 @@ func redactURL(value string) string {
 	parsed, err := url.Parse(strings.TrimSpace(value))
 	if err != nil {
 		// It cannot be taken apart, so it is only safe to log if it has no
-		// place for user information.
-		if strings.Contains(value, "@") {
+		// place for user information or a query.
+		if strings.ContainsAny(value, "@?") {
 			return redacted
 		}
 		return value
