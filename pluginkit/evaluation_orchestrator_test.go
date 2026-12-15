@@ -5,6 +5,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -542,7 +543,7 @@ func BenchmarkGetImportedControls(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = getImportedControls(primary, refs)
+		_ = getImportedControls(primary, refs)
 	}
 }
 
@@ -1430,7 +1431,7 @@ func TestMobilize_SuiteThatCannotRunFailsTheRun(t *testing.T) {
 	}
 }
 
-func TestLoadPayload_DeduplicatesOrchestratorAndSuiteLoader(t *testing.T) {
+func TestLoadPayload_SuiteLoaderRunsEvenWhenOrchestratorUsesIt(t *testing.T) {
 	callCount := 0
 	sharedLoader := func(cfg *config.Config) (any, error) {
 		callCount++
@@ -1449,8 +1450,8 @@ func TestLoadPayload_DeduplicatesOrchestratorAndSuiteLoader(t *testing.T) {
 		t.Fatalf("unexpected error from loadPayload: %v", err)
 	}
 
-	if callCount != 1 {
-		t.Errorf("expected sharedLoader to be called once, got %d", callCount)
+	if callCount != 2 {
+		t.Errorf("expected sharedLoader to be called twice, got %d", callCount)
 	}
 	if orchestrator.Payload != "shared-data" {
 		t.Errorf("expected orchestrator.Payload to be 'shared-data', got %v", orchestrator.Payload)
@@ -1463,7 +1464,7 @@ func TestLoadPayload_DeduplicatesOrchestratorAndSuiteLoader(t *testing.T) {
 	}
 }
 
-func TestLoadPayload_DeduplicatesAcrossSuites(t *testing.T) {
+func TestLoadPayload_SharedLoaderRunsOncePerSuite(t *testing.T) {
 	callCount := 0
 	customLoader := func(cfg *config.Config) (any, error) {
 		callCount++
@@ -1482,8 +1483,8 @@ func TestLoadPayload_DeduplicatesAcrossSuites(t *testing.T) {
 		t.Fatalf("unexpected error from loadPayload: %v", err)
 	}
 
-	if callCount != 1 {
-		t.Errorf("expected customLoader to be called once across 3 suites, got %d", callCount)
+	if callCount != 3 {
+		t.Errorf("expected customLoader to be called once per suite, 3 times, got %d", callCount)
 	}
 	for i, suite := range orchestrator.possibleSuites {
 		if suite.payload != "custom-data" {
@@ -1516,8 +1517,8 @@ func TestLoadPayload_DistinctLoadersExecutedIndependently(t *testing.T) {
 		t.Fatalf("unexpected error from loadPayload: %v", err)
 	}
 
-	if countA != 1 {
-		t.Errorf("expected loaderA to be called 1 time, got %d", countA)
+	if countA != 2 {
+		t.Errorf("expected loaderA to be called 2 times, got %d", countA)
 	}
 	if countB != 1 {
 		t.Errorf("expected loaderB to be called 1 time, got %d", countB)
@@ -1527,6 +1528,165 @@ func TestLoadPayload_DistinctLoadersExecutedIndependently(t *testing.T) {
 	}
 	if orchestrator.possibleSuites[2].payload != "payload-B" {
 		t.Errorf("expected suite-B1 to have 'payload-B'")
+	}
+}
+
+// repoLoader loads one repository. A plugin passes its Load method as the
+// DataLoader, one value per repository, so every loader shares Load's code.
+type repoLoader struct {
+	name  string
+	calls int
+}
+
+func (r *repoLoader) Load(*config.Config) (any, error) {
+	r.calls++
+	return r.name, nil
+}
+
+// loaderFor builds a loader for one name. It is not inlined, so every loader
+// it returns shares one function literal's code.
+//
+//go:noinline
+func loaderFor(name string, calls *int) DataLoader {
+	return func(*config.Config) (any, error) {
+		*calls++
+		return name, nil
+	}
+}
+
+// Loaders that share code but not captured state each load their own payload.
+func TestLoadPayload_LoadersSharingCodeLoadSeparately(t *testing.T) {
+	repoA, repoB := &repoLoader{name: "repo-a"}, &repoLoader{name: "repo-b"}
+	var helperCalls, loopCalls int
+	var loop []DataLoader
+	for _, name := range []string{"loop-a", "loop-b"} {
+		loop = append(loop, func(*config.Config) (any, error) {
+			loopCalls++
+			return name, nil
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		a, b   DataLoader
+		wantA  string
+		wantB  string
+		called func() int
+	}{
+		{"method values", repoA.Load, repoB.Load, "repo-a", "repo-b", func() int { return repoA.calls + repoB.calls }},
+		{"closures from a helper", loaderFor("helper-a", &helperCalls), loaderFor("helper-b", &helperCalls), "helper-a", "helper-b", func() int { return helperCalls }},
+		{"closures in a loop", loop[0], loop[1], "loop-a", "loop-b", func() int { return loopCalls }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := &EvaluationOrchestrator{possibleSuites: []*EvaluationSuite{
+				{CatalogId: "suite-A", loader: tc.a},
+				{CatalogId: "suite-B", loader: tc.b},
+			}}
+			if err := o.loadPayload(o.possibleSuites); err != nil {
+				t.Fatalf("loadPayload: %v", err)
+			}
+			if got := o.possibleSuites[0].payload; got != tc.wantA {
+				t.Errorf("suite-A payload = %v, want %s", got, tc.wantA)
+			}
+			if got := o.possibleSuites[1].payload; got != tc.wantB {
+				t.Errorf("suite-B payload = %v, want %s", got, tc.wantB)
+			}
+			if got := tc.called(); got != 2 {
+				t.Errorf("loaders ran %d times, want 2", got)
+			}
+		})
+	}
+
+	t.Run("orchestrator and suite method values", func(t *testing.T) {
+		repoA, repoB := &repoLoader{name: "repo-a"}, &repoLoader{name: "repo-b"}
+		o := &EvaluationOrchestrator{loader: repoA.Load, possibleSuites: []*EvaluationSuite{
+			{CatalogId: "suite-B", loader: repoB.Load},
+		}}
+		if err := o.loadPayload(o.possibleSuites); err != nil {
+			t.Fatalf("loadPayload: %v", err)
+		}
+		if o.Payload != "repo-a" || o.possibleSuites[0].payload != "repo-b" {
+			t.Errorf("orchestrator payload = %v, suite-B payload = %v; want repo-a, repo-b", o.Payload, o.possibleSuites[0].payload)
+		}
+	})
+}
+
+var sharedLoaderCalls int
+
+func loadShared(*config.Config) (any, error) {
+	sharedLoaderCalls++
+	return "shared", nil
+}
+
+// One loader passed to AddLoader and to several suites runs once for the
+// orchestrator and once for each suite that has it, whether it is a
+// top-level function or a method value kept in a variable.
+func TestLoadPayload_ReusedLoaderLoadsOncePerSuite(t *testing.T) {
+	repo := &repoLoader{name: "repo"}
+	method := DataLoader(repo.Load)
+	sharedLoaderCalls = 0
+	for _, tc := range []struct {
+		name   string
+		loader DataLoader
+		want   string
+		called func() int
+	}{
+		{"top-level function", loadShared, "shared", func() int { return sharedLoaderCalls }},
+		{"method value", method, "repo", func() int { return repo.calls }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := &EvaluationOrchestrator{loader: tc.loader, possibleSuites: []*EvaluationSuite{
+				{CatalogId: "suite-1", loader: tc.loader},
+				{CatalogId: "suite-2", loader: tc.loader},
+				{CatalogId: "suite-3"},
+			}}
+			if err := o.loadPayload(o.possibleSuites); err != nil {
+				t.Fatalf("loadPayload: %v", err)
+			}
+			if got := tc.called(); got != 3 {
+				t.Errorf("loader ran %d times, want 3", got)
+			}
+			for _, suite := range o.possibleSuites {
+				if suite.payload != tc.want {
+					t.Errorf("%s payload = %v, want %s", suite.CatalogId, suite.payload, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// Each catalog's steps judge the data its own loader returned, so one
+// repository's result never describes another repository.
+func TestMobilize_EachSuiteJudgesItsOwnLoadersData(t *testing.T) {
+	cfg := setBasicConfig()
+	cfg.Write = false
+	cfg.Policy.ControlCatalogs = []string{"cat-a", "cat-b"}
+	expect := func(want string) gemara.AssessmentStep {
+		return func(payload any) (gemara.Result, string, gemara.ConfidenceLevel) {
+			if payload != want {
+				return gemara.Failed, fmt.Sprintf("judged %v instead of %s", payload, want), gemara.High
+			}
+			return gemara.Passed, "judged " + want, gemara.High
+		}
+	}
+	repoA, repoB := &repoLoader{name: "repo-a"}, &repoLoader{name: "repo-b"}
+	catA, catB := getTestCatalogWithID("cat-a"), getTestCatalogWithID("cat-b")
+	o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
+		{CatalogId: "cat-a", catalog: catA, source: catA, config: cfg, loader: repoA.Load,
+			steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {expect("repo-a")}}},
+		{CatalogId: "cat-b", catalog: catB, source: catB, config: cfg, loader: repoB.Load,
+			steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {expect("repo-b")}}},
+	}}
+	if err := o.Mobilize(); err != nil {
+		t.Fatalf("Mobilize: %v", err)
+	}
+	if len(o.Evaluation_Suites) != 2 {
+		t.Fatalf("got %d suites, want 2", len(o.Evaluation_Suites))
+	}
+	for _, suite := range o.Evaluation_Suites {
+		if suite.Result != gemara.Passed {
+			msg := suite.EvaluationLog.Evaluations[0].AssessmentLogs[0].Message
+			t.Errorf("%s: %v: %s", suite.CatalogId, suite.Result, msg)
+		}
 	}
 }
 
@@ -1558,7 +1718,7 @@ func TestLoadPayload_ErrorPropagates(t *testing.T) {
 	})
 }
 
-func TestBenchmark_APICallReporter_DeduplicatedPayloadDoesNotDoubleCount(t *testing.T) {
+func TestBenchmark_APICallReporter_EachLoaderRunIsCounted(t *testing.T) {
 	callCount := 0
 	countingLoader := func(_ *config.Config) (any, error) {
 		callCount++
@@ -1577,16 +1737,16 @@ func TestBenchmark_APICallReporter_DeduplicatedPayloadDoesNotDoubleCount(t *test
 		t.Fatalf("loadPayload failed: %v", err)
 	}
 
-	if callCount != 1 {
-		t.Fatalf("expected countingLoader to be called once, got %d", callCount)
+	if callCount != 3 {
+		t.Fatalf("expected countingLoader to be called 3 times, got %d", callCount)
 	}
 
 	calls, ok := orchestrator.apiCallsReported()
 	if !ok {
 		t.Fatal("expected apiCallsReported to return true")
 	}
-	if calls != 7 {
-		t.Errorf("expected total api calls to be 7, got %d (double counting occurred)", calls)
+	if calls != 21 {
+		t.Errorf("expected total api calls to be 21, 7 for each of 3 loads, got %d", calls)
 	}
 }
 
@@ -1695,15 +1855,15 @@ func TestMobilize_LoadsOnlyRequestedSuites(t *testing.T) {
 		}
 	})
 
-	t.Run("loader shared by requested suites runs once", func(t *testing.T) {
+	t.Run("loader shared by requested suites runs once per suite", func(t *testing.T) {
 		var calls int
 		loader := DataLoader(func(_ *config.Config) (any, error) { calls++; return "payload", nil })
 		o, err := run(t, []string{"cat-a", "cat-b"}, loader, loader)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if calls != 1 {
-			t.Errorf("shared loader ran %d times, want 1", calls)
+		if calls != 2 {
+			t.Errorf("shared loader ran %d times, want 2", calls)
 		}
 		if len(o.Evaluation_Suites) != 2 {
 			t.Errorf("evaluated %d suites, want 2", len(o.Evaluation_Suites))

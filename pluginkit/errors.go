@@ -79,6 +79,16 @@ var (
 	}
 )
 
+// errInterrupted classifies a run an interrupt stopped. ExitCodeFor maps it
+// to Aborted.
+var errInterrupted = errors.New("privateer plugin run interrupted")
+
+// evaluationInterrupted is the error Mobilize returns when an interrupt
+// stopped the run.
+func evaluationInterrupted(mod string) error {
+	return wrap(errInterrupted, "interrupted: reverted the changes applied and skipped the remaining controls", mod)
+}
+
 // wrap chains the category sentinel via %w so errors.Is works, while keeping
 // the legacy "msg+mod" prefix that existing tests substring-match against.
 func wrap(sentinel error, msg, mod string) error {

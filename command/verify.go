@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/internal/install"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 )
 
@@ -90,6 +91,10 @@ func (r VerifyResult) Failed() bool {
 // catches accidental or out-of-band changes to a binary, not someone who can
 // also rewrite plugins.json.
 func VerifyInstalledPlugins(w io.Writer, opts VerifyOptions) error {
+	// An unreadable config would read as require-signed-plugins off.
+	if err := install.EnsureConfigLoaded(); err != nil {
+		return &ExitCodeError{Code: BadUsage, Err: err}
+	}
 	binDir := config.GetBinariesPath()
 	m, err := manifest.Load(binDir)
 	if err != nil {
