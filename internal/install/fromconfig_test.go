@@ -262,3 +262,75 @@ func TestMissingFromConfig_DeduplicatesByPluginAndVersion(t *testing.T) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 }
+
+// When one install fails, the ones still waiting for a free slot are not
+// started: the context is cancelled, so they could only fail after reaching
+// for the hub. The failure is the one that is reported.
+func TestFromConfig_FailureStopsStartingTheRest(t *testing.T) {
+	configureServicesWithPlugins(t, 12)
+	boom := errors.New("signature does not verify")
+
+	// The failing install is one of the four holding a slot, so the other
+	// three are what it waits for.
+	var others sync.WaitGroup
+	others.Add(maxConcurrentInstalls - 1)
+	stub := useStubInstaller(t, func(ctx context.Context, _ io.Writer, arg string) error {
+		if arg == "acme/p00" {
+			// Fail only once the other slots are taken, so the failure arrives
+			// while installs are waiting to start.
+			others.Wait()
+			return boom
+		}
+		others.Done()
+		<-ctx.Done()
+		return ctx.Err()
+	})
+
+	err := FromConfig(context.Background(), io.Discard, "")
+	if !errors.Is(err, boom) {
+		t.Fatalf("FromConfig() = %v, want the failure of acme/p00", err)
+	}
+	if !strings.Contains(err.Error(), "installing acme/p00: ") {
+		t.Errorf("error %q does not name the plugin that failed", err)
+	}
+	if got := stub.calls(); len(got) != maxConcurrentInstalls {
+		t.Errorf("%d installs were started (%v), want only the %d that held a slot", len(got), got, maxConcurrentInstalls)
+	}
+}
+
+// The cap on concurrent installs holds however many are missing.
+func TestFromConfig_NeverRunsMoreThanTheLimitAtOnce(t *testing.T) {
+	configureServicesWithPlugins(t, 20)
+	stub := useStubInstaller(t, func(_ context.Context, _ io.Writer, _ string) error {
+		time.Sleep(5 * time.Millisecond)
+		return nil
+	})
+
+	if err := FromConfig(context.Background(), io.Discard, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(stub.calls()); got != 20 {
+		t.Errorf("%d installs ran, want 20", got)
+	}
+	if stub.peak > maxConcurrentInstalls {
+		t.Errorf("%d installs ran at once, want at most %d", stub.peak, maxConcurrentInstalls)
+	}
+	if stub.peak < 2 {
+		t.Errorf("peak concurrency was %d: installs did not overlap", stub.peak)
+	}
+}
+
+// A cancelled caller starts nothing.
+func TestFromConfig_CancelledContextStartsNothing(t *testing.T) {
+	configureServicesWithPlugins(t, 5)
+	stub := useStubInstaller(t, func(ctx context.Context, _ io.Writer, _ string) error { return ctx.Err() })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// g.Wait has nothing to report when nothing started; the caller's own
+	// context is how the cancellation is seen, as in every other install path.
+	_ = FromConfig(ctx, io.Discard, "")
+	if got := stub.calls(); len(got) != 0 {
+		t.Errorf("%d installs were started on a cancelled context: %v", len(got), got)
+	}
+}

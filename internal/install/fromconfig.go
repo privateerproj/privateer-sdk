@@ -96,9 +96,21 @@ func FromConfig(ctx context.Context, w io.Writer, target string) error {
 	var flushMu sync.Mutex
 
 	g, ctx := errgroup.WithContext(ctx)
-	g.SetLimit(maxConcurrentInstalls)
+	// The slots are held here, not by g.SetLimit: g.Go starts its function the
+	// moment a slot frees, and a slot frees only after a failed install has
+	// cancelled ctx. An install started then could only fail, after reaching for
+	// the hub. Taking the slot first lets the context be checked once it is held.
+	slots := make(chan struct{}, maxConcurrentInstalls)
 	for i, arg := range args {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break // leave the rest unstarted; the failure is what Wait returns
+		}
 		g.Go(func() error {
+			defer func() { <-slots }()
 			err := installFromStore(ctx, &bufs[i], arg)
 			flushMu.Lock()
 			_, _ = io.Copy(w, &bufs[i])
