@@ -123,6 +123,9 @@ func AssembleIndex(p AssembleParams) (*AssembledIndex, error) {
 	if err := checkPlatforms(p.Binaries); err != nil {
 		return nil, err
 	}
+	if err := checkEntrypoints(p.Binaries); err != nil {
+		return nil, err
+	}
 
 	// Canonicalize `evaluates` ONCE so every child carries a byte-identical,
 	// deterministically-ordered list. The hub compares evaluates across children
@@ -220,6 +223,33 @@ func checkPlatforms(bins []PlatformBinary) error {
 			return fmt.Errorf("two binaries for %s (%s and %s): a plugin has one binary per platform; make the GoReleaser build produce one for each (limit its ids, or use a single goamd64 level)", platform, prev, b.Path)
 		}
 		first[platform] = b.Path
+	}
+	return nil
+}
+
+// checkEntrypoints requires every platform's binary to be installed under one
+// name. The config blob's entrypoint describes the plugin as a whole, so the
+// protocol requires it to agree across children, and the hub rejects an index
+// whose children name different ones, after the index has been pushed and
+// signed. A build that names its binaries per platform, or mixes two builds,
+// is caught here instead, before anything is pushed. A binary with no
+// entrypoint is left to ValidateForPublish, which words that error for the
+// publisher.
+func checkEntrypoints(bins []PlatformBinary) error {
+	var first *PlatformBinary
+	for i := range bins {
+		b := &bins[i]
+		if b.Entrypoint == "" {
+			continue
+		}
+		if first == nil {
+			first = b
+			continue
+		}
+		if b.Entrypoint != first.Entrypoint {
+			return fmt.Errorf("the platforms name different entrypoints: %s/%s is %q but %s/%s is %q; a plugin is installed under one name, so every platform must build the same binary name",
+				first.OS, first.Arch, first.Entrypoint, b.OS, b.Arch, b.Entrypoint)
+		}
 	}
 	return nil
 }

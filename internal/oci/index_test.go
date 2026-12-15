@@ -490,3 +490,73 @@ func TestAssembleIndex_RefusesABinaryWithNoPlatform(t *testing.T) {
 		}
 	}
 }
+
+// The hub requires one entrypoint across every child, and rejects an index
+// that has two after it has been pushed and signed.
+func TestAssembleIndex_RefusesEntrypointsThatDisagree(t *testing.T) {
+	dir := t.TempDir()
+	linux := writeBinary(t, dir, "linux", []byte("linux"))
+	windows := writeBinary(t, dir, "windows", []byte("windows"))
+	darwin := writeBinary(t, dir, "darwin", []byte("darwin"))
+
+	bins := []PlatformBinary{
+		{OS: "linux", Arch: "amd64", Path: linux, Entrypoint: "scanner"},
+		{OS: "darwin", Arch: "arm64", Path: darwin, Entrypoint: "scanner"},
+		{OS: "windows", Arch: "amd64", Path: windows, Entrypoint: "scanner-win"},
+	}
+	_, err := AssembleIndex(baseParams(bins))
+	if err == nil {
+		t.Fatal("expected differing entrypoints to be refused")
+	}
+	for _, want := range []string{"linux/amd64", `"scanner"`, "windows/amd64", `"scanner-win"`} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+}
+
+func TestAssembleIndex_AcceptsOneEntrypointOnEveryPlatform(t *testing.T) {
+	dir := t.TempDir()
+	linux := writeBinary(t, dir, "linux", []byte("linux"))
+	windows := writeBinary(t, dir, "windows", []byte("windows"))
+	bins := []PlatformBinary{
+		{OS: "linux", Arch: "amd64", Path: linux, Entrypoint: "scanner"},
+		{OS: "windows", Arch: "amd64", Path: windows, Entrypoint: "scanner"},
+	}
+	if _, err := AssembleIndex(baseParams(bins)); err != nil {
+		t.Fatalf("got %v, want one shared entrypoint accepted", err)
+	}
+}
+
+// A missing entrypoint is ValidateForPublish's to report, in the publisher's
+// terms. checkEntrypoints must not turn it into a disagreement.
+func TestCheckEntrypoints(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		bins    []PlatformBinary
+		wantErr bool
+	}{
+		{"none", nil, false},
+		{"one", []PlatformBinary{{OS: "linux", Arch: "amd64", Entrypoint: "a"}}, false},
+		{"same", []PlatformBinary{{OS: "linux", Arch: "amd64", Entrypoint: "a"}, {OS: "darwin", Arch: "arm64", Entrypoint: "a"}}, false},
+		{"differ", []PlatformBinary{{OS: "linux", Arch: "amd64", Entrypoint: "a"}, {OS: "darwin", Arch: "arm64", Entrypoint: "b"}}, true},
+		{"differ only in case", []PlatformBinary{{OS: "linux", Arch: "amd64", Entrypoint: "a"}, {OS: "darwin", Arch: "arm64", Entrypoint: "A"}}, true},
+		{"one missing is not a disagreement", []PlatformBinary{{OS: "linux", Arch: "amd64", Entrypoint: "a"}, {OS: "darwin", Arch: "arm64"}}, false},
+		{"all missing is not a disagreement", []PlatformBinary{{OS: "linux", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := checkEntrypoints(tc.bins); (err != nil) != tc.wantErr {
+				t.Errorf("checkEntrypoints() = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateForPublish_StillNamesAMissingEntrypoint(t *testing.T) {
+	dir := t.TempDir()
+	bin := writeBinary(t, dir, "plugin", []byte("plugin"))
+	p := baseParams([]PlatformBinary{{OS: "linux", Arch: "amd64", Path: bin}})
+	if err := ValidateForPublish(p); err == nil || !strings.Contains(err.Error(), "has no entrypoint name") {
+		t.Fatalf("got %v, want the no-entrypoint error", err)
+	}
+}
