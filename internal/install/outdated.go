@@ -100,7 +100,7 @@ func outdated(ctx context.Context, w io.Writer, hub pluginDetailSource, opts Out
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ensureConfigLoaded(); err != nil {
+	if err := EnsureConfigLoaded(); err != nil {
 		return err
 	}
 	binDir := config.GetBinariesPath()
