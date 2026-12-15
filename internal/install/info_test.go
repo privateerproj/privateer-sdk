@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"text/tabwriter"
 
 	"github.com/spf13/viper"
 
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 	"github.com/privateerproj/privateer-sdk/internal/oci"
 )
@@ -316,9 +319,9 @@ func TestInfo_OtherInstallsWithSameName(t *testing.T) {
 }
 
 func TestInfo_PinComesFromInstallsLookup(t *testing.T) {
-	// A newer same-name install that did not come from grc.store carries the
-	// pin install enforces (install reads it by name), so info must report
-	// that pin and where it comes from, not the hub install's.
+	// A newer same-name install that did not come from grc.store (empty
+	// Coordinate) must not override the pin enforced by grc.store installs, so
+	// info and install both read from the grc.store entry via pinEntry.
 	const other = "keyless:other"
 	setupInfoManifest(t, infoEntry("1.0.0", infoPin),
 		manifest.Plugin{Name: infoCoord, Version: "3.0.0", BinaryPath: "scanner", SignerIdentity: other})
@@ -335,16 +338,18 @@ func TestInfo_PinComesFromInstallsLookup(t *testing.T) {
 	if want := pinEntry(m, infoCoord); want == nil || report.PinnedIdentity != want.SignerIdentity {
 		t.Fatalf("info pin %q differs from install's %+v", report.PinnedIdentity, want)
 	}
-	if report.PinnedFrom != infoCoord+"@3.0.0" || report.Identity != IdentityChanged {
+	if report.PinnedFrom != infoCoord+"@1.0.0" || report.Identity != IdentityMatch {
 		t.Errorf("unexpected pin report: from=%q identity=%q", report.PinnedFrom, report.Identity)
 	}
 	out, _ := runInfoText(t, hub, infoCoord)
-	if !strings.Contains(out, `Pinned:    "keyless:other"; the hub now declares`) || !strings.Contains(out, ", from acme/scanner@3.0.0") {
-		t.Errorf("expected the pin and its source, got:\n%s", out)
+	if !strings.Contains(out, `Pinned:    "`+infoPin+`" (matches the hub)`) {
+		t.Errorf("expected grc.store pin in output, got:\n%s", out)
 	}
 }
 
 func TestInfo_PinFromOtherInstallOnly(t *testing.T) {
+	// An entry without a grc.store coordinate does not establish a local
+	// signer pin for grc.store installs.
 	setupInfoManifest(t, manifest.Plugin{Name: infoCoord, Version: "0.5.0", BinaryPath: "scanner", SignerIdentity: infoPin})
 	hub := &infoHubStub{detail: infoDetail(infoPin, "1.0.0")}
 
@@ -352,11 +357,11 @@ func TestInfo_PinFromOtherInstallOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("info: %v", err)
 	}
-	if len(report.Installed) != 0 || report.PinnedIdentity != infoPin || report.Identity != IdentityMatch {
-		t.Errorf("expected the other install's pin to be reported: %+v", report)
+	if len(report.Installed) != 0 || report.PinnedIdentity != "" || report.Identity != IdentityNotInstalled {
+		t.Errorf("non-grc.store entry should not supply a pin: %+v", report)
 	}
 	out, _ := runInfoText(t, hub, infoCoord)
-	if !strings.Contains(out, "Not installed.") || !strings.Contains(out, "(matches the hub), from acme/scanner@0.5.0") {
+	if !strings.Contains(out, "Not installed.") || strings.Contains(out, "Pinned:") {
 		t.Errorf("unexpected output:\n%s", out)
 	}
 }
@@ -476,5 +481,83 @@ func TestInfo_AgainstHubAPI(t *testing.T) {
 
 	if err := Info(context.Background(), &bytes.Buffer{}, "acme/missing", InfoOptions{}); !errors.Is(err, ErrNotPublished) {
 		t.Errorf("expected ErrNotPublished for a 404, got %v", err)
+	}
+}
+
+func TestInfo_RefusesWhenConfigDidNotLoad(t *testing.T) {
+	t.Cleanup(func() {
+		configload.Record(nil)
+		viper.Reset()
+	})
+	setupInfoManifest(t, infoEntry("1.0.0", infoPin))
+	manifestPath := filepath.Join(viper.GetString("binaries-path"), "plugins.json")
+	beforeManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	t.Setenv("PVTR_HUB_URL", srv.URL)
+
+	cfgPath := filepath.Join(t.TempDir(), "broken.yml")
+	viper.SetConfigFile(cfgPath)
+	loadErr := errors.New("yaml: line 2: did not find expected node content")
+	configload.Record(loadErr)
+
+	hub := &infoHubStub{}
+	for _, tc := range []struct {
+		name string
+		run  func(w *bytes.Buffer) error
+	}{
+		{
+			name: "info text",
+			run: func(w *bytes.Buffer) error {
+				return info(context.Background(), w, hub, srv.URL, infoCoord, InfoOptions{})
+			},
+		},
+		{
+			name: "info json",
+			run: func(w *bytes.Buffer) error {
+				return info(context.Background(), w, hub, srv.URL, infoCoord, InfoOptions{JSON: true})
+			},
+		},
+		{
+			name: "exported Info",
+			run: func(w *bytes.Buffer) error {
+				return Info(context.Background(), w, infoCoord, InfoOptions{JSON: true})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			err := tc.run(&out)
+			if !errors.Is(err, ErrConfigUnreadable) {
+				t.Fatalf("got %v, want ErrConfigUnreadable", err)
+			}
+			if !errors.Is(err, loadErr) {
+				t.Errorf("got %v, want underlying load error %v", err, loadErr)
+			}
+			if !strings.Contains(err.Error(), cfgPath) {
+				t.Errorf("err = %q, want config path %s", err, cfgPath)
+			}
+			if out.Len() != 0 {
+				t.Errorf("unexpected output on failed config: %q", out.String())
+			}
+		})
+	}
+	if len(hub.calls) != 0 || hits != 0 {
+		t.Errorf("hub contacted on failed config: stub=%d http=%d", len(hub.calls), hits)
+	}
+	afterManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeManifest, afterManifest) {
+		t.Error("info modified plugins.json when refusing unreadable config")
 	}
 }

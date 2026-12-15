@@ -38,12 +38,44 @@ targets:
     version: 1.4.0   # optional; omit for the latest installed version
 ```
 
+## Plugin keys
+
+These are read by a plugin serving itself (`config.NewConfig`), not by the
+harness. Keys marked *per target* can also be set on a target entry: a
+non-empty target value wins over the top-level one, and `invasive` is on when
+either enables it. `vars` merges the two instead (see
+[Plugin vars](#plugin-vars)).
+
+<!-- markdownlint-disable MD013 -->
+
+| Config key | Flag | Env var | Default | Purpose |
+| --- | --- | --- | --- | --- |
+| `write` | `--write` | `PVTR_WRITE` | `true` | Write result files. Disabling it does not disable log files. |
+| `output` | `-o`, `--output` | `PVTR_OUTPUT` | `yaml` | Result format: `yaml`, `json`, `sarif` or `gemara`. |
+| `include-payload` | `--include-payload` | `PVTR_INCLUDE_PAYLOAD` | `false` | Include the raw evaluated payload in the results (large; useful for tracing). A payload the output format cannot encode, such as one holding an HTTP client or a func, is left out with an error in the log, and the results are still written. |
+| `write-directory` | `-w`, `--write-directory` | `PVTR_WRITE_DIRECTORY` | `evaluation_results` | Directory for the run's logs and results, under a directory named for the target. |
+| `loglevel` | `-l`, `--loglevel` | `PVTR_LOGLEVEL` | `error` | `trace`, `debug`, `info`, `warn`, `error` or `off`. Per target. |
+| `invasive` | -- | `PVTR_INVASIVE` | `false` | Let assessment steps apply and revert changes to the target. Changes are reverted after each catalog, the latest first, and also when a step panics or the run is interrupted, before the plugin exits. Per target. |
+| `policy.catalogs` | -- | -- | -- | Control catalogs the target evaluates, in run order. Each entry is a full `<namespace>/<id>@<version>` coordinate, a bare `<namespace>/<id>` when the plugin declares one version of it, or a catalog id. Required for a target. Per target. |
+| `policy.applicability` | -- | -- | -- | Applicability values the target's requirements are matched against; a requirement listing none of them is not evaluated. Required for a target. Per target. |
+| `vars` | -- | `PVTR_VARS_<KEY>` | -- | Plugin settings. A target's `vars` override the top-level ones, and `PVTR_TARGETS_<TARGET>_VARS_<KEY>` overrides one target. See [Plugin vars](#plugin-vars). |
+
+<!-- markdownlint-enable MD013 -->
+
+The `ai_*` keys a plugin reads are listed in [AI-assisted assessments](ai-assist.md).
+
 ## Plugin vars
 
 A plugin's settings are the `vars` of its target, on top of the top-level
 `vars`. The environment overrides both: `PVTR_VARS_<KEY>` for every target and
 `PVTR_TARGETS_<TARGET>_VARS_<KEY>` for one, with the key in upper case and `-`
 and `.` written as `_`.
+
+Var names match without regard to case. Viper stores the keys of a config
+file in lower case, so a var written `apiToken` is kept as `apitoken`;
+`config.Config`'s getters and a plugin's required vars still find it as
+`apiToken`. A plugin that reads `Config.Vars` directly sees the lower case
+name.
 
 The type a value arrives as depends on where it was set. A YAML config gives
 `2` as an int, a JSON config as a float64, a TOML config as an int64, and a
@@ -91,6 +123,26 @@ requested but not installed are reported together in a single error; with
 `autoinstall: true`, the install preflight still stops at the first plugin
 that fails to install. `pvtr install --from-config` always installs the whole
 config regardless of any target setting.
+
+### Stopping a run
+
+`harness.Run` stops when its context is done. For Ctrl-C or another signal
+to stop a run this way, the harness has to cancel that context when the
+signal arrives; a harness that exits on the signal instead stops nothing
+here.
+
+Once the context is done, no target starts, and the run exits `2` (Aborted)
+unless it already had a worse result. A plugin that has not started its run
+yet is stopped before it evaluates anything. A running plugin built with
+this SDK is sent an interrupt: it finishes the control it is on, reverts its
+invasive changes, writes the results it has, and exits Aborted. A catalog it
+left partly evaluated is written with result `Unknown` (or `Failed`, if a
+control that ran failed), never as a pass. A plugin built with an older SDK
+ignores the interrupt and finishes its run. Windows cannot send the
+interrupt, so there a running plugin finishes its run too.
+
+A harness that cannot wait can kill every plugin with
+`hcplugin.CleanupClients`, but a killed plugin reverts nothing.
 
 ## Results output
 

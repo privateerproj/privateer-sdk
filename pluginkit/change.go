@@ -3,7 +3,9 @@ package pluginkit
 
 import (
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 
 	"github.com/hashicorp/go-hclog"
 )
@@ -41,8 +43,19 @@ type ChangeManager struct {
 	logger hclog.Logger
 	// warned holds the warnings already logged, so each is logged once.
 	warned map[string]bool
+	// applied holds the changes Apply applied, in the order it applied them, so
+	// RevertAll can undo the latest first. It keeps the change itself, not only
+	// its name: AddChange can replace the entry in Changes while the earlier
+	// change is still applied to the target.
+	applied []appliedChange
 	// CorruptedState is true if any change has failed to apply or revert, indicating that the system may be in a bad state.
 	CorruptedState bool `yaml:"bad-state,omitempty"`
+}
+
+// appliedChange is a change Apply applied, under the name it had then.
+type appliedChange struct {
+	name   string
+	change *Change
 }
 
 // Change is a struct that contains the data and functions associated with a single change to a target resource.
@@ -65,6 +78,17 @@ type Change struct {
 	Error error `yaml:"error,omitempty"`
 	// CorruptedState is true if something went wrong during apply or revert, indicating that the system may be in a bad state
 	CorruptedState bool `yaml:"bad-state,omitempty"`
+	// application identifies the last successful apply. A copy of the Change
+	// carries the same one, so what was applied once is reverted once.
+	application *application
+}
+
+// application is one successful apply of a change to its target.
+type application struct {
+	// tried is the Change whose revert was attempted, and reverted is true once
+	// one has succeeded.
+	tried    *Change
+	reverted bool
 }
 
 // allowDeprecated is logged, once per change manager, when Allow is called.
@@ -110,7 +134,11 @@ func (cm *ChangeManager) permit() {
 	cm.Allowed = true
 }
 
-// AddChange adds a change to the change manager.
+// AddChange adds a change to the change manager, replacing any change of the
+// same name. A replaced change that was applied is still reverted by Revert and
+// RevertAll, so its RevertFunc must cope with a target that a later change has
+// modified or already restored. Adding back a copy of an applied change
+// replaces it: the two are reverted once, using the copy.
 func (cm *ChangeManager) AddChange(changeName string, change Change) {
 	if cm.Changes == nil {
 		cm.Changes = make(map[string]*Change)
@@ -145,9 +173,13 @@ func (cm *ChangeManager) Apply(changeName string, targetName string, changeInput
 	if !exists {
 		return false, nil
 	}
+	wasApplied := change.Applied && !change.Reverted
 	success, target = change.apply(targetName, changeInput)
 	if change.CorruptedState {
 		cm.CorruptedState = true
+	}
+	if success && !wasApplied {
+		cm.applied = append(cm.applied, appliedChange{name: changeName, change: change})
 	}
 	return success, target
 }
@@ -191,25 +223,55 @@ func stderrLogger() hclog.Logger {
 	})
 }
 
-// Revert reverts a specific change by name.
+// Revert reverts a specific change by name, including any earlier change of
+// that name that AddChange replaced after it was applied, the latest first.
+//
+// A revert that failed can be tried again by clearing the change's Error and
+// calling Revert or RevertAll. Only the Change whose revert failed can retry: a
+// copy of it, even one added back with its Error cleared, is left as it is.
 func (cm *ChangeManager) Revert(changeName string) {
-	change, exists := cm.Changes[changeName]
-	if !exists {
+	cm.revert(cm.Changes[changeName])
+	for i := len(cm.applied) - 1; i >= 0; i-- {
+		if cm.applied[i].name == changeName {
+			cm.revert(cm.current(cm.applied[i]))
+		}
+	}
+}
+
+// RevertAll reverts every applied change, the most recently applied first,
+// so a change that builds on an earlier one, such as a rule on a branch
+// another change created, is undone before the change it builds on. A change
+// marked applied without Apply is reverted after those, in name order.
+func (cm *ChangeManager) RevertAll() {
+	for i := len(cm.applied) - 1; i >= 0; i-- {
+		cm.revert(cm.current(cm.applied[i]))
+	}
+	cm.applied = nil
+	for _, name := range slices.Sorted(maps.Keys(cm.Changes)) {
+		cm.revert(cm.Changes[name])
+	}
+}
+
+// current returns the change to revert for an applied one: the entry now in
+// Changes when it is a copy of it, which carries any edits the plugin made, and
+// otherwise the change that was applied.
+func (cm *ChangeManager) current(applied appliedChange) *Change {
+	entry := cm.Changes[applied.name]
+	if entry != nil && entry.application != nil && entry.application == applied.change.application {
+		return entry
+	}
+	return applied.change
+}
+
+// revert reverts change, if there is one, and marks the manager corrupted
+// when it fails.
+func (cm *ChangeManager) revert(change *Change) {
+	if change == nil {
 		return
 	}
 	change.revert(change.TargetObject)
 	if change.CorruptedState {
 		cm.CorruptedState = true
-	}
-}
-
-// RevertAll reverts all changes managed by the change manager.
-func (cm *ChangeManager) RevertAll() {
-	for _, change := range cm.Changes {
-		change.revert(change.TargetObject)
-		if change.CorruptedState {
-			cm.CorruptedState = true
-		}
 	}
 }
 
@@ -241,6 +303,7 @@ func (c *Change) apply(targetName string, changeInput any) (success bool, target
 	}
 	c.Applied = true
 	c.Reverted = false
+	c.application = &application{}
 	return true, c.TargetObject
 }
 
@@ -250,9 +313,26 @@ func (c *Change) revert(data interface{}) {
 	if !c.Applied || c.Reverted {
 		return
 	}
+	if c.application != nil {
+		if c.application.tried == c && c.Error != nil {
+			// One Revert call reaches a change twice. Leave the error from the
+			// failed attempt as the plugin's RevertFunc returned it.
+			return
+		}
+		if c.application.tried != nil && c.application.tried != c {
+			// A copy of this change already tried. Its outcome stands. The
+			// change that tried can try again, once its Error is cleared.
+			c.Reverted = c.application.reverted
+			return
+		}
+		c.application.tried = c
+	}
 	err := c.precheck()
 	if err != nil {
+		// The change is applied and will stay applied, so the target is not as
+		// it was found.
 		c.Error = err
+		c.CorruptedState = true
 		return
 	}
 	err = c.revertFunc(data)
@@ -262,6 +342,9 @@ func (c *Change) revert(data interface{}) {
 		return
 	}
 	c.Reverted = true
+	if c.application != nil {
+		c.application.reverted = true
+	}
 }
 
 // precheck verifies that the applyFunc and revertFunc are defined for the change.

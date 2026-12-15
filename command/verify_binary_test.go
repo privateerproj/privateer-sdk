@@ -2,6 +2,7 @@ package command
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -79,7 +80,7 @@ func TestRunOne_TamperedBinaryRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	code, fatal := runOne(hclog.NewNullLogger(), 1, pkg)
+	code, fatal := runOne(context.Background(), hclog.NewNullLogger(), 1, pkg)
 	if code != BadUsage || fatal {
 		t.Fatalf("got (%d, %t), want (%d, false)", code, fatal, BadUsage)
 	}
@@ -202,7 +203,7 @@ func TestRunOne_HandBuiltPkgRefusedUnderPolicy(t *testing.T) {
 	t.Cleanup(func() { viper.Set("require-signed-plugins", false) })
 
 	pkg := &PluginPkg{Name: "rogue", Path: "/bin/sh", Installed: true, Requested: true}
-	code, fatal := runOne(hclog.NewNullLogger(), 1, pkg)
+	code, fatal := runOne(context.Background(), hclog.NewNullLogger(), 1, pkg)
 	if code != BadUsage || fatal {
 		t.Fatalf("got (%d, %t), want (%d, false)", code, fatal, BadUsage)
 	}

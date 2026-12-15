@@ -62,17 +62,10 @@ func TestAnalyze_StructuredOutput(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(chatCompletionsResponse{
 			ID:    "chatcmpl-123",
 			Model: "gpt-4o-mini",
-			Choices: []struct {
-				FinishReason string `json:"finish_reason"`
-				Message      struct {
-					Content string `json:"content"`
-				} `json:"message"`
-			}{
+			Choices: []choice{
 				{
 					FinishReason: "stop",
-					Message: struct {
-						Content string `json:"content"`
-					}{Content: `{"verdict":"PASS"}`},
+					Message:      choiceMessage{Content: `{"verdict":"PASS"}`},
 				},
 			},
 		})
@@ -199,5 +192,28 @@ func TestAnalyze_Timeout(t *testing.T) {
 	}
 	if aiErr.Kind != provider.ErrorKindTimeout {
 		t.Fatalf("expected timeout error kind, got %s", aiErr.Kind)
+	}
+}
+
+func TestAnalyze_NoKeySendsNoCredential(t *testing.T) {
+	var sent http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent = r.Header.Clone()
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}`))
+	}))
+	defer server.Close()
+	client := newTestClient(provider.Config{Provider: Provider, Model: "m", BaseURL: server.URL})
+
+	if _, err := client.Analyze(context.Background(), "prompt", "content", nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if sent == nil {
+		t.Fatal("no request reached the server")
+	}
+	for _, name := range []string{"Authorization", "x-api-key"} {
+		if values := sent.Values(name); len(values) != 0 {
+			t.Errorf("%s header = %q, want it absent", name, values)
+		}
 	}
 }
