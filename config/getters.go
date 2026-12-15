@@ -195,6 +195,12 @@ func normalizeVersion(version string) string {
 // It returns the value as an interface{} and a string representing the type of the value.
 // Useful for debugging in the event that a value is not being retrieved as expected.
 //
+// A key that is not in Vars as given is looked up again in lower case, because
+// viper lowercases the keys it reads from a config file: GetVar("apiToken")
+// finds a var the config sets as apiToken. Every getter below reads through
+// GetVar, so the same holds for them. Code that reads Vars directly sees the
+// lower case keys.
+//
 // Parameters:
 //   - key: The key name in the config vars.
 //
@@ -202,7 +208,7 @@ func normalizeVersion(version string) string {
 //   - interface{}: The value associated with the key.
 //   - string: The type of the value associated with the key. If the key does not exist, it returns "missing".
 func (c *Config) GetVar(key string) (interface{}, string) {
-	val, ok := c.Vars[key]
+	val, ok := lookupVar(c.Vars, key)
 	if !ok {
 		return nil, "missing"
 	}

@@ -105,7 +105,7 @@ func rotateHint(pinPath string) string {
 // closed; a catalog the hub does not know is ErrCatalogNotFound.
 //
 // Fetch only enforces the pin; it never writes one. Install records the pin
-// after caching the catalog, so `pvtr publish`, which also reads catalogs
+// before caching the catalog, so `pvtr publish`, which also reads catalogs
 // through Fetch, leaves no pin files behind.
 func (f *Fetcher) Fetch(ctx context.Context, c pluginkit.CatalogCoordinate) (*verify.VerifiedCatalog, error) {
 	// The version is the whole of a coordinate's meaning here: it picks the OCI
@@ -200,20 +200,41 @@ func Install(ctx context.Context, w io.Writer, src Source, binariesDir string, c
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return nil, fmt.Errorf("creating catalog cache dir: %w", err)
 		}
-		if err := utils.WriteFileAtomic(path, verified.YAML, 0o644); err != nil {
-			return nil, fmt.Errorf("writing catalog %s: %w", c, err)
-		}
 		// Pin on first install: Fetch enforced any existing pin, so only write
 		// when there is none. A failure here is fatal, like Fetch's errors.
+		// The pin is written before the catalog because a cached catalog is
+		// never fetched again: written after it, a failed or interrupted pin
+		// write would leave the catalog installed with no pin for good.
 		pinPath := pluginkit.CatalogPinPath(binariesDir, c)
 		localPin, err := readCatalogPin(pinPath)
 		if err != nil {
 			return nil, err
 		}
+		// Fetch read the pin before this point, so another install may have
+		// written one since. Cache nothing that does not match it.
 		if localPin == "" {
-			if err := writeCatalogPin(pinPath, verified.SignerIdentity); err != nil {
+			err := writeCatalogPin(pinPath, verified.SignerIdentity)
+			switch {
+			case errors.Is(err, fs.ErrExist):
+				// Another install pinned it since the read above. Its pin holds.
+				if localPin, err = readCatalogPin(pinPath); err != nil {
+					return nil, err
+				}
+				// Taken, yet nothing to read: a link to nowhere, or a pin
+				// deleted just now. Nothing was checked, so cache nothing.
+				if localPin == "" {
+					return nil, fmt.Errorf("catalog signer pin %s exists but cannot be read; retry the install, and if it keeps failing delete it", pinPath)
+				}
+			case err != nil:
 				return nil, fmt.Errorf("saving catalog signer pin for %s: %w", c, err)
 			}
+		}
+		if localPin != "" && localPin != strings.TrimSpace(verified.SignerIdentity) {
+			return nil, fmt.Errorf("installing %s: %w: got %q, pinned %q; %s",
+				c, verify.ErrIdentityMismatch, verified.SignerIdentity, localPin, rotateHint(pinPath))
+		}
+		if err := utils.WriteFileAtomic(path, verified.YAML, 0o644); err != nil {
+			return nil, fmt.Errorf("writing catalog %s: %w", c, err)
 		}
 		_, _ = fmt.Fprintf(w, "Installed catalog %s (signed by %s)\n", c, verified.SignerIdentity)
 	}
@@ -234,17 +255,50 @@ func readCatalogPin(path string) (string, error) {
 	}
 	pin := strings.TrimSpace(string(data))
 	if pin == "" {
-		return "", fmt.Errorf("catalog signer pin %s is empty; delete it and reinstall to pin again", path)
+		return "", fmt.Errorf("catalog signer pin %s is empty; another install may be writing it, so retry first, and if it stays empty delete it and reinstall to pin again", path)
 	}
 	return pin, nil
 }
 
+// writeCatalogPin creates the pin file at path. It never replaces one: when a
+// pin is already there it returns an error wrapping fs.ErrExist, so of two first
+// installs only one decides the signer.
 func writeCatalogPin(path, identity string) error {
 	if identity == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("creating catalog dir for signer pin: %w", err)
 	}
-	return utils.WriteFileAtomic(path, []byte(strings.TrimSpace(identity)+"\n"), 0o644)
+	data := []byte(strings.TrimSpace(identity) + "\n")
+
+	// Written aside and then linked into place, the pin appears complete or not
+	// at all, and linking fails when the name is taken.
+	temp, err := os.CreateTemp(dir, ".signer.tmp-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(temp.Name()) }()
+	_, err = temp.Write(data)
+	if err := errors.Join(err, temp.Chmod(0o644), temp.Close()); err != nil {
+		return err
+	}
+	err = os.Link(temp.Name(), path)
+	if err == nil || errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	// Not every filesystem has hard links. An exclusive create still lets only
+	// one install win, though an interrupted one can leave an empty pin, which
+	// readCatalogPin refuses.
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(data)
+	if err := errors.Join(err, file.Close()); err != nil {
+		// An empty or partial pin must not outlive the failed write.
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
 }
