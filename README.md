@@ -50,9 +50,13 @@ The SDK's `pvtr install` command exits 3 when installation succeeds but flushing
 
 `pvtr info` and `pvtr outdated` exit 3 if writing the report fails, or if a successful command cannot flush its output. If the command already has a result or error to return, a flush failure preserves that exit status.
 
+`pvtr list` exits 3 if the local plugin manifest cannot be read or its output cannot be written or flushed. A missing manifest counts as an empty local inventory. If the hub lookup fails, `--installable` exits 3 and `--all` warns and shows the local inventory.
+
 `pvtr update` exits 3 when its text or JSON report cannot be written or flushed. A report error retains any update error and its exit status.
 
 `pvtr update --prune` rechecks the installed release and the versions it plans to remove after downloading the update. It keeps any old entry replaced by another install and reports an incomplete prune. If the new release was removed before pruning, the old versions stay installed.
+
+Prune errors list the old versions involved. If a binary cannot be deleted after the manifest has been saved, the old version stays unregistered and the command reports the leftover path.
 
 `results.Summarize` reports an empty result file structure as `Not Run` when it contains an explicit empty suite list. A document without a recognized result structure produces `Unknown` and a parse error. Suites whose changes could not be reverted report `Failed` in the summary.
 
