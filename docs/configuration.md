@@ -64,6 +64,10 @@ either enables it. `vars` merges the two instead (see
 
 The `ai_*` keys a plugin reads are listed in [AI-assisted assessments](ai-assist.md).
 
+When two controls use the same requirement ID, they share the steps registered
+for that ID. Each assessment reports its own catalog recommendation and any
+validation failure for its own requirement, including for imported controls.
+
 ## Plugin vars
 
 A plugin's settings are the `vars` of its target, on top of the top-level
