@@ -120,6 +120,9 @@ func AssembleIndex(p AssembleParams) (*AssembledIndex, error) {
 	if len(p.Binaries) == 0 {
 		return nil, fmt.Errorf("no binaries to assemble")
 	}
+	if err := checkPlatforms(p.Binaries); err != nil {
+		return nil, err
+	}
 
 	// Canonicalize `evaluates` ONCE so every child carries a byte-identical,
 	// deterministically-ordered list. The hub compares evaluates across children
@@ -198,6 +201,27 @@ func AssembleIndex(p AssembleParams) (*AssembledIndex, error) {
 	}
 	out.Index = newBlob(ocispec.MediaTypeImageIndex, indexData)
 	return out, nil
+}
+
+// checkPlatforms refuses a build whose binaries do not map one-to-one onto
+// platforms. An index has one child per platform, and the installer takes the
+// first child that matches the host, so a second binary for the same platform
+// would be published but never chosen, or chosen by order alone. GoReleaser
+// produces this whenever two builds target one platform, for example a
+// plugin and a helper in one project, or goamd64 set to more than one level.
+func checkPlatforms(bins []PlatformBinary) error {
+	first := make(map[string]string, len(bins))
+	for _, b := range bins {
+		if b.OS == "" || b.Arch == "" {
+			return fmt.Errorf("binary %s has no platform (os %q, arch %q)", b.Path, b.OS, b.Arch)
+		}
+		platform := b.OS + "/" + b.Arch
+		if prev, dup := first[platform]; dup {
+			return fmt.Errorf("two binaries for %s (%s and %s): a plugin has one binary per platform; make the GoReleaser build produce one for each (limit its ids, or use a single goamd64 level)", platform, prev, b.Path)
+		}
+		first[platform] = b.Path
+	}
+	return nil
 }
 
 // canonicalEvaluates returns a deterministically-ordered deep copy of the

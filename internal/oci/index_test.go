@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	specs "github.com/opencontainers/image-spec/specs-go"
@@ -428,6 +429,64 @@ func TestConformance_EvaluatesCombinedCatalogNotPreSplit(t *testing.T) {
 			if _, present := e0[forbidden]; present {
 				t.Errorf("config blob must NOT pre-split the catalog coordinate; found %q", forbidden)
 			}
+		}
+	}
+}
+
+func TestAssembleIndex_RefusesTwoBinariesForOnePlatform(t *testing.T) {
+	dir := t.TempDir()
+	plugin := writeBinary(t, dir, "plugin", []byte("plugin"))
+	helper := writeBinary(t, dir, "helper", []byte("helper"))
+	other := writeBinary(t, dir, "other", []byte("other"))
+
+	bins := []PlatformBinary{
+		{OS: "linux", Arch: "amd64", Path: plugin, Entrypoint: "plugin"},
+		{OS: "linux", Arch: "arm64", Path: other, Entrypoint: "plugin"},
+		{OS: "linux", Arch: "amd64", Path: helper, Entrypoint: "plugin"},
+	}
+	_, err := AssembleIndex(baseParams(bins))
+	if err == nil {
+		t.Fatal("expected two linux/amd64 binaries to be refused")
+	}
+	for _, want := range []string{"two binaries for linux/amd64", plugin, helper} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+}
+
+// The same file listed twice for one platform is still two children.
+func TestAssembleIndex_RefusesTheSameBinaryTwiceForOnePlatform(t *testing.T) {
+	bin := writeBinary(t, t.TempDir(), "plugin", []byte("plugin"))
+	bins := []PlatformBinary{
+		{OS: "darwin", Arch: "arm64", Path: bin, Entrypoint: "plugin"},
+		{OS: "darwin", Arch: "arm64", Path: bin, Entrypoint: "plugin"},
+	}
+	if _, err := AssembleIndex(baseParams(bins)); err == nil || !strings.Contains(err.Error(), "two binaries for darwin/arm64") {
+		t.Fatalf("got %v, want a two-binaries error", err)
+	}
+}
+
+// The darwin universal binary is two platforms over one file, which is fine.
+func TestAssembleIndex_UniversalBinaryIsNotADuplicate(t *testing.T) {
+	fat := writeBinary(t, t.TempDir(), "fat", []byte("fat"))
+	bins := []PlatformBinary{
+		{OS: "darwin", Arch: "amd64", Path: fat, Entrypoint: "plugin"},
+		{OS: "darwin", Arch: "arm64", Path: fat, Entrypoint: "plugin"},
+	}
+	if _, err := AssembleIndex(baseParams(bins)); err != nil {
+		t.Fatalf("got %v, want the universal binary accepted", err)
+	}
+}
+
+func TestAssembleIndex_RefusesABinaryWithNoPlatform(t *testing.T) {
+	bin := writeBinary(t, t.TempDir(), "plugin", []byte("plugin"))
+	for _, b := range []PlatformBinary{
+		{OS: "", Arch: "amd64", Path: bin, Entrypoint: "plugin"},
+		{OS: "linux", Arch: "", Path: bin, Entrypoint: "plugin"},
+	} {
+		if _, err := AssembleIndex(baseParams([]PlatformBinary{b})); err == nil || !strings.Contains(err.Error(), "has no platform") {
+			t.Errorf("binary %+v: got %v, want a no-platform error", b, err)
 		}
 	}
 }
