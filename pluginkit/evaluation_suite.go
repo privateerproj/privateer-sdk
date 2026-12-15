@@ -34,7 +34,7 @@ type EvaluationSuite struct {
 	catalog       *gemara.ControlCatalog             // The Catalog this evaluation suite evaluates: source plus resolved imports
 	source        *gemara.ControlCatalog             // The registered catalog, untouched; Mobilize rebuilds catalog from it
 	steps         map[string][]gemara.AssessmentStep // steps is a map of control IDs to their assessment steps
-	invalid       map[string]string                  // invalid maps requirement IDs the catalog leaves unjudgeable to the reason
+	invalid       map[*gemara.AssessmentLog]string   // invalid holds each malformed assessment's reason
 
 	importedFrom     map[string]string          // importedFrom maps an imported control ID to the reference ID of its source catalog
 	importedCatalogs map[string]importedCatalog // importedCatalogs maps those reference IDs to the catalogs, for mapping-references
@@ -89,8 +89,7 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 	e.durationNs = 0
 	e.stepTimings = nil
 
-	requirements, err := e.GetAssessmentRequirements()
-	if err != nil {
+	if _, err := e.GetAssessmentRequirements(); err != nil {
 		return BAD_ASSESSMENT_REQS(err, "ev20")
 	}
 
@@ -150,10 +149,6 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 				e.config.Logger.Error(message)
 			case gemara.Unknown:
 				e.config.Logger.Error(message)
-			}
-
-			if len(requirements) > 0 && requirements[assessment.Requirement.EntryId] != nil {
-				assessment.Recommendation = requirements[assessment.Requirement.EntryId].Recommendation
 			}
 		}
 
@@ -227,12 +222,16 @@ func (e *EvaluationSuite) revertOnPanic() {
 func (e *EvaluationSuite) failInvalid(evaluation *gemara.ControlEvaluation) bool {
 	changed := false
 	for _, assessment := range evaluation.AssessmentLogs {
-		msg, ok := e.invalid[assessment.Requirement.EntryId]
+		msg, ok := e.invalid[assessment]
 		if !ok {
 			continue
 		}
 		assessment.Result = gemara.Failed
 		assessment.Message = msg
+		if assessment.Start == "" {
+			// This catalog check decided the result even though no step started.
+			assessment.Start = gemara.Datetime(time.Now().UTC().Format(time.RFC3339))
+		}
 		changed = true
 	}
 	return changed
@@ -345,7 +344,7 @@ func (e *EvaluationSuite) setupEvalLog(steps map[string][]gemara.AssessmentStep)
 	if len(e.catalog.Controls) == 0 {
 		return evalLog, EVAL_SUITE_CRASHED("sel20")
 	}
-	e.invalid = make(map[string]string)
+	e.invalid = make(map[*gemara.AssessmentLog]string)
 
 	for _, control := range e.catalog.Controls {
 		controlsFound = true
@@ -382,10 +381,11 @@ func (e *EvaluationSuite) setupEvalLog(steps map[string][]gemara.AssessmentStep)
 				reqSteps,                  // steps
 			)
 			assessment.Requirement.ReferenceId = e.referenceId(control.Id)
+			assessment.Recommendation = requirement.Recommendation
 			evaluation.AssessmentLogs = append(evaluation.AssessmentLogs, assessment)
 
 			if reason := invalidRequirementReason(control, requirement); reason != "" {
-				e.invalid[requirement.Id] = reason
+				e.invalid[assessment] = reason
 			}
 
 			// Run's precheck reports an applicable requirement with no steps as
