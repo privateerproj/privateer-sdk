@@ -239,11 +239,28 @@ func benchmarkClientConfig(pluginCmd *exec.Cmd, logger hclog.Logger, pluginStdou
 // and returns an Aborted error: an interrupted run's timings are not a
 // benchmark. Without this, the plugin went on running after the harness had
 // exited.
-func runBenchmark(ctx context.Context, binPath, service, writeDir string, payloadOnly bool, pluginStdout io.Writer) (*pluginkit.BenchmarkReport, int, error) {
+func runBenchmark(ctx context.Context, binPath, service, writeDir string, payloadOnly bool, pluginStdout io.Writer) (_ *pluginkit.BenchmarkReport, _ int, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	reportPath := filepath.Join(writeDir, service, pluginkit.BenchmarkFileName)
+	lock, err := lockBenchmarkOutput(ctx, filepath.Dir(reportPath))
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, Aborted, &ExitCodeError{Code: Aborted, Err: fmt.Errorf("benchmark interrupted before acquiring its output lock: %w", err)}
+		}
+		return nil, InternalError, err
+	}
+	// Keep the lock until the report has been copied into memory and the
+	// deferred client.Kill has stopped the plugin.
+	defer func() {
+		if unlockErr := lock.Close(); unlockErr != nil {
+			err = errors.Join(err, fmt.Errorf("unlocking benchmark output %s: %w", lock.Path(), unlockErr))
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return nil, Aborted, &ExitCodeError{Code: Aborted, Err: fmt.Errorf("benchmark interrupted before clearing its previous report: %w", err)}
+	}
 	// A reused --write-directory may hold an earlier run's report; clear it so a
 	// run that produces none says so instead of presenting the stale file as its own.
 	if err := os.Remove(reportPath); err != nil && !os.IsNotExist(err) {
