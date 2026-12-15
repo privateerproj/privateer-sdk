@@ -7,8 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/viper"
 
@@ -237,4 +239,112 @@ func TestLocalFileName(t *testing.T) {
 			t.Errorf("localFileName(%q, %q) = %q, want %q", tt.goos, tt.name, got, tt.want)
 		}
 	}
+}
+
+// installLocalStub installs a stub plugin whose publish-manifest behaves as script says,
+// installed with Local into a fresh store. It returns Local's error, what it
+// printed, and the store.
+func installLocalStub(t *testing.T, script string) (out, binDir string, err error) {
+	t.Helper()
+	binDir = setupInstalled(t, nil)
+	t.Cleanup(func() { configload.Record(nil) })
+	configload.Record(nil)
+
+	src := filepath.Join(t.TempDir(), "my-plugin")
+	if werr := os.WriteFile(src, []byte("#!/bin/sh\n"+script), 0o755); werr != nil {
+		t.Fatal(werr)
+	}
+	var buf bytes.Buffer
+	err = Local(context.Background(), &buf, src)
+	return buf.String(), binDir, err
+}
+
+func requireLocalEntry(t *testing.T, binDir string) {
+	t.Helper()
+	m, err := manifest.Load(binDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Find("local/my-plugin") == nil {
+		t.Errorf("local/my-plugin is not in the manifest: %v", m.Plugins)
+	}
+}
+
+// A plugin that hangs when asked for its catalogs is the user's own build and
+// is still installed; Local says it could not ask and moves on, in the time of
+// one timeout, not two.
+func TestLocal_HungPluginIsInstalledWithAWarning(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub plugins are shell scripts")
+	}
+	shortenManifestBounds(t, time.Second, 100*time.Millisecond)
+
+	start := time.Now()
+	out, binDir, err := installLocalStub(t, "sleep 5\n")
+	if err != nil {
+		t.Fatalf("Local() = %v, want nil: the binary is installed and usable", err)
+	}
+	if !strings.Contains(out, "Warning: could not read the plugin's catalogs") || !strings.Contains(out, "did not finish within 1s") {
+		t.Errorf("output %q does not warn that the plugin timed out", out)
+	}
+	if elapsed := time.Since(start); elapsed > 1900*time.Millisecond {
+		t.Errorf("took %v: the plugin was waited on more than once", elapsed)
+	}
+	requireLocalEntry(t, binDir)
+}
+
+func TestLocal_CrashingPluginIsInstalledWithItsReason(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub plugin is a shell script")
+	}
+	out, binDir, err := installLocalStub(t, "echo 'panic: nil Publisher' >&2\nexit 2\n")
+	if err != nil {
+		t.Fatalf("Local() = %v, want nil", err)
+	}
+	if !strings.Contains(out, "Warning: could not read the plugin's catalogs") || !strings.Contains(out, "panic: nil Publisher") {
+		t.Errorf("output %q does not carry the plugin's reason", out)
+	}
+	requireLocalEntry(t, binDir)
+}
+
+func TestLocal_UnparseableManifestIsInstalledWithAWarning(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub plugin is a shell script")
+	}
+	out, binDir, err := installLocalStub(t, "echo 'not json'\n")
+	if err != nil {
+		t.Fatalf("Local() = %v, want nil", err)
+	}
+	if !strings.Contains(out, "decoding publish manifest JSON") {
+		t.Errorf("output %q does not say the manifest could not be decoded", out)
+	}
+	requireLocalEntry(t, binDir)
+}
+
+// A plugin that answers, but names something that is not a catalog coordinate,
+// is a defect in the plugin and fails the install rather than being skipped.
+func TestLocal_InvalidDeclaredCatalogFailsTheInstall(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub plugin is a shell script")
+	}
+	_, _, err := installLocalStub(t, `echo '{"catalogs":["not a coordinate"]}'`+"\n")
+	if err == nil || !strings.Contains(err.Error(), "plugin declares an invalid catalog") {
+		t.Fatalf("Local() = %v, want an invalid catalog error", err)
+	}
+}
+
+// A plugin with no catalogs has nothing to fetch, so there is nothing to warn
+// about and no hub to reach.
+func TestLocal_PluginWithoutCatalogsInstallsQuietly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub plugin is a shell script")
+	}
+	out, binDir, err := installLocalStub(t, `echo '{"catalogs":[]}'`+"\n")
+	if err != nil {
+		t.Fatalf("Local() = %v, want nil", err)
+	}
+	if strings.Contains(out, "Warning") {
+		t.Errorf("output %q has a warning for a plugin that answered", out)
+	}
+	requireLocalEntry(t, binDir)
 }
