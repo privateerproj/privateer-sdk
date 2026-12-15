@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unsafe"
 
 	"github.com/gemaraproj/go-gemara"
 	"github.com/gemaraproj/go-gemara/gemaraconv"
@@ -68,9 +67,8 @@ type EvaluationOrchestrator struct {
 	changeManager      *ChangeManager
 	targetBuilder      TargetBuilder
 	benchmark          *BenchmarkReport
-	// suitePayloads holds what each suite loader returned when it ran in this
-	// run's loadPayload, once per loader run, so the benchmark counts each
-	// payload's API calls once however many suites share it.
+	// suitePayloads holds what each suite loader returned in this run's
+	// loadPayload, one entry per loader run, for the benchmark's API call count.
 	suitePayloads []any
 	// sarifConverter replaces SARIF conversion in tests. We can't force a
 	// failure that reaches the conversion error branch in WriteResults except
@@ -242,12 +240,10 @@ func (v *EvaluationOrchestrator) loadDeclaredCatalogs() error {
 //
 // The loader parameter specifies a data loader for this suite. Pass nil to inherit
 // the shared orchestrator payload configured via AddLoader. If a non-nil loader is
-// provided, it overrides the orchestrator loader for this suite. If multiple suites
-// provide the same non-nil loader (or if it matches AddLoader), the loader is only
-// executed once during mobilization and its resulting payload is reused across matching suites.
-// The same loader is the same top-level function, or one closure or method value
-// passed more than once. Loaders built separately, such as repoA.Load and
-// repoB.Load or closures made in a loop, each run and keep their own payload.
+// provided, it overrides the orchestrator loader for this suite and runs once for
+// this suite during mobilization, even if other suites or AddLoader use the same
+// loader. To fetch data once for several catalogs, register the loader with
+// AddLoader and pass nil here, or wrap the loader in a sync.Once.
 //
 // Steps registered this way are named by symbol lookup at report time, which
 // only resolves while the step is a plain function value. Plugins that adapt
@@ -283,8 +279,8 @@ func (v *EvaluationOrchestrator) AddEvaluationSuite(catalogId string, loader Dat
 // have them automatically applied to all catalog versions.
 //
 // Pass nil for loader to inherit the shared orchestrator payload configured via AddLoader.
-// A non-nil loader overrides the orchestrator loader, identical loaders across suites are
-// deduplicated and executed only once.
+// A non-nil loader overrides the orchestrator loader and runs once for each
+// catalog's suite. To fetch data once for every catalog, use AddLoader and pass nil.
 func (v *EvaluationOrchestrator) AddEvaluationSuiteForAllCatalogs(loader DataLoader, steps map[string][]gemara.AssessmentStep) error {
 	ids := v.allCatalogIDs()
 	if len(ids) == 0 {
@@ -895,29 +891,12 @@ func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result [
 	return nil
 }
 
-// loaderKey identifies a DataLoader so loadPayload runs each one once. It is
-// the func value's closure record, not its code pointer: closures built from
-// one function literal, and method values of one method on different
-// receivers, share their code but not their captured state, so keying on the
-// code gave one suite the payload another suite's loader returned. The same
-// top-level function, or one closure or method value passed to several
-// suites, keeps one record and still loads once. Returns nil if loader is nil.
-func loaderKey(loader DataLoader) unsafe.Pointer {
-	if loader == nil {
-		return nil
-	}
-	// A func value is a pointer to its closure record: the code pointer
-	// followed by any captured variables.
-	return *(*unsafe.Pointer)(unsafe.Pointer(&loader))
-}
-
 // loadPayload loads the payload data to be referenced in assessments by the
-// given suites, the ones this run evaluates. A suite's own loader runs only if
-// that suite is in the list. If multiple suites (or the orchestrator and a
-// suite) use the same DataLoader, the loader is only executed once and the
-// resulting payload is reused.
+// given suites, the ones this run evaluates. The orchestrator loader runs once
+// and every suite without a loader of its own gets its payload. A suite's own
+// loader runs once for that suite, and only if that suite is in the list, even
+// when another suite or AddLoader uses the same loader.
 func (v *EvaluationOrchestrator) loadPayload(suites []*EvaluationSuite) (err error) {
-	cache := make(map[unsafe.Pointer]any)
 	// A suite not in this run keeps no payload, including one from an earlier
 	// Mobilize, so apiCallsReported counts only what this run loaded.
 	for _, suite := range v.possibleSuites {
@@ -926,7 +905,6 @@ func (v *EvaluationOrchestrator) loadPayload(suites []*EvaluationSuite) (err err
 	v.suitePayloads = nil
 
 	if v.loader != nil {
-		key := loaderKey(v.loader)
 		start := time.Now()
 		data, err := v.loader(v.config)
 		v.recordLoader("orchestrator", v.loader, time.Since(start))
@@ -934,16 +912,9 @@ func (v *EvaluationOrchestrator) loadPayload(suites []*EvaluationSuite) (err err
 			return err
 		}
 		v.Payload = data
-		cache[key] = data
 	}
 	for _, suite := range suites {
 		if suite.loader != nil {
-			key := loaderKey(suite.loader)
-			if cached, ok := cache[key]; ok {
-				suite.payload = cached
-				continue
-			}
-
 			start := time.Now()
 			data, err := suite.loader(v.config)
 			v.recordLoader("suite:"+suite.CatalogId, suite.loader, time.Since(start))
@@ -951,7 +922,6 @@ func (v *EvaluationOrchestrator) loadPayload(suites []*EvaluationSuite) (err err
 				return err
 			}
 			suite.payload = data
-			cache[key] = data
 			v.suitePayloads = append(v.suitePayloads, data)
 		} else {
 			suite.payload = v.Payload

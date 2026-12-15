@@ -1431,7 +1431,7 @@ func TestMobilize_SuiteThatCannotRunFailsTheRun(t *testing.T) {
 	}
 }
 
-func TestLoadPayload_DeduplicatesOrchestratorAndSuiteLoader(t *testing.T) {
+func TestLoadPayload_SuiteLoaderRunsEvenWhenOrchestratorUsesIt(t *testing.T) {
 	callCount := 0
 	sharedLoader := func(cfg *config.Config) (any, error) {
 		callCount++
@@ -1450,8 +1450,8 @@ func TestLoadPayload_DeduplicatesOrchestratorAndSuiteLoader(t *testing.T) {
 		t.Fatalf("unexpected error from loadPayload: %v", err)
 	}
 
-	if callCount != 1 {
-		t.Errorf("expected sharedLoader to be called once, got %d", callCount)
+	if callCount != 2 {
+		t.Errorf("expected sharedLoader to be called twice, got %d", callCount)
 	}
 	if orchestrator.Payload != "shared-data" {
 		t.Errorf("expected orchestrator.Payload to be 'shared-data', got %v", orchestrator.Payload)
@@ -1464,7 +1464,7 @@ func TestLoadPayload_DeduplicatesOrchestratorAndSuiteLoader(t *testing.T) {
 	}
 }
 
-func TestLoadPayload_DeduplicatesAcrossSuites(t *testing.T) {
+func TestLoadPayload_SharedLoaderRunsOncePerSuite(t *testing.T) {
 	callCount := 0
 	customLoader := func(cfg *config.Config) (any, error) {
 		callCount++
@@ -1483,8 +1483,8 @@ func TestLoadPayload_DeduplicatesAcrossSuites(t *testing.T) {
 		t.Fatalf("unexpected error from loadPayload: %v", err)
 	}
 
-	if callCount != 1 {
-		t.Errorf("expected customLoader to be called once across 3 suites, got %d", callCount)
+	if callCount != 3 {
+		t.Errorf("expected customLoader to be called once per suite, 3 times, got %d", callCount)
 	}
 	for i, suite := range orchestrator.possibleSuites {
 		if suite.payload != "custom-data" {
@@ -1517,8 +1517,8 @@ func TestLoadPayload_DistinctLoadersExecutedIndependently(t *testing.T) {
 		t.Fatalf("unexpected error from loadPayload: %v", err)
 	}
 
-	if countA != 1 {
-		t.Errorf("expected loaderA to be called 1 time, got %d", countA)
+	if countA != 2 {
+		t.Errorf("expected loaderA to be called 2 times, got %d", countA)
 	}
 	if countB != 1 {
 		t.Errorf("expected loaderB to be called 1 time, got %d", countB)
@@ -1617,9 +1617,10 @@ func loadShared(*config.Config) (any, error) {
 	return "shared", nil
 }
 
-// One loader passed to several suites still loads once, whether it is a
+// One loader passed to AddLoader and to several suites runs once for the
+// orchestrator and once for each suite that has it, whether it is a
 // top-level function or a method value kept in a variable.
-func TestLoadPayload_ReusedLoaderLoadsOnce(t *testing.T) {
+func TestLoadPayload_ReusedLoaderLoadsOncePerSuite(t *testing.T) {
 	repo := &repoLoader{name: "repo"}
 	method := DataLoader(repo.Load)
 	sharedLoaderCalls = 0
@@ -1641,8 +1642,8 @@ func TestLoadPayload_ReusedLoaderLoadsOnce(t *testing.T) {
 			if err := o.loadPayload(o.possibleSuites); err != nil {
 				t.Fatalf("loadPayload: %v", err)
 			}
-			if got := tc.called(); got != 1 {
-				t.Errorf("loader ran %d times, want 1", got)
+			if got := tc.called(); got != 3 {
+				t.Errorf("loader ran %d times, want 3", got)
 			}
 			for _, suite := range o.possibleSuites {
 				if suite.payload != tc.want {
@@ -1717,7 +1718,7 @@ func TestLoadPayload_ErrorPropagates(t *testing.T) {
 	})
 }
 
-func TestBenchmark_APICallReporter_DeduplicatedPayloadDoesNotDoubleCount(t *testing.T) {
+func TestBenchmark_APICallReporter_EachLoaderRunIsCounted(t *testing.T) {
 	callCount := 0
 	countingLoader := func(_ *config.Config) (any, error) {
 		callCount++
@@ -1736,16 +1737,16 @@ func TestBenchmark_APICallReporter_DeduplicatedPayloadDoesNotDoubleCount(t *test
 		t.Fatalf("loadPayload failed: %v", err)
 	}
 
-	if callCount != 1 {
-		t.Fatalf("expected countingLoader to be called once, got %d", callCount)
+	if callCount != 3 {
+		t.Fatalf("expected countingLoader to be called 3 times, got %d", callCount)
 	}
 
 	calls, ok := orchestrator.apiCallsReported()
 	if !ok {
 		t.Fatal("expected apiCallsReported to return true")
 	}
-	if calls != 7 {
-		t.Errorf("expected total api calls to be 7, got %d (double counting occurred)", calls)
+	if calls != 21 {
+		t.Errorf("expected total api calls to be 21, 7 for each of 3 loads, got %d", calls)
 	}
 }
 
@@ -1854,15 +1855,15 @@ func TestMobilize_LoadsOnlyRequestedSuites(t *testing.T) {
 		}
 	})
 
-	t.Run("loader shared by requested suites runs once", func(t *testing.T) {
+	t.Run("loader shared by requested suites runs once per suite", func(t *testing.T) {
 		var calls int
 		loader := DataLoader(func(_ *config.Config) (any, error) { calls++; return "payload", nil })
 		o, err := run(t, []string{"cat-a", "cat-b"}, loader, loader)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if calls != 1 {
-			t.Errorf("shared loader ran %d times, want 1", calls)
+		if calls != 2 {
+			t.Errorf("shared loader ran %d times, want 2", calls)
 		}
 		if len(o.Evaluation_Suites) != 2 {
 			t.Errorf("evaluated %d suites, want 2", len(o.Evaluation_Suites))
