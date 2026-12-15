@@ -30,10 +30,14 @@ func GetInstallCmd(writerFn func() Writer) *cobra.Command {
 			"or --from-config to install every plugin the active config references that is " +
 			"not yet installed.",
 		Args: cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (err error) {
 			w := writerFn()
-			defer func() { _ = w.Flush() }()
-			var err error
+			defer func() {
+				flushErr := w.Flush()
+				if err == nil && flushErr != nil {
+					err = &ExitCodeError{Code: InternalError, Err: fmt.Errorf("flushing install output: %w", flushErr)}
+				}
+			}()
 			switch {
 			case localPath != "":
 				err = install.Local(cmd.Context(), w, localPath)
