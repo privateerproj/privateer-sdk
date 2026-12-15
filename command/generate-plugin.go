@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/go-git/go-git/v5"
 	hclog "github.com/hashicorp/go-hclog"
@@ -102,6 +103,10 @@ func generatePlugin(logger hclog.Logger, cfg PluginConfig) (exitCode int) {
 	}
 	if renderFailures > 0 {
 		logger.Error(fmt.Sprintf("%d scaffold file(s) failed to render", renderFailures))
+		return TestFail
+	}
+	if err := checkGeneratedGo(files); err != nil {
+		logger.Error(err.Error())
 		return TestFail
 	}
 	if err := checkScaffoldDestination(cfg.OutputDir, files); err != nil {
@@ -212,19 +217,27 @@ func setupTemplatesDir(templatesDir string, logger hclog.Logger) error {
 }
 
 func (c *CatalogData) getAssessmentRequirements() error {
+	seen := make(map[string]bool)
 	for _, control := range c.Controls {
 		for _, requirement := range control.AssessmentRequirements {
-			req := Req{
-				Id:   requirement.Id,
-				Text: requirement.Text,
-			}
-			c.Requirements = append(c.Requirements, req)
 			// Add applicability categories if unique
 			for _, a := range requirement.Applicability {
 				if !utils.StringSliceContains(c.ApplicabilityCategories, a) {
 					c.ApplicabilityCategories = append(c.ApplicabilityCategories, a)
 				}
 			}
+			// The template writes one step map entry per requirement id, so a
+			// requirement id reused by another control is listed once. A
+			// second entry would be a duplicate key, and the plugin would not
+			// compile.
+			if seen[requirement.Id] {
+				continue
+			}
+			seen[requirement.Id] = true
+			c.Requirements = append(c.Requirements, Req{
+				Id:   requirement.Id,
+				Text: commentSafe(requirement.Text),
+			})
 		}
 	}
 	if len(c.Requirements) == 0 {
@@ -233,8 +246,22 @@ func (c *CatalogData) getAssessmentRequirements() error {
 	return nil
 }
 
+// commentSafe keeps text from ending a Go block comment early. The template
+// writes requirement text inside /* */, and a "*/" in it, as in the glob
+// "**/*.yml", would end the comment and break the generated code.
+func commentSafe(text string) string {
+	return strings.ReplaceAll(text, "*/", "* /")
+}
+
+// snakeCase turns in into a string that can be part of a Go identifier and a
+// file name: each character other than a letter, a digit or "_" becomes "_".
+// The template builds the suite's variable name from the catalog id with it,
+// so a space or a "/" in the id must not reach the generated code.
 func snakeCase(in string) string {
-	return strings.TrimSpace(
-		strings.ReplaceAll(
-			strings.ReplaceAll(in, ".", "_"), "-", "_"))
+	return strings.Map(func(r rune) rune {
+		if r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return r
+		}
+		return '_'
+	}, strings.TrimSpace(in))
 }

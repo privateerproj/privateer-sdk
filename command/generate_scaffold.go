@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -133,6 +135,22 @@ func renderScaffoldFile(file *scaffoldFile, data CatalogData) error {
 	}
 	file.data, file.mode = rendered.Bytes(), 0o666
 	return nil
+}
+
+// checkGeneratedGo parses each Go file of the rendered scaffold, so a catalog
+// or template that renders code that is not valid Go fails generation instead
+// of writing a plugin that does not compile.
+func checkGeneratedGo(files []scaffoldFile) error {
+	var errs []error
+	for _, file := range files {
+		if filepath.Ext(file.name) != ".go" {
+			continue
+		}
+		if _, err := parser.ParseFile(token.NewFileSet(), file.name, file.data, parser.AllErrors); err != nil {
+			errs = append(errs, fmt.Errorf("generated %s from %s is not valid Go: %w", file.name, file.origin(), err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // checkScaffoldDestination finds filesystem conflicts before any file is
