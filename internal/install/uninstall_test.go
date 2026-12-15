@@ -190,6 +190,26 @@ func TestUninstall_NotInstalled(t *testing.T) {
 	}
 }
 
+func TestUninstall_BareLocalNameSuggestsLocalNamespace(t *testing.T) {
+	binDir := setupInstalled(t, []manifest.Plugin{
+		{Name: "local/scan", Version: "local", BinaryPath: filepath.Join("local", "scan")},
+	})
+
+	tests := map[string]string{
+		"scan":       "scan is not installed in " + binDir + "; did you mean local/scan?",
+		"scan@local": "scan@local is not installed in " + binDir + "; did you mean local/scan@local?",
+	}
+	for arg, want := range tests {
+		err := Uninstall(&bytes.Buffer{}, arg, UninstallOptions{})
+		if err == nil || err.Error() != want {
+			t.Errorf("Uninstall(%q): expected %q, got %v", arg, want, err)
+		}
+	}
+	if got := installedKeys(t, binDir); len(got) != 1 {
+		t.Errorf("expected local/scan to stay installed, got %v", got)
+	}
+}
+
 func TestUninstall_DryRunChangesNothing(t *testing.T) {
 	binDir := setupInstalled(t, []manifest.Plugin{grcEntry("acme/scanner", "1.0.0")})
 	before, err := os.ReadFile(filepath.Join(binDir, "plugins.json"))

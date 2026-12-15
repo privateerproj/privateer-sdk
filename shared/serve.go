@@ -5,6 +5,8 @@ import (
 
 	hclog "github.com/hashicorp/go-hclog"
 	hcplugin "github.com/hashicorp/go-plugin"
+
+	"github.com/privateerproj/privateer-sdk/internal/interrupt"
 )
 
 // PluginName is used by Privateer Core sally.go: rpcClient.Dispense(plugin.PluginName).
@@ -37,6 +39,10 @@ func Serve(pluginName string, opts *ServeOpts) {
 	var hcpluginMap = map[string]hcplugin.Plugin{
 		PluginName: &Plugin{Impl: opts.Plugin},
 	}
+
+	// Record an interrupt from here on, so one that comes before the run
+	// starts still stops it rather than being swallowed by Serve.
+	interrupt.Listen()
 
 	hcplugin.Serve(&hcplugin.ServeConfig{
 		HandshakeConfig: handshakeConfig,

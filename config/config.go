@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-hclog"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/utils"
 	"github.com/spf13/viper"
 )
@@ -109,13 +110,7 @@ func NewConfig(requiredVars []string) Config {
 	// values take precedence. Keys discovered from the environment are lowercased.
 	overlayEnvVars(vars, serviceName, svcKey, requiredVars)
 
-	topLoglevel := viper.GetString("loglevel")
-	loglevel := viper.GetString(fmt.Sprintf("%s.%s.loglevel", svcKey, serviceName))
-	if loglevel == "" && topLoglevel != "" {
-		loglevel = topLoglevel
-	} else if loglevel == "" {
-		loglevel = "Error"
-	}
+	loglevel := resolveLogLevel(svcKey, serviceName)
 
 	writeDir := viper.GetString("write-directory")
 	if writeDir == "" {
@@ -153,7 +148,7 @@ func NewConfig(requiredVars []string) Config {
 
 	var missingVars []string
 	for _, key := range requiredVars {
-		if _, ok := vars[key]; !ok {
+		if _, ok := lookupVar(vars, key); !ok {
 			missingVars = append(missingVars, key)
 		}
 	}
@@ -202,6 +197,43 @@ func NewConfig(requiredVars []string) Config {
 		"output", output,
 	)
 	return config
+}
+
+// pluginMagicCookieKey is the handshake env var go-plugin sets when a harness
+// (pvtr) launches a plugin subprocess (mirrors shared.GetHandshakeConfig).
+// Declared here rather than importing shared to keep go-plugin/gRPC out of
+// package config's dependency closure.
+const pluginMagicCookieKey = "PVTR_MAGIC_COOKIE_KEY"
+
+// resolveLogLevel resolves loglevel following documented precedence:
+// explicit --loglevel flag > PVTR_LOGLEVEL env var > target-level config >
+// top-level config / flag default > "Error".
+//
+// Inside a go-plugin subprocess (PVTR_MAGIC_COOKIE_KEY set), the --loglevel
+// flag is not treated as a top-tier override: older pvtr releases always
+// forward --loglevel=<default> (usually "error"), which would otherwise shadow
+// per-target loglevel in config.yml. Newer pvtr releases pass an explicit
+// --loglevel flag as PVTR_LOGLEVEL in the subprocess environment instead.
+func resolveLogLevel(svcKey, serviceName string) string {
+	if os.Getenv(pluginMagicCookieKey) == "" {
+		if lvl, ok := configload.ChangedFlagValue("loglevel"); ok {
+			if lvl = strings.TrimSpace(lvl); lvl != "" {
+				return lvl
+			}
+		}
+	}
+	if lvl := strings.TrimSpace(os.Getenv("PVTR_LOGLEVEL")); lvl != "" {
+		return lvl
+	}
+	if serviceName != "" {
+		if lvl := strings.TrimSpace(viper.GetString(fmt.Sprintf("%s.%s.loglevel", svcKey, serviceName))); lvl != "" {
+			return lvl
+		}
+	}
+	if lvl := strings.TrimSpace(viper.GetString("loglevel")); lvl != "" {
+		return lvl
+	}
+	return "Error"
 }
 
 // undefinedTargetHint explains a policy error that is really a wrong target
@@ -355,46 +387,6 @@ func overlayEnvVars(vars map[string]interface{}, serviceName, svcKey string, req
 	}
 }
 
-func sanitizeVars(vars map[string]interface{}) map[string]interface{} {
-	sanitizedVars := make(map[string]interface{}, len(vars))
-	for key, value := range vars {
-		sanitizedVars[key] = sanitizeValue(key, value)
-	}
-	return sanitizedVars
-}
-
-// sanitizeValue redacts values under sensitive keys and recurses into nested
-// maps and slices, so secrets such as {github: {token: ...}} are redacted at
-// any depth instead of only at the top level of the vars map.
-func sanitizeValue(key string, value interface{}) interface{} {
-	if isSensitiveKey(key) {
-		return "REDACTED"
-	}
-	switch typed := value.(type) {
-	case map[string]interface{}:
-		return sanitizeVars(typed)
-	case []interface{}:
-		sanitized := make([]interface{}, len(typed))
-		for i, elem := range typed {
-			sanitized[i] = sanitizeValue(key, elem)
-		}
-		return sanitized
-	default:
-		return value
-	}
-}
-
-func isSensitiveKey(key string) bool {
-	sensitivePatterns := []string{"token", "auth", "password", "secret", "apikey", "api_key"}
-	lower := strings.ToLower(key)
-	for _, pattern := range sensitivePatterns {
-		if strings.Contains(lower, pattern) {
-			return true
-		}
-	}
-	return false
-}
-
 // defaultWritePath returns the default write directory, computed once per
 // process so that every config created during a run shares the same
 // timestamped log directory.
@@ -448,6 +440,21 @@ func (c *Config) setupLoggingFilesAndDirectories(logFilePath string) io.Writer {
 
 	writer := io.MultiWriter(logFileObj, os.Stderr)
 	return writer
+}
+
+// lookupVar finds key in vars by its exact name, then by its lower case form.
+// Viper lowercases every key it reads from a config file, so a var a plugin
+// names apiToken is stored as apitoken; without the second lookup a plugin
+// could never read a var whose name has an upper case letter, and requiring
+// one would fail although the config sets it. An exact match comes first,
+// because a var set only in the environment keeps the name the plugin
+// required.
+func lookupVar(vars map[string]interface{}, key string) (interface{}, bool) {
+	if val, ok := vars[key]; ok {
+		return val, true
+	}
+	val, ok := vars[strings.ToLower(key)]
+	return val, ok
 }
 
 // cloneVars returns a deep copy of vars, so the Config owns its vars and

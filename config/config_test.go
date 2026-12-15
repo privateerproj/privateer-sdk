@@ -12,6 +12,8 @@ import (
 	"github.com/hashicorp/go-hclog"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
+
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 )
 
 // cleanupTmpDir removes a temp dir used by a test. On Windows, log files may
@@ -1386,5 +1388,205 @@ func TestNewConfig_MultipleValidationErrorsJoined(t *testing.T) {
 			t.Errorf("expected error to contain bad output type failure, got: %q", errMsg)
 		}
 	})
+}
+
+func TestNewConfig_LogLevelPrecedence(t *testing.T) {
+	baseYAML := `
+loglevel: info
+targets:
+  my-target:
+    loglevel: warn
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+	legacyYAML := `
+loglevel: info
+services:
+  my-service:
+    loglevel: warn
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+	topOnlyYAML := `
+loglevel: info
+targets:
+  my-target:
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+	noLevelYAML := `
+targets:
+  my-target:
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+
+	cases := []struct {
+		name        string
+		yaml        string
+		target      string
+		flagArgs    []string
+		env         string
+		magicCookie string
+		bindFlag    bool
+		want        string
+	}{
+		{
+			name:     "explicit --loglevel beats env, target, and top-level",
+			yaml:     baseYAML,
+			target:   "my-target",
+			flagArgs: []string{"--loglevel=debug"},
+			env:      "trace",
+			bindFlag: true,
+			want:     "debug",
+		},
+		{
+			name:     "whitespace-padded --loglevel is trimmed",
+			yaml:     baseYAML,
+			target:   "my-target",
+			flagArgs: []string{"--loglevel", " debug "},
+			bindFlag: true,
+			want:     "debug",
+		},
+		{
+			name:     "explicit --loglevel matching default still beats target",
+			yaml:     baseYAML,
+			target:   "my-target",
+			flagArgs: []string{"--loglevel=error"},
+			bindFlag: true,
+			want:     "error",
+		},
+		{
+			name:     "PVTR_LOGLEVEL beats target, top-level, and unbound flag default",
+			yaml:     baseYAML,
+			target:   "my-target",
+			env:      "debug",
+			bindFlag: true,
+			want:     "debug",
+		},
+		{
+			name:     "PVTR_LOGLEVEL beats legacy services target loglevel",
+			yaml:     legacyYAML,
+			target:   "my-service",
+			env:      "trace",
+			bindFlag: true,
+			want:     "trace",
+		},
+		{
+			name:     "target loglevel beats top-level and flag default when flag and env are unset",
+			yaml:     baseYAML,
+			target:   "my-target",
+			bindFlag: true,
+			want:     "warn",
+		},
+		{
+			name:     "top-level loglevel beats flag default when target loglevel is unset",
+			yaml:     topOnlyYAML,
+			target:   "my-target",
+			bindFlag: true,
+			want:     "info",
+		},
+		{
+			name:     "empty --loglevel flag falls through to PVTR_LOGLEVEL",
+			yaml:     baseYAML,
+			target:   "my-target",
+			flagArgs: []string{"--loglevel="},
+			env:      "debug",
+			bindFlag: true,
+			want:     "debug",
+		},
+		{
+			name:     "empty PVTR_LOGLEVEL falls through to target loglevel",
+			yaml:     baseYAML,
+			target:   "my-target",
+			env:      "   ",
+			bindFlag: true,
+			want:     "warn",
+		},
+		{
+			name:     "flag default applies when no loglevel is configured",
+			yaml:     noLevelYAML,
+			target:   "my-target",
+			bindFlag: true,
+			want:     "error",
+		},
+		{
+			name:   "fallback Error applies when no flag or config is set",
+			yaml:   noLevelYAML,
+			target: "my-target",
+			want:   "Error",
+		},
+		{
+			name:        "old pvtr forwarding --loglevel=error under magic cookie does not shadow target loglevel",
+			yaml:        baseYAML,
+			target:      "my-target",
+			flagArgs:    []string{"--loglevel=error"},
+			magicCookie: "privateer.plugin",
+			bindFlag:    true,
+			want:        "warn",
+		},
+		{
+			name:        "old pvtr forwarding --loglevel=debug under magic cookie applies when target has no loglevel",
+			yaml:        topOnlyYAML,
+			target:      "my-target",
+			flagArgs:    []string{"--loglevel=debug"},
+			magicCookie: "privateer.plugin",
+			bindFlag:    true,
+			want:        "debug",
+		},
+		{
+			name:        "new pvtr passing PVTR_LOGLEVEL under magic cookie beats target loglevel",
+			yaml:        baseYAML,
+			target:      "my-target",
+			env:         "debug",
+			magicCookie: "privateer.plugin",
+			bindFlag:    true,
+			want:        "debug",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Reset()
+			configload.BindBaseFlags(nil)
+			t.Cleanup(func() {
+				viper.Reset()
+				configload.BindBaseFlags(nil)
+			})
+
+			t.Setenv("PVTR_LOGLEVEL", tc.env)
+			t.Setenv(pluginMagicCookieKey, tc.magicCookie)
+
+			if tc.bindFlag {
+				fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+				fs.StringP("loglevel", "l", "error", "")
+				if err := fs.Parse(tc.flagArgs); err != nil {
+					t.Fatalf("parse flags: %v", err)
+				}
+				if err := viper.BindPFlag("loglevel", fs.Lookup("loglevel")); err != nil {
+					t.Fatalf("bind flag: %v", err)
+				}
+				configload.BindBaseFlags(fs)
+			}
+
+			viper.SetConfigType("yaml")
+			if err := viper.ReadConfig(bytes.NewBufferString(tc.yaml)); err != nil {
+				t.Fatalf("read config: %v", err)
+			}
+			viper.Set("target", tc.target)
+
+			cfg := NewConfig(nil)
+			if cfg.Error != nil {
+				t.Fatalf("unexpected config error: %v", cfg.Error)
+			}
+			if cfg.LogLevel != tc.want {
+				t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, tc.want)
+			}
+		})
+	}
 }
 

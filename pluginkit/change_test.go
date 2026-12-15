@@ -3,6 +3,7 @@ package pluginkit
 import (
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -776,5 +777,86 @@ func TestChange_ApplyTakesTargetName(t *testing.T) {
 	cm.AddChange("bare", bare)
 	if ok, _ := cm.Apply("bare", "", nil); ok {
 		t.Error("Apply succeeded with no target name")
+	}
+}
+
+// orderedChanges returns a permitted change manager holding the named
+// changes. Each change's revert appends its name to reverted, and fails while
+// a change listed for it in builtOn, one that builds on it, is not reverted.
+func orderedChanges(reverted *[]string, builtOn map[string][]string, names ...string) *ChangeManager {
+	cm := &ChangeManager{}
+	for _, name := range names {
+		change := Change{TargetName: "repo", Description: name}
+		change.AddFunctions(goodApplyFunc, func(any) error {
+			for _, later := range builtOn[name] {
+				if !slices.Contains(*reverted, later) {
+					return errors.New(name + " was reverted while " + later + " still builds on it")
+				}
+			}
+			*reverted = append(*reverted, name)
+			return nil
+		})
+		cm.AddChange(name, change)
+	}
+	cm.permit()
+	return cm
+}
+
+// RevertAll undoes the latest change first, so a change that builds on an
+// earlier one is reverted before it. Map order is random, so this runs many
+// times.
+func TestChangeManager_RevertAllReversesApplyOrder(t *testing.T) {
+	// The rule is set on the branch, and the label on the rule.
+	builtOn := map[string][]string{"branch": {"rule"}, "rule": {"label"}}
+	for i := range 50 {
+		var reverted []string
+		cm := orderedChanges(&reverted, builtOn, "label", "branch", "rule")
+		for _, name := range []string{"branch", "rule", "label"} {
+			if ok, _ := cm.Apply(name, "", nil); !ok {
+				t.Fatalf("applying %s failed", name)
+			}
+		}
+		cm.RevertAll()
+		if got := strings.Join(reverted, ","); got != "label,rule,branch" {
+			t.Fatalf("run %d: reverted %s, want label,rule,branch", i, got)
+		}
+		if cm.CorruptedState {
+			t.Fatalf("run %d: reverting in order marked the target corrupted", i)
+		}
+	}
+}
+
+// A change reverted on its own and applied again is undone as the latest.
+func TestChangeManager_RevertAllAfterReapply(t *testing.T) {
+	var reverted []string
+	cm := orderedChanges(&reverted, nil, "a", "b")
+	cm.Apply("a", "", nil)
+	cm.Apply("b", "", nil)
+	cm.Revert("a")
+	cm.Apply("a", "", nil)
+	reverted = nil
+	cm.RevertAll()
+	if got := strings.Join(reverted, ","); got != "a,b" {
+		t.Errorf("reverted %s, want a,b", got)
+	}
+	// Each change is undone once: a second RevertAll has nothing to do.
+	reverted = nil
+	cm.RevertAll()
+	if len(reverted) != 0 {
+		t.Errorf("a second RevertAll reverted %v", reverted)
+	}
+}
+
+// A change marked applied without Apply is still reverted, after the ones
+// Apply applied, in name order.
+func TestChangeManager_RevertAllMarkedApplied(t *testing.T) {
+	var reverted []string
+	cm := orderedChanges(&reverted, nil, "z-applied", "b-marked", "a-marked")
+	cm.Apply("z-applied", "", nil)
+	cm.Changes["b-marked"].Applied = true
+	cm.Changes["a-marked"].Applied = true
+	cm.RevertAll()
+	if got := strings.Join(reverted, ","); got != "z-applied,a-marked,b-marked" {
+		t.Errorf("reverted %s, want z-applied,a-marked,b-marked", got)
 	}
 }

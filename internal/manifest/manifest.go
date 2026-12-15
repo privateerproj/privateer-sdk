@@ -262,6 +262,21 @@ func (m *Manifest) Versions(name string) []Plugin {
 	return out
 }
 
+// LocalName returns "local/<name>" when name has no namespace and a plugin
+// installed by install --local is registered under that name, and "" otherwise.
+// install --local registers a binary as local/<binary name>, so a bare binary
+// name is the usual way to mistype one.
+func (m *Manifest) LocalName(name string) string {
+	if name == "" || strings.Contains(name, "/") {
+		return ""
+	}
+	local := "local/" + name
+	if len(m.Versions(local)) == 0 {
+		return ""
+	}
+	return local
+}
+
 // FromCoordinate returns every entry installed from the grc.store coordinate,
 // oldest first, ordered as Versions orders them. It matches the recorded
 // Coordinate, not the name, so an entry with the same name that did not come

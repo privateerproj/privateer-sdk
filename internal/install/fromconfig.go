@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/internal/configfield"
 	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 	"github.com/spf13/viper"
@@ -52,10 +53,11 @@ const maxConcurrentInstalls = 4
 // single named service: other services' plugins are neither resolved nor
 // installed, so a targeted run's preflight cannot fail on an unrelated config
 // entry. Each service's plugin field is the grc.store <namespace>/<plugin_id>
-// coordinate (optionally pinned with an @<version>); missing plugins are
-// resolved against grc.store and installed concurrently, bounded by
-// maxConcurrentInstalls. The first failure cancels the remaining installs and
-// is returned wrapped with its coordinate.
+// coordinate, with any version pin in that service's version key; a pin in the
+// plugin field itself is refused. Missing plugins are resolved against
+// grc.store and installed concurrently, bounded by maxConcurrentInstalls. The
+// first failure cancels the remaining installs and is returned wrapped with its
+// coordinate.
 //
 // It is a no-op (returns nil) when no services are configured or every requested
 // plugin is already installed. Per-plugin progress is buffered and flushed to w
@@ -131,6 +133,9 @@ func missingFromConfig(target string) ([]string, error) {
 		name := config.GetServicePlugin(serviceName)
 		if name == "" {
 			continue
+		}
+		if err := configfield.ValidatePlugin(name); err != nil {
+			return nil, err
 		}
 		version := config.GetServiceVersion(serviceName)
 		dedupKey := name + "@" + version

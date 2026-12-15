@@ -42,7 +42,7 @@ See the [plugin development guide](https://privateerproj.com/developer-reference
 
 Plugin binaries created with `command.NewPluginCommands` provide a `version` command. Use `version --verbose` for build details; either form returns an error if its output cannot be written.
 
-The SDK's `pvtr search` command returns an error if writing or flushing its results fails. If the search itself fails, it still attempts to flush and returns the search error.
+The SDK's `pvtr search` command exits 0 when a search completes, even if no plugins match. Hub, manifest, output write and output flush failures exit 3. Unreadable configuration and invalid flags exit 4. If the search itself fails, the command still attempts to flush and preserves the search error if flushing also fails.
 
 ## API Reference
 

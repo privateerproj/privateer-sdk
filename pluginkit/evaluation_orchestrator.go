@@ -68,6 +68,10 @@ type EvaluationOrchestrator struct {
 	changeManager      *ChangeManager
 	targetBuilder      TargetBuilder
 	benchmark          *BenchmarkReport
+	// suitePayloads holds what each suite loader returned when it ran in this
+	// run's loadPayload, once per loader run, so the benchmark counts each
+	// payload's API calls once however many suites share it.
+	suitePayloads []any
 	// sarifConverter replaces SARIF conversion in tests. We can't force a
 	// failure that reaches the conversion error branch in WriteResults except
 	// by mocking the function, so tests replace it with a broken one. Nil uses
@@ -482,6 +486,18 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 		}
 	}
 
+	// An interrupt stops the run after the control in progress: the suite
+	// reverts its changes and no later suite starts. Watch from before the
+	// payload loads, so an interrupt during a slow load starts no suite.
+	watch := watchInterrupt(v.config.Logger)
+	defer watch.stop()
+	// An interrupt that came before the watch, while the plugin waited for
+	// its run or set it up, means nothing runs and nothing loads.
+	if watch.requested() {
+		v.config.Logger.Error("interrupted before the run started: evaluating nothing")
+		return evaluationInterrupted("mob65")
+	}
+
 	err := v.loadPayload(planned)
 	if err != nil {
 		return BAD_LOADER(v.PluginName, err, "mob30")
@@ -509,8 +525,13 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 
 	// corrupted halts the run: once a revert fails, no later suite may touch
 	// the target.
-	var corrupted error
+	var corrupted, interrupted error
 	for _, suite := range planned {
+		if watch.requested() {
+			interrupted = evaluationInterrupted("mob70")
+			break
+		}
+		suite.stopRequested = watch.requested
 		if v.changeManager != nil {
 			suite.AddChangeManager(v.changeManager)
 		}
@@ -533,20 +554,25 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 			v.config.Logger.Error("skipping the remaining catalogs", "after", suite.CatalogId)
 			break
 		}
+		if watch.requested() {
+			interrupted = evaluationInterrupted("mob70")
+			break
+		}
 	}
 
 	v.config.Logger.Trace("Mobilization complete")
 
 	if !v.config.Write {
 		// Do not write results if the user has blocked it
-		return errors.Join(corrupted, v.finalizeBenchmark(benchmarkStart))
+		return errors.Join(corrupted, interrupted, v.finalizeBenchmark(benchmarkStart))
 	}
+	// An interrupted run still writes what it evaluated.
 	err = v.WriteResults()
 	benchErr := v.finalizeBenchmark(benchmarkStart) // before exiting, append benchmark results if present
 	if err != nil {
-		return errors.Join(corrupted, err)
+		return errors.Join(corrupted, interrupted, err)
 	}
-	return errors.Join(corrupted, benchErr)
+	return errors.Join(corrupted, interrupted, benchErr)
 }
 
 // planSuites resolves policy.catalogs to the suites this run evaluates, in
@@ -715,10 +741,10 @@ func (v *EvaluationOrchestrator) WriteResults() error {
 	var result []byte
 	switch v.config.Output {
 	case "json":
-		result, err = json.Marshal(v)
+		result, err = v.marshalEnvelope(json.Marshal)
 		err = errMod(err, "wr10")
 	case "yaml":
-		result, err = yaml.Marshal(v)
+		result, err = v.marshalEnvelope(func(in any) ([]byte, error) { return yaml.Marshal(in) })
 		err = errMod(err, "wr20")
 	case "gemara":
 		// Emit gemara-native EvaluationLog objects so results are directly
@@ -754,6 +780,31 @@ func (v *EvaluationOrchestrator) WriteResults() error {
 	}
 
 	return nil
+}
+
+// marshalEnvelope encodes the orchestrator envelope written for output json
+// or yaml. With --include-payload the envelope carries the payload, which is
+// whatever the plugin's loader returned and can hold values the encoder cannot
+// write, such as an *http.Client or a func. Failing on it would write no
+// results at all and fail a run whose controls all passed, so the results are
+// written without the payload and the log says why. An envelope that cannot be
+// encoded even without the payload is still an error.
+func (v *EvaluationOrchestrator) marshalEnvelope(marshal func(any) ([]byte, error)) ([]byte, error) {
+	result, err := marshal(v)
+	if err == nil || v.Payload == nil {
+		return result, err
+	}
+	saved := v.Payload
+	v.Payload = nil
+	defer func() { v.Payload = saved }()
+	result, withoutErr := marshal(v)
+	if withoutErr != nil {
+		return nil, withoutErr
+	}
+	// Error level: the default log level is error, and the user asked for a
+	// payload that is not in the results.
+	v.config.Logger.Error("include-payload: the payload cannot be written to the results, so they are written without it", "output", v.config.Output, "reason", err.Error())
+	return result, nil
 }
 
 // mergeSARIF combines per-suite SARIF documents into one SARIF document with
@@ -872,6 +923,7 @@ func (v *EvaluationOrchestrator) loadPayload(suites []*EvaluationSuite) (err err
 	for _, suite := range v.possibleSuites {
 		suite.payload = nil
 	}
+	v.suitePayloads = nil
 
 	if v.loader != nil {
 		key := loaderKey(v.loader)
@@ -900,6 +952,7 @@ func (v *EvaluationOrchestrator) loadPayload(suites []*EvaluationSuite) (err err
 			}
 			suite.payload = data
 			cache[key] = data
+			v.suitePayloads = append(v.suitePayloads, data)
 		} else {
 			suite.payload = v.Payload
 		}

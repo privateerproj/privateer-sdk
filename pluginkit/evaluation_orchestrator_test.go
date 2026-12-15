@@ -1,10 +1,12 @@
 package pluginkit
 
 import (
+	"bytes"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1280,6 +1282,124 @@ func TestEvaluationOrchestrator_WriteResults_IncludePayload(t *testing.T) {
 		}
 		if orchestrator.Payload == nil {
 			t.Errorf("WriteResults must not permanently null out Payload; second-call inspections would be wrong")
+		}
+	})
+}
+
+// unencodablePayload is shaped like a plugin payload that keeps its API
+// client in an exported field. Neither encoder can write a func, so the
+// client cannot be written as json or yaml.
+type unencodablePayload struct {
+	Client *http.Client
+	Hook   func()
+	Owner  string
+}
+
+// writeUnencodable writes results with an unencodable payload included and
+// returns the orchestrator, the results file, the log and the WriteResults
+// error.
+func writeUnencodable(t *testing.T, output string) (*EvaluationOrchestrator, string, string, error) {
+	t.Helper()
+	tmpDir := t.TempDir()
+	var log bytes.Buffer
+	cfg := setBasicConfig()
+	cfg.Output = output
+	cfg.Write = true
+	cfg.WriteDirectory = tmpDir
+	cfg.IncludePayload = true
+	cfg.Logger = hclog.New(&hclog.LoggerOptions{Output: &log, Level: hclog.Error})
+
+	payload := &unencodablePayload{Client: &http.Client{}, Hook: func() {}, Owner: "acme"}
+	orchestrator := &EvaluationOrchestrator{
+		ServiceName: "test-service",
+		PluginName:  "test-plugin",
+		Payload:     payload,
+		config:      cfg,
+	}
+	orchestrator.Evaluation_Suites = []*EvaluationSuite{
+		{CatalogId: "test-catalog", EvaluationLog: createTestEvalLog(), config: cfg},
+	}
+	err := orchestrator.WriteResults()
+	return orchestrator, filepath.Join(tmpDir, "test-service", "test-service."+output), log.String(), err
+}
+
+// A payload the encoder cannot write used to fail WriteResults, so the run
+// lost every result and exited with InternalError even when all its controls
+// passed.
+func TestEvaluationOrchestrator_WriteResults_UnencodablePayload(t *testing.T) {
+	for _, output := range []string{"json", "yaml"} {
+		t.Run("results are written without the payload as "+output, func(t *testing.T) {
+			orchestrator, resultPath, log, err := writeUnencodable(t, output)
+			if err != nil {
+				t.Fatalf("WriteResults failed: %v", err)
+			}
+
+			data, err := os.ReadFile(resultPath)
+			if err != nil {
+				t.Fatalf("expected results at %s: %v", resultPath, err)
+			}
+			if !strings.Contains(string(data), "test-catalog") {
+				t.Errorf("results should hold the evaluation suites, got:\n%s", data)
+			}
+			if strings.Contains(string(data), "acme") || strings.Contains(string(data), "payload") {
+				t.Errorf("the payload should be left out, got:\n%s", data)
+			}
+			if !strings.Contains(log, "payload cannot be written") {
+				t.Errorf("leaving the payload out should be logged at error level, got log:\n%s", log)
+			}
+			if _, ok := orchestrator.Payload.(*unencodablePayload); !ok {
+				t.Errorf("Payload should be restored after WriteResults, got %T", orchestrator.Payload)
+			}
+		})
+	}
+
+	t.Run("a payload that can be written is not logged", func(t *testing.T) {
+		var log bytes.Buffer
+		v := &EvaluationOrchestrator{Payload: map[string]string{"owner": "acme"}, config: setBasicConfig()}
+		v.config.Logger = hclog.New(&hclog.LoggerOptions{Output: &log, Level: hclog.Error})
+
+		data, err := v.marshalEnvelope(json.Marshal)
+		if err != nil {
+			t.Fatalf("marshalEnvelope failed: %v", err)
+		}
+		if !strings.Contains(string(data), "acme") {
+			t.Errorf("an encodable payload should be included, got %s", data)
+		}
+		if log.Len() != 0 {
+			t.Errorf("nothing should be logged, got:\n%s", log.String())
+		}
+	})
+
+	t.Run("an envelope that cannot be written without the payload is still an error", func(t *testing.T) {
+		payload := &unencodablePayload{Owner: "acme"}
+		v := &EvaluationOrchestrator{Payload: payload, config: setBasicConfig()}
+		calls := 0
+		failing := func(any) ([]byte, error) {
+			calls++
+			return nil, errors.New("encoder broken")
+		}
+
+		data, err := v.marshalEnvelope(failing)
+		if err == nil || data != nil {
+			t.Fatalf("marshalEnvelope = %q, %v; want the encoder's error", data, err)
+		}
+		if calls != 2 {
+			t.Errorf("encoder called %d times, want 2 (with and without the payload)", calls)
+		}
+		if v.Payload != payload {
+			t.Errorf("Payload should be restored, got %v", v.Payload)
+		}
+	})
+
+	t.Run("an error without a payload is returned as is", func(t *testing.T) {
+		v := &EvaluationOrchestrator{config: setBasicConfig()}
+		calls := 0
+		_, err := v.marshalEnvelope(func(any) ([]byte, error) {
+			calls++
+			return nil, errors.New("encoder broken")
+		})
+		if err == nil || calls != 1 {
+			t.Errorf("err = %v after %d calls, want the encoder's error after 1", err, calls)
 		}
 	})
 }

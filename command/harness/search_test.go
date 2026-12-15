@@ -48,8 +48,8 @@ func TestSearchCmd_FlushError(t *testing.T) {
 	cmd.SetArgs([]string{"--json"})
 	cmd.SetOut(&bytes.Buffer{})
 	cmd.SetErr(&bytes.Buffer{})
-	if err := cmd.Execute(); !errors.Is(err, want) {
-		t.Fatalf("Execute() error = %v, want flush error", err)
+	if err := cmd.Execute(); !errors.Is(err, want) || ExitCode(err) != InternalError {
+		t.Fatalf("Execute() error = %v (exit %d), want flush error with InternalError", err, ExitCode(err))
 	}
 }
 
@@ -67,7 +67,7 @@ func TestSearchCmd_WriteErrorStillFlushes(t *testing.T) {
 		if !w.flushed {
 			t.Errorf("args %v: writer was not flushed", args)
 		}
-		if !errors.Is(err, writeErr) || errors.Is(err, flushErr) {
+		if !errors.Is(err, writeErr) || errors.Is(err, flushErr) || ExitCode(err) != InternalError {
 			t.Errorf("args %v: error = %v, want original write error", args, err)
 		}
 	}
@@ -89,8 +89,96 @@ func TestSearchCmd_SearchErrorStillFlushes(t *testing.T) {
 	if !w.flushed {
 		t.Error("writer was not flushed after search failure")
 	}
-	if err == nil || !strings.Contains(err.Error(), "loading plugin manifest") || errors.Is(err, flushErr) {
+	if err == nil || !strings.Contains(err.Error(), "loading plugin manifest") || errors.Is(err, flushErr) || ExitCode(err) != InternalError {
 		t.Errorf("error = %v, want manifest error rather than flush error", err)
+	}
+}
+
+func TestSearchCmd_ExitCodes(t *testing.T) {
+	writeErr := errors.New("write failed")
+	flushErr := errors.New("flush failed")
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		setup      func(*testing.T, *searchBufWriter)
+		wantCode   int
+		wantText   string
+		wantOutput string
+		wantCause  error
+	}{
+		{name: "text success", args: []string{"github"}, wantOutput: "openssf/github-repo\t0.33.2\tyes\t-\n"},
+		{name: "JSON success", args: []string{"github", "--signed", "--json"}, wantOutput: "\"coordinate\": \"openssf/github-repo\""},
+		{name: "text no matches", args: []string{"missing"}, wantOutput: "No plugins matching \"missing\""},
+		{name: "JSON no matches", args: []string{"missing", "--json"}, wantOutput: "[]\n"},
+		{name: "hub failure", wantCode: InternalError, wantText: "listing plugins on grc.store", setup: func(t *testing.T, _ *searchBufWriter) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			t.Cleanup(srv.Close)
+			viper.Set("hub-url", srv.URL)
+		}},
+		{name: "manifest failure", wantCode: InternalError, wantText: "loading plugin manifest", setup: func(t *testing.T, _ *searchBufWriter) {
+			path := filepath.Join(viper.GetString("binaries-path"), "plugins.json")
+			if err := os.WriteFile(path, []byte("not json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "text write failure", args: []string{"github"}, wantCode: InternalError, wantText: "writing search results: write failed", wantCause: writeErr, setup: func(_ *testing.T, w *searchBufWriter) { w.writeErr = writeErr }},
+		{name: "JSON write failure", args: []string{"github", "--json"}, wantCode: InternalError, wantText: "writing JSON: write failed", wantCause: writeErr, setup: func(_ *testing.T, w *searchBufWriter) { w.writeErr = writeErr }},
+		{name: "flush failure", args: []string{"github"}, wantCode: InternalError, wantText: "flush failed", wantCause: flushErr, wantOutput: "openssf/github-repo\t0.33.2\tyes\t-\n", setup: func(_ *testing.T, w *searchBufWriter) { w.flushErr = flushErr }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			searchFixture(t)
+			w := &searchBufWriter{}
+			if tc.setup != nil {
+				tc.setup(t, w)
+			}
+			cmd := GetSearchCmd(func() Writer { return w })
+			cmd.SetArgs(tc.args)
+			cmd.SetOut(&bytes.Buffer{})
+			cmd.SetErr(&bytes.Buffer{})
+			err := cmd.Execute()
+			if got := ExitCode(err); got != tc.wantCode {
+				t.Errorf("exit code = %d, want %d (error: %v)", got, tc.wantCode, err)
+			}
+			if tc.wantCode == 0 && err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			if tc.wantText != "" && (err == nil || !strings.Contains(err.Error(), tc.wantText)) {
+				t.Errorf("error = %v, want text %q", err, tc.wantText)
+			}
+			if tc.wantCause != nil && !errors.Is(err, tc.wantCause) {
+				t.Errorf("error = %v, want errors.Is with %v", err, tc.wantCause)
+			}
+			if tc.wantCode == InternalError {
+				var coded *ExitCodeError
+				if !errors.As(err, &coded) || coded.Code != InternalError {
+					t.Errorf("error = %v, want errors.As to *ExitCodeError with InternalError", err)
+				}
+			}
+			if !w.flushed {
+				t.Error("writer was not flushed")
+			}
+			if tc.wantOutput != "" && !strings.Contains(w.String(), tc.wantOutput) {
+				t.Errorf("output = %q, want %q", w.String(), tc.wantOutput)
+			}
+		})
+	}
+}
+
+func TestSearchCmd_InvalidFlag(t *testing.T) {
+	searchFixture(t)
+	w := &searchBufWriter{}
+	cmd := GetSearchCmd(func() Writer { return w })
+	cmd.SetArgs([]string{"--nope"})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	err := cmd.Execute()
+	if err == nil || ExitCode(err) != BadUsage || !strings.Contains(err.Error(), "unknown flag") {
+		t.Errorf("error = %v (exit %d), want invalid flag with BadUsage", err, ExitCode(err))
+	}
+	if w.flushed {
+		t.Error("writer flushed although RunE was not called")
 	}
 }
 
@@ -162,7 +250,7 @@ func TestSearchExitError(t *testing.T) {
 		t.Error("expected nil for nil")
 	}
 	other := errors.New("boom")
-	if got := searchExitError(other); got != other || ExitCode(got) != 1 {
+	if got := searchExitError(other); !errors.Is(got, other) || ExitCode(got) != InternalError {
 		t.Errorf("unexpected error mapping for plain error: %v (exit %d)", got, ExitCode(got))
 	}
 	for _, err := range []error{
@@ -253,7 +341,7 @@ func TestSearchCmd_ConfigLoadLifecycle(t *testing.T) {
 		}
 	}
 
-	t.Run("malformed YAML with private hub-url refuses search without fallback", func(t *testing.T) {
+	t.Run("malformed YAML refuses search with BadUsage and zero hub hits", func(t *testing.T) {
 		for _, m := range modes {
 			t.Run(m.name, func(t *testing.T) {
 				viper.Reset()
@@ -264,7 +352,8 @@ func TestSearchCmd_ConfigLoadLifecycle(t *testing.T) {
 				hub, hits := newCountingHub(t)
 				work := t.TempDir()
 				binDir := t.TempDir()
-				beforeManifest := setupFixture(t, work, binDir, "")
+				// Point PVTR_HUB_URL at the local counting server so any unintended hub call hits it.
+				beforeManifest := setupFixture(t, work, binDir, hub.URL)
 
 				cfgPath := filepath.Join(work, "config.yml")
 				brokenYAML := fmt.Sprintf("hub-url: %s\nservices:\n  broken: [\n", hub.URL)
@@ -272,6 +361,9 @@ func TestSearchCmd_ConfigLoadLifecycle(t *testing.T) {
 					t.Fatal(err)
 				}
 				command.ReadConfig()
+				if configload.Err() == nil {
+					t.Fatal("expected ReadConfig to record YAML parse error")
+				}
 
 				assertUnreadableRefusal(t, m.args, cfgPath, configload.Err(), binDir, beforeManifest, hits)
 			})
