@@ -72,6 +72,12 @@ func TestGeneratePlugin_RejectsIncompleteScaffoldBeforeWriting(t *testing.T) {
 			wantLog:   []string{".tmpl", "invalid output path"},
 		},
 		{
+			name: "template renders code that is not valid Go", wantCode: TestFail,
+			templates: map[string]string{"main.go.tmpl": "package main\nfunc {"},
+			existing:  map[string]string{"main.go": "package main\n// working scanner\n"},
+			wantLog:   []string{"main.go", "not valid Go"},
+		},
+		{
 			name: "existing file blocks a generated parent directory", wantCode: InternalError,
 			templates: map[string]string{"a.go.tmpl": "package main", "z/file.tmpl": "nested"},
 			existing:  map[string]string{"z": "existing file"},
@@ -135,7 +141,7 @@ func TestGeneratePlugin_RegeneratesFileWithExistingMode(t *testing.T) {
 func TestGeneratePlugin_RefusesSourceAndDestinationLinks(t *testing.T) {
 	for _, linkIn := range []string{"source", "destination"} {
 		t.Run(linkIn, func(t *testing.T) {
-			cfg := scaffoldFixture(t, map[string]string{"a.go.tmpl": "valid", "z.go.tmpl": "new"})
+			cfg := scaffoldFixture(t, map[string]string{"a.go.tmpl": "package a", "z.go.tmpl": "package z"})
 			var link string
 			wantCode := InternalError
 			wantLog := "regular file"
