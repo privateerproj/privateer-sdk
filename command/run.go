@@ -223,6 +223,12 @@ func RunContext(ctx context.Context, logger hclog.Logger, getPlugins func() []*P
 		logger.Error(errMsg)
 		return BadUsage
 	}
+	// Read every timeout before any plugin starts, so a malformed one stops
+	// the run instead of surfacing after earlier plugins ran.
+	if err := setTimeouts(toRun); err != nil {
+		logger.Error(err.Error())
+		return BadUsage
+	}
 
 	// runParallel and runSequential are mock tested with runFunc
 	// as a param, so we need to wrap runOne here to use it for real.
@@ -311,6 +317,25 @@ func runParallel(ctx context.Context, toRun []*PluginPkg, limit int, run runFunc
 	return exitCode
 }
 
+// setTimeouts sets each plugin's Timeout from its target's config, and
+// reports every malformed timeout at once.
+func setTimeouts(toRun []*PluginPkg) error {
+	var errs []string
+	for _, pluginPkg := range toRun {
+		timeout, err := config.GetServiceTimeout(pluginPkg.ServiceTarget)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("target %s: %s", pluginPkg.ServiceTarget, err))
+			continue
+		}
+		pluginPkg.Timeout = timeout
+	}
+	if len(errs) > 0 {
+		sort.Strings(errs)
+		return errors.New("bad timeout: " + strings.Join(errs, "; "))
+	}
+	return nil
+}
+
 // runFunc executes one plugin end to end. runOne is the only production
 // implementation; this is a parameter so the sequencing and pooling can
 // be mock tested without spawning plugin subprocesses.
@@ -358,8 +383,11 @@ func runOne(ctx context.Context, logger hclog.Logger, num int, pluginPkg *Plugin
 	stopInterrupting := context.AfterFunc(ctx, func() {
 		interruptPlugin(logger, serviceName, pluginPkg.Command)
 	})
-	pluginExitCode, response := plugin.Start()
+	pluginExitCode, response, timedOut := shared.StartWithin(plugin.Start, pluginPkg.Timeout, client.Kill)
 	stopInterrupting()
+	if timedOut {
+		logger.Error(fmt.Sprintf("plugin for %s %s", serviceName, response))
+	}
 	pluginExitCode = settleStart(logger, pluginPkg, pluginExitCode, response)
 	pluginPkg.closeClient(serviceName, client, logger)
 	return pluginExitCode, false
