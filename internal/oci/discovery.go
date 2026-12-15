@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -54,7 +55,28 @@ func HubURL() string {
 	if base == "" {
 		base = DefaultHubURL
 	}
-	return strings.TrimRight(base, "/")
+	return strings.TrimRight(strings.TrimSpace(base), "/")
+}
+
+// CheckHubURL reports why raw cannot be a hub base URL: it must be an http or
+// https URL with a host, and carry no query or fragment, since a request path
+// is added to it. The hub URL comes from a flag, a config key or an environment
+// variable, and a value such as "hub.grc.store" with no scheme would otherwise
+// reach the transport and fail with `unsupported protocol scheme ""`, naming
+// neither the setting nor what is wrong with it.
+func CheckHubURL(raw string) error {
+	u, err := url.Parse(raw)
+	switch {
+	case err != nil:
+		return fmt.Errorf("hub-url %q is not a URL: %w", raw, err)
+	case u.Scheme != "http" && u.Scheme != "https":
+		return fmt.Errorf("hub-url %q must start with http:// or https://, for example %s", raw, DefaultHubURL)
+	case u.Host == "":
+		return fmt.Errorf("hub-url %q has no host, for example %s", raw, DefaultHubURL)
+	case u.RawQuery != "" || u.Fragment != "":
+		return fmt.Errorf("hub-url %q must not have a query or fragment: it is the base the SDK adds request paths to", raw)
+	}
+	return nil
 }
 
 // Client issues pvtr's anonymous hub JSON calls: Browse, GetPluginDetails and
@@ -87,6 +109,9 @@ func (c *Client) BaseURL() string { return c.baseURL }
 // delegates to it and wraps the two failures, so every caller that pulls from
 // the hub's registry reports them identically.
 func (c *Client) Registry(ctx context.Context) (host string, plainHTTP bool, err error) {
+	if err := CheckHubURL(c.baseURL); err != nil {
+		return "", false, err
+	}
 	remote, err := ckhub.Discover(ctx, c.baseURL)
 	if err != nil {
 		return "", false, fmt.Errorf("hub discovery: %w", err)
@@ -128,6 +153,9 @@ func (e *httpStatusError) Error() string {
 // GetPluginDetails). A non-200 yields an *httpStatusError so a caller can
 // inspect the code, preserving actionable hub error codes in messages.
 func (c *Client) getJSON(ctx context.Context, path string, out any) error {
+	if err := CheckHubURL(c.baseURL); err != nil {
+		return err
+	}
 	endpoint := c.baseURL + path
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
