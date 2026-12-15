@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -127,9 +129,13 @@ func missingFromConfig(target string) ([]string, error) {
 
 	// Dedupe by name@version so two services pinning the same plugin+version
 	// install it once (mirrors the run-time resolver's dedupe key).
+	// Go ranges over a map in a different order every time. Sorted, the same
+	// config installs its plugins, prints them and reports a failure in the
+	// same order on every run.
+	serviceNames := slices.Sorted(maps.Keys(services))
 	seen := make(map[string]bool)
 	var args []string
-	for serviceName := range services {
+	for _, serviceName := range serviceNames {
 		// Fold case to match planRun's target scoping (command/run.go).
 		if target != "" && !strings.EqualFold(serviceName, target) {
 			continue

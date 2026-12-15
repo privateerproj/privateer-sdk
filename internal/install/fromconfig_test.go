@@ -222,3 +222,43 @@ func TestFromConfig_InstallsEveryMissingPluginAndKeepsEachOnesOutputTogether(t *
 		t.Errorf("blocks %v interleave: want exactly one block per plugin %v", seen, plugins)
 	}
 }
+
+// The services are a map, which Go ranges over in a random order. The plugins
+// to install must come out in one order, so the same config installs, prints
+// and fails the same way every time.
+func TestMissingFromConfig_IsInServiceNameOrder(t *testing.T) {
+	plugins := configureServicesWithPlugins(t, 12)
+	for i := 0; i < 50; i++ {
+		got, err := missingFromConfig("")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got, plugins) {
+			t.Fatalf("run %d: got %v, want %v", i, got, plugins)
+		}
+	}
+}
+
+// Two services that request the same plugin at the same version install it
+// once, and the first service in name order decides nothing else.
+func TestMissingFromConfig_DeduplicatesByPluginAndVersion(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	viper.Set("binaries-path", t.TempDir())
+	viper.Set("services", map[string]interface{}{
+		"a": map[string]interface{}{"plugin": "acme/x"},
+		"b": map[string]interface{}{"plugin": "acme/x"},
+		"c": map[string]interface{}{"plugin": "acme/x", "version": "v1.0.0"},
+		"d": map[string]interface{}{"plugin": "acme/x", "version": "1.0.0"},
+		"e": map[string]interface{}{"plugin": "acme/y"},
+	})
+	got, err := missingFromConfig("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// "v1.0.0" and "1.0.0" are one pin; unpinned is a different request.
+	want := []string{"acme/x", "acme/x@1.0.0", "acme/y"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
