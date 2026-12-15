@@ -289,3 +289,29 @@ func TestAnalyze_Timeout(t *testing.T) {
 		t.Fatalf("expected timeout error kind, got %s", aiErr.Kind)
 	}
 }
+
+func TestAnalyze_NoKeySendsNoCredential(t *testing.T) {
+	var sent http.Header
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent = r.Header.Clone()
+		encodeTextResponse(t, w, "ok")
+	}))
+	defer server.Close()
+	client := newTestClient(provider.Config{Provider: Provider, Model: "m", BaseURL: server.URL})
+
+	if _, err := client.Analyze(context.Background(), "prompt", "content", nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if sent == nil {
+		t.Fatal("no request reached the server")
+	}
+	for _, name := range []string{"Authorization", "x-api-key", "anthropic-beta"} {
+		if values := sent.Values(name); len(values) != 0 {
+			t.Errorf("%s header = %q, want it absent", name, values)
+		}
+	}
+	if got := sent.Get("anthropic-version"); got != apiVersion {
+		t.Errorf("anthropic-version = %q, want %q", got, apiVersion)
+	}
+}

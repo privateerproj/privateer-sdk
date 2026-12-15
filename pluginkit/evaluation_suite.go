@@ -42,6 +42,8 @@ type EvaluationSuite struct {
 
 	evalNotApplicable int // evaluations the configured applicability left out
 
+	stopRequested func() bool // reports an interrupt; Evaluate then stops before the next control
+
 	durationNs  int64        // benchmark mode only
 	stepTimings []StepTiming // benchmark mode only
 }
@@ -61,6 +63,7 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 	if e.config == nil {
 		return CONFIG_NOT_INITIALIZED("ev10")
 	}
+	defer e.revertOnPanic()
 
 	// Reset state that belongs to the current evaluation.
 	e.Result = gemara.NotRun
@@ -100,6 +103,16 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 	e.config.Logger.Trace("Starting evaluation", "name", e.Name, "time", e.StartTime)
 
 	for _, evaluation := range e.EvaluationLog.Evaluations {
+		// Stop between controls, never inside one, so a step is not cut off
+		// halfway through a change. The changes applied so far are reverted
+		// below as usual, and the controls left out stay Not Run. A suite with
+		// controls left out is not a pass, whatever the ones that ran found, so
+		// its result is at least Unknown.
+		if e.stopRequested != nil && e.stopRequested() {
+			e.Result = gemara.UpdateAggregateResult(e.Result, gemara.Unknown)
+			e.config.Logger.Error("interrupted: this catalog's remaining controls are Not Run, so its result is Unknown or worse", "catalog", e.CatalogId)
+			break
+		}
 		evaluation.Evaluate(e.payload, e.config.Policy.Applicability)
 		// gemara cannot fail a requirement whose catalog entry is malformed: it
 		// marks one with no applicability NotApplicable and one with no objective
@@ -173,6 +186,28 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 		e.config.Logger.Error(output)
 	}
 	return nil
+}
+
+// revertOnPanic undoes the changes applied so far when a step panics, then
+// panics again. Nothing recovers a step's panic, so the plugin process still
+// crashes and the run still fails, but it no longer leaves an invasive change
+// on the target. It must be deferred directly so recover sees the panic.
+func (e *EvaluationSuite) revertOnPanic() {
+	if e.changeManager == nil {
+		return
+	}
+	r := recover()
+	if r == nil {
+		return
+	}
+	e.changeManager.RevertAll()
+	e.CorruptedState = e.changeManager.CorruptedState
+	if e.CorruptedState {
+		e.config.Logger.Error("a step panicked and a change failed to revert; the target may be in a bad state", "catalog", e.CatalogId, "panic", r)
+	} else {
+		e.config.Logger.Error("a step panicked; reverted the changes applied before it", "catalog", e.CatalogId, "panic", r)
+	}
+	panic(r)
 }
 
 // failInvalid marks each assessment of a malformed requirement Failed with the

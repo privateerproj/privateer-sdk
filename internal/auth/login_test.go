@@ -246,3 +246,31 @@ func TestBearerToken_StoreWriteFailureReturnsToken(t *testing.T) {
 		t.Errorf("got token %q, want refreshed-token", tok)
 	}
 }
+
+// LogoutAll removes pvtr's whole credential file, and a store that was never
+// written is not an error.
+func TestLogoutAll(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dir)
+	s := storeUnder(t, dir)
+
+	if path, err := LogoutAll(); err != nil || path != s.Path {
+		t.Fatalf("LogoutAll with no store = (%q, %v), want (%q, nil)", path, err, s.Path)
+	}
+	for _, iss := range []string{"https://issuer-a", "https://issuer-b"} {
+		if err := s.Put(&clientauth.Credentials{Issuer: iss, AccessToken: "t", ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+	}
+	if _, err := LogoutAll(); err != nil {
+		t.Fatalf("LogoutAll: %v", err)
+	}
+	if _, err := os.Stat(s.Path); !os.IsNotExist(err) {
+		t.Errorf("expected %s to be removed, stat = %v", s.Path, err)
+	}
+	for _, iss := range []string{"https://issuer-a", "https://issuer-b"} {
+		if _, err := s.Get(iss); !errors.Is(err, clientauth.ErrNoCredentials) {
+			t.Errorf("Get(%s) after LogoutAll = %v, want ErrNoCredentials", iss, err)
+		}
+	}
+}

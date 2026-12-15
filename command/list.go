@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/internal/install"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 	"github.com/privateerproj/privateer-sdk/internal/oci"
 	"github.com/spf13/cobra"
@@ -34,6 +35,11 @@ func GetListCmd(writerFn func() Writer) *cobra.Command {
 		Use:   "list",
 		Short: "Consult the Charts! List all plugins that have been installed.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			// An unreadable config would read as require-signed-plugins off,
+			// so list would not mark the plugins run refuses.
+			if err := install.EnsureConfigLoaded(); err != nil {
+				return &ExitCodeError{Code: BadUsage, Err: err}
+			}
 			writer := writerFn()
 			defer func() { _ = writer.Flush() }()
 			if viper.GetBool("installable") {

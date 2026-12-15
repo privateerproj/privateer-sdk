@@ -179,8 +179,16 @@ func versionsOf(entries []manifest.Plugin) []string {
 }
 
 // notInstalledError says what is not installed and, when the name itself is
-// installed, which versions are.
+// installed, which versions are. A bare name that is installed as
+// local/<name> gets that name suggested.
 func notInstalledError(m *manifest.Manifest, binDir, name, version string) error {
+	if local := m.LocalName(name); local != "" {
+		arg, suggest := name, local
+		if version != "" {
+			arg, suggest = name+"@"+version, local+"@"+version
+		}
+		return fmt.Errorf("%s is not installed in %s; did you mean %s?", arg, binDir, suggest)
+	}
 	if version != "" {
 		if have := m.Versions(name); len(have) > 0 {
 			return fmt.Errorf("%s@%s is not installed in %s; installed versions: %s",
