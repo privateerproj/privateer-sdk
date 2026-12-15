@@ -266,6 +266,84 @@ func TestSummarize_UnknownResultIsNotAPass(t *testing.T) {
 	}
 }
 
+func TestSummarize_DistinguishesEmptyRunsFromUnrecognizedFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name, ext, content string
+		valid              bool
+	}{
+		{name: "empty Gemara list", ext: "yaml", content: "[]\n", valid: true},
+		{name: "empty YAML envelope", ext: "yaml", content: "evaluation-suites: []\n", valid: true},
+		{name: "null suites in YAML envelope", ext: "yaml", content: "evaluation-suites: null\n", valid: true},
+		{name: "empty JSON envelope", ext: "json", content: `{"evaluation-suites":[]}`, valid: true},
+		{name: "null suites in JSON envelope", ext: "json", content: `{"evaluation-suites":null}`, valid: true},
+		{name: "unrelated YAML mapping", ext: "yaml", content: "plugin-name: another-tool\n"},
+		{name: "unrelated JSON object", ext: "json", content: `{"other-results":[]}`},
+		{name: "null YAML document", ext: "yaml", content: "null\n"},
+		{name: "null JSON document", ext: "json", content: "null"},
+		{name: "empty YAML document", ext: "yaml", content: "# no document\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			file := write(t, dir, "repo", "repo."+tc.ext, tc.content)
+			report, err := results.Summarize(dir, "")
+			if len(report.Targets) != 1 {
+				t.Fatalf("expected one target, got %+v", report)
+			}
+			target := report.Targets[0]
+			if tc.valid {
+				if err != nil || target.Result != "Not Run" || target.Note != "" || len(report.Counts) != 0 {
+					t.Errorf("expected an empty run, got %+v (%v)", report, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), file) {
+				t.Errorf("expected an error naming %s, got %v", file, err)
+			}
+			if target.Result != "Unknown" || target.Note == "" || report.Count("Unknown") != 1 {
+				t.Errorf("expected one Unknown finding, got %+v", report)
+			}
+		})
+	}
+}
+
+func TestSummarize_CorruptionMarkerMatchesWrittenStatus(t *testing.T) {
+	const suffix = "; corrupted-state: true (an invasive change failed to revert and the target may be in a bad state)"
+	for _, tc := range []struct {
+		name, description string
+		corrupted         bool
+	}{
+		{name: "generated marker", description: "Privateer evaluation of service 'repo' against control catalog 'policy'" + suffix, corrupted: true},
+		{name: "short marker", description: "Evaluation of repo; corrupted-state: true", corrupted: true},
+		{name: "quoted catalog name", description: "Privateer evaluation of service 'repo' against control catalog 'policy; corrupted-state: true'"},
+		{name: "quoted service name", description: "Privateer evaluation of service 'repo; corrupted-state: true' against control catalog 'policy'"},
+		{name: "embedded text", description: "The previous run reported corrupted-state: true but this run succeeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			write(t, dir, "repo", "repo.yaml", "- metadata:\n    description: |\n      "+tc.description+"\n"+
+				"  result: Passed\n  evaluations: [{name: C, result: Passed}]\n")
+			report, err := results.Summarize(dir, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := report.Targets[0]
+			suite := target.Suites[0]
+			want := "Passed"
+			wantFailed := 0
+			if tc.corrupted {
+				want = "Failed"
+				wantFailed = 1
+			}
+			if suite.Corrupted != tc.corrupted || suite.Result != want || target.Result != want {
+				t.Errorf("suite result = %s (corrupted=%t), target result = %s, want both %s", suite.Result, suite.Corrupted, target.Result, want)
+			}
+			if report.Count("Failed") != wantFailed || report.Count("Passed") != 1 {
+				t.Errorf("unexpected finding counts: %v", report.Counts)
+			}
+		})
+	}
+}
+
 func TestSummarize_NewestFileAndTargetFilter(t *testing.T) {
 	dir := t.TempDir()
 	stale := write(t, dir, "repo", "repo.json", "{")

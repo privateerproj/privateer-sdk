@@ -115,6 +115,7 @@ type Assessment struct {
 // before writing, or one with a SARIF file, which has no control results. One
 // whose files cannot be accessed or parsed is listed the same way and also
 // returned as an error, alongside a report of every other target.
+// A valid result file with no suites reports Not Run with no findings.
 //
 // dir is expected to hold the results of a single run. A directory reused
 // between runs can still hold an earlier run's file for a target that wrote
@@ -277,6 +278,12 @@ type rawEvaluation struct {
 // field, records that a change could not be undone.
 const corruptedMarker = "corrupted-state: true"
 
+func hasCorruptedMarker(description string) bool {
+	const explanation = " (an invasive change failed to revert and the target may be in a bad state)"
+	status := strings.TrimSuffix(strings.TrimSpace(description), explanation)
+	return status == corruptedMarker || strings.HasSuffix(status, "; "+corruptedMarker)
+}
+
 func summarizeFile(target, path string) (Target, error) {
 	summary := Target{Target: target, File: path, Counts: map[string]int{}, Suites: []Suite{}}
 
@@ -309,12 +316,12 @@ func summarizeFile(target, path string) (Target, error) {
 // parse decodes the envelope written for output yaml or json, or the list of
 // EvaluationLogs written for output gemara.
 func parse(path string, data []byte) (rawFile, error) {
-	var file rawFile
 	if strings.EqualFold(filepath.Ext(path), ".json") {
-		return file, json.Unmarshal(data, &file)
+		return parseEnvelope(data, json.Unmarshal)
 	}
 	var logs []rawLog
-	if err := yaml.Unmarshal(data, &logs); err == nil && len(logs) > 0 {
+	if err := yaml.Unmarshal(data, &logs); err == nil && logs != nil {
+		var file rawFile
 		for _, l := range logs {
 			suite := rawSuite{Name: l.Metadata.ID, Result: l.Result, Log: l}
 			// A bare log names its catalog only as the reference it maps to.
@@ -325,7 +332,26 @@ func parse(path string, data []byte) (rawFile, error) {
 		}
 		return file, nil
 	}
-	return file, yaml.Unmarshal(data, &file)
+	return parseEnvelope(data, func(data []byte, into any) error { return yaml.Unmarshal(data, into) })
+}
+
+func parseEnvelope(data []byte, decode func([]byte, any) error) (rawFile, error) {
+	var file rawFile
+	if err := decode(data, &file); err != nil {
+		return file, err
+	}
+	if file.Suites == nil {
+		// An explicit null is emitted for a nil suite list in JSON. Missing
+		// evaluation-suites means we have no evidence this is a result file.
+		var fields map[string]any
+		if err := decode(data, &fields); err != nil {
+			return file, err
+		}
+		if _, exists := fields["evaluation-suites"]; !exists {
+			return file, errors.New("missing evaluation-suites in result envelope")
+		}
+	}
+	return file, nil
 }
 
 func summarizeSuite(raw rawSuite) Suite {
@@ -333,7 +359,7 @@ func summarizeSuite(raw rawSuite) Suite {
 		Name:      raw.Name,
 		Catalog:   raw.CatalogID,
 		Result:    normalize(raw.Result),
-		Corrupted: raw.Corrupted || strings.Contains(raw.Log.Metadata.Description, corruptedMarker),
+		Corrupted: raw.Corrupted || hasCorruptedMarker(raw.Log.Metadata.Description),
 		Counts:    map[string]int{},
 		Controls:  []Control{},
 	}
@@ -366,12 +392,11 @@ func summarizeSuite(raw rawSuite) Suite {
 	// A suite can fail the run without a control to show for it: it failed
 	// before evaluating, or could not undo a change although its controls
 	// passed. It is counted once, so that the counts do not pass it.
-	own := suite.Result
 	if suite.Corrupted {
-		own = gemara.Failed.String()
+		suite.Result = gemara.Failed.String()
 	}
-	if own != gemara.NotRun.String() && rank(own) < rank(overall(suite.Counts)) {
-		suite.Counts[own]++
+	if suite.Result != gemara.NotRun.String() && rank(suite.Result) < rank(overall(suite.Counts)) {
+		suite.Counts[suite.Result]++
 	}
 	return suite
 }

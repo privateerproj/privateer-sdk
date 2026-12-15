@@ -48,6 +48,8 @@ The SDK's `pvtr install` command exits 3 when installation succeeds but flushing
 
 `pvtr info` and `pvtr outdated` exit 3 if writing the report fails, or if a successful command cannot flush its output. If the command already has a result or error to return, a flush failure preserves that exit status.
 
+`results.Summarize` reports an empty result file structure as `Not Run` when it contains an explicit empty suite list. A document without a recognized result structure produces `Unknown` and a parse error. Suites whose changes could not be reverted report `Failed` in the summary.
+
 ## API Reference
 
 - **[pkg.go.dev Documentation](https://pkg.go.dev/github.com/privateerproj/privateer-sdk)** - Complete API reference
