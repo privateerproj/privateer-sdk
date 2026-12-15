@@ -153,7 +153,8 @@ type updater struct {
 // installed.
 //
 // One plugin failing does not stop the others. Update writes a report to w
-// and returns an error wrapping ErrUpdateFailed when any plugin failed.
+// and returns an error wrapping ErrUpdateFailed when any plugin failed. It
+// also returns any report write error, even when the updates succeeded.
 func Update(ctx context.Context, w io.Writer, opts UpdateOptions) error {
 	return update(ctx, w, updater{hub: oci.NewClient(), install: FromStore, uninstall: UninstallContext}, opts)
 }
@@ -179,7 +180,8 @@ func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) err
 	// parseable, so progress is captured there instead, and install's
 	// warnings are kept on the result.
 	var captured bytes.Buffer
-	progress := w
+	text := &updateReportWriter{out: w}
+	var progress io.Writer = text
 	if opts.JSON {
 		progress = &captured
 	}
@@ -200,19 +202,23 @@ func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) err
 			r.RetainedDefault = retainedOtherDefault(m, r.Name, r.coordinate, r.To, opts.DryRun)
 		}
 		if !opts.JSON {
-			writeUpdateResult(w, r)
+			writeUpdateResult(text, r)
 		}
 		results = append(results, r)
 	}
 
+	var outputErr error
 	if opts.JSON {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(results); err != nil {
-			return fmt.Errorf("writing JSON: %w", err)
+			outputErr = fmt.Errorf("writing JSON: %w", err)
 		}
 	} else {
-		writeUpdateSummary(w, results, binDir, opts.DryRun)
+		writeUpdateSummary(text, results, binDir, opts.DryRun)
+		if text.err != nil {
+			outputErr = fmt.Errorf("writing update report: %w", text.err)
+		}
 	}
 
 	var failed []string
@@ -222,9 +228,24 @@ func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) err
 		}
 	}
 	if len(failed) > 0 {
-		return fmt.Errorf("%w: %s", ErrUpdateFailed, strings.Join(failed, ", "))
+		return errors.Join(fmt.Errorf("%w: %s", ErrUpdateFailed, strings.Join(failed, ", ")), outputErr)
 	}
-	return nil
+	return outputErr
+}
+
+// updateReportWriter records the first text write error while allowing the
+// update loop and its best-effort progress reporting to continue.
+type updateReportWriter struct {
+	out io.Writer
+	err error
+}
+
+func (w *updateReportWriter) Write(p []byte) (int, error) {
+	n, err := w.out.Write(p)
+	if w.err == nil {
+		w.err = err
+	}
+	return n, err
 }
 
 // updateOne looks up one installed plugin and installs its newer release.
