@@ -38,6 +38,9 @@ const (
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv(benchmarkConcurrentState) != "" {
+		os.Exit(runConcurrentBenchmarkProcess())
+	}
 	if mode := os.Getenv(benchmarkProcessMode); mode != "" {
 		handshake := shared.GetHandshakeConfig()
 		if os.Getenv(handshake.MagicCookieKey) == handshake.MagicCookieValue {

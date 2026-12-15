@@ -29,6 +29,11 @@ binaries, which share the flag set, but a plugin serving itself ignores it).
 `pvtr benchmark --json` writes the benchmark report to stdout and sends plugin
 console output to stderr.
 
+Benchmarks with the same `--write-directory` and `--target` run in turn so each
+command reads its own report. The target directory keeps a `.benchmark.lock`
+file alongside `benchmark.json`. A benchmark waiting for the lock can be
+cancelled. Use an output filesystem that supports file locking.
+
 Install and uninstall commands that share a `binaries-path` take turns updating
 the manifest and its binaries. Privateer keeps a `.plugins.lock` file in that
 directory for these updates. The operating system releases the lock when the
