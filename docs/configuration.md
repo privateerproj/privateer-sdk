@@ -164,6 +164,11 @@ control that ran failed), never as a pass. A plugin built with an older SDK
 ignores the interrupt and finishes its run. Windows cannot send the
 interrupt, so there a running plugin finishes its run too.
 
+A harness that dies cannot send the interrupt, for example when it is killed
+or its terminal closes. A plugin built with this SDK notices within about a
+second that the harness is gone, stops the same way, and its process exits. Its
+output is discarded from then on, but its log file is still written.
+
 A harness that cannot wait can kill every plugin with
 `hcplugin.CleanupClients`, but a killed plugin reverts nothing.
 
