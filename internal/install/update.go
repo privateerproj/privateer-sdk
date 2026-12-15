@@ -79,7 +79,8 @@ type UpdateResult struct {
 	Pruned []string `json:"pruned,omitempty"`
 	// Kept lists the old versions --prune kept because a target pins them.
 	Kept []string `json:"kept,omitempty"`
-	// PruneErrors describes each old version that could not be removed.
+	// PruneErrors describes cleanup failures prefixed by the old version or
+	// comma-separated versions involved.
 	PruneErrors []string `json:"pruneErrors,omitempty"`
 	// ConfigPins lists the targets whose config pins a version older than To.
 	// pvtr run keeps using the pinned version until the config changes.

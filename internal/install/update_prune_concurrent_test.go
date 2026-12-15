@@ -245,3 +245,40 @@ func TestCommitRemovalsKeepsManifestEntriesAndFilesOnSaveError(t *testing.T) {
 	}
 	assertBinaryContents(t, filepath.Join(binDir, old.BinaryPath), "#!/bin/sh\n")
 }
+
+func TestUpdatePruneNamesCandidatesWhenStoreLockFails(t *testing.T) {
+	const name = "acme/scanner"
+	for _, tc := range []struct {
+		name string
+		pins []ConfigPin
+		want string
+	}{
+		{name: "all candidates", want: "1.0.0, 1.1.0: locking plugin store "},
+		{name: "pinned version omitted", pins: []ConfigPin{{Target: "legacy", Version: "1.0.0"}}, want: "1.1.0: locking plugin store "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir := setupInstalled(t, []manifest.Plugin{
+				grcEntry(name, "1.0.0"),
+				grcEntry(name, "1.1.0"),
+				grcEntry(name, "1.2.0"),
+			})
+			snapshot, err := manifest.Load(binDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(binDir, ".plugins.lock"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			result := UpdateResult{Name: name, To: "1.2.0", coordinate: name}
+			prune(t.Context(), binDir, snapshot, &result, tc.pins, false)
+
+			if len(result.Pruned) != 0 || len(result.PruneErrors) != 1 ||
+				!strings.HasPrefix(result.PruneErrors[0], tc.want) {
+				t.Errorf("pruned = %v, errors = %v, want one error prefixed with %q", result.Pruned, result.PruneErrors, tc.want)
+			}
+			if got := installedKeys(t, binDir); len(got) != 3 {
+				t.Errorf("lock failure changed the manifest: %v", got)
+			}
+		})
+	}
+}
