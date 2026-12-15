@@ -560,3 +560,77 @@ func TestValidateForPublish_StillNamesAMissingEntrypoint(t *testing.T) {
 		t.Fatalf("got %v, want the no-entrypoint error", err)
 	}
 }
+
+// jmeridth's review of this change: the message must lead each kind of
+// duplicate to its own fix, not only to ids and goamd64.
+func TestAssembleIndex_DuplicatePlatformHintsMatchTheCause(t *testing.T) {
+	dir := t.TempDir()
+	file := func(name string) string { return writeBinary(t, dir, name, []byte(name)) }
+
+	t.Run("goarm levels", func(t *testing.T) {
+		bins := []PlatformBinary{
+			{OS: "linux", Arch: "arm", Path: file("arm6"), Entrypoint: "plugin"},
+			{OS: "linux", Arch: "arm", Path: file("arm7"), Entrypoint: "plugin"},
+		}
+		_, err := AssembleIndex(baseParams(bins))
+		if err == nil || !strings.Contains(err.Error(), "two binaries for linux/arm") || !strings.Contains(err.Error(), "goarm") {
+			t.Fatalf("got %v, want the goarm hint", err)
+		}
+	})
+
+	t.Run("goamd64 levels and ids are still named", func(t *testing.T) {
+		bins := []PlatformBinary{
+			{OS: "linux", Arch: "amd64", Path: file("v1"), Entrypoint: "plugin"},
+			{OS: "linux", Arch: "amd64", Path: file("v3"), Entrypoint: "plugin"},
+		}
+		_, err := AssembleIndex(baseParams(bins))
+		if err == nil || !strings.Contains(err.Error(), "goamd64") || !strings.Contains(err.Error(), "ids") {
+			t.Fatalf("got %v, want the ids and goamd64 hint", err)
+		}
+	})
+
+	// A universal binary expands to darwin/amd64 and darwin/arm64 over one
+	// file. Thin builds left beside it collide with it, whichever came first.
+	fat := file("fat")
+	thinAmd, thinArm := file("thin-amd64"), file("thin-arm64")
+	for name, bins := range map[string][]PlatformBinary{
+		"thin builds first": {
+			{OS: "darwin", Arch: "amd64", Path: thinAmd, Entrypoint: "plugin"},
+			{OS: "darwin", Arch: "arm64", Path: thinArm, Entrypoint: "plugin"},
+			{OS: "darwin", Arch: "amd64", Path: fat, Entrypoint: "plugin"},
+			{OS: "darwin", Arch: "arm64", Path: fat, Entrypoint: "plugin"},
+		},
+		"universal first": {
+			{OS: "darwin", Arch: "amd64", Path: fat, Entrypoint: "plugin"},
+			{OS: "darwin", Arch: "arm64", Path: fat, Entrypoint: "plugin"},
+			{OS: "darwin", Arch: "arm64", Path: thinArm, Entrypoint: "plugin"},
+		},
+	} {
+		t.Run("universal binary beside thin builds, "+name, func(t *testing.T) {
+			_, err := AssembleIndex(baseParams(bins))
+			if err == nil {
+				t.Fatal("expected a collision to be refused")
+			}
+			for _, want := range []string{"universal binary", "replace: true", "darwin/"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+			if strings.Contains(err.Error(), "goamd64") {
+				t.Errorf("error %q sends a darwin collision to goamd64", err)
+			}
+		})
+	}
+
+	// Two thin darwin builds, with no universal binary, are an ordinary duplicate.
+	t.Run("two thin darwin builds", func(t *testing.T) {
+		bins := []PlatformBinary{
+			{OS: "darwin", Arch: "arm64", Path: thinArm, Entrypoint: "plugin"},
+			{OS: "darwin", Arch: "arm64", Path: file("other"), Entrypoint: "plugin"},
+		}
+		_, err := AssembleIndex(baseParams(bins))
+		if err == nil || !strings.Contains(err.Error(), "two binaries for darwin/arm64") {
+			t.Fatalf("got %v, want the ordinary duplicate message", err)
+		}
+	})
+}

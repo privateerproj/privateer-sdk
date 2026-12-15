@@ -210,8 +210,10 @@ func AssembleIndex(p AssembleParams) (*AssembledIndex, error) {
 // platforms. An index has one child per platform, and the installer takes the
 // first child that matches the host, so a second binary for the same platform
 // would be published but never chosen, or chosen by order alone. GoReleaser
-// produces this whenever two builds target one platform, for example a
-// plugin and a helper in one project, or goamd64 set to more than one level.
+// produces this when two builds target one platform (a plugin and a helper in
+// one project), when a build lists several levels of one architecture
+// (goamd64, goarm, go386), and when a darwin universal binary is made without
+// replacing the thin builds it is made from.
 func checkPlatforms(bins []PlatformBinary) error {
 	first := make(map[string]string, len(bins))
 	for _, b := range bins {
@@ -219,12 +221,32 @@ func checkPlatforms(bins []PlatformBinary) error {
 			return fmt.Errorf("binary %s has no platform (os %q, arch %q)", b.Path, b.OS, b.Arch)
 		}
 		platform := b.OS + "/" + b.Arch
-		if prev, dup := first[platform]; dup {
-			return fmt.Errorf("two binaries for %s (%s and %s): a plugin has one binary per platform; make the GoReleaser build produce one for each (limit its ids, or use a single goamd64 level)", platform, prev, b.Path)
+		prev, dup := first[platform]
+		if !dup {
+			first[platform] = b.Path
+			continue
 		}
-		first[platform] = b.Path
+		if b.OS == "darwin" && (isUniversal(bins, prev) || isUniversal(bins, b.Path)) {
+			return fmt.Errorf("%s is built twice: once as its own binary and once inside the universal binary (%s and %s); set universal_binaries: replace: true so GoReleaser drops the thin darwin builds and keeps the universal one", platform, prev, b.Path)
+		}
+		return fmt.Errorf("two binaries for %s (%s and %s): a plugin has one binary per platform; limit the GoReleaser builds so each platform is built once, with builds ids if two builds share a platform, or a single level of goamd64, goarm or go386 (for example goarm: [7])", platform, prev, b.Path)
 	}
 	return nil
+}
+
+// isUniversal reports whether path is a darwin universal binary: one file that
+// stands for both darwin architectures, which is how LoadGoReleaserBuild
+// expands one.
+func isUniversal(bins []PlatformBinary, path string) bool {
+	var amd64, arm64 bool
+	for _, b := range bins {
+		if b.OS != "darwin" || b.Path != path {
+			continue
+		}
+		amd64 = amd64 || b.Arch == "amd64"
+		arm64 = arm64 || b.Arch == "arm64"
+	}
+	return amd64 && arm64
 }
 
 // checkEntrypoints requires every platform's binary to be installed under one
