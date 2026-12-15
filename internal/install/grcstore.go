@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -15,7 +14,6 @@ import (
 	"github.com/privateerproj/privateer-sdk/internal/oci"
 	"github.com/privateerproj/privateer-sdk/internal/verify"
 	"github.com/privateerproj/privateer-sdk/pluginkit"
-	"github.com/privateerproj/privateer-sdk/utils"
 	"github.com/revanite-io/grc-store-protocol/pluginspec"
 )
 
@@ -170,32 +168,21 @@ func verifyAndInstall(ctx context.Context, w io.Writer, hub *oci.Client, detail 
 	installCatalogs := func() ([]error, error) {
 		return catalog.Install(ctx, w, catalog.NewFetcher(w, hub, catVerifier), destDir, catalogCoordinates(w, verified.Evaluates))
 	}
-	return commitVerifiedInstall(w, destDir, coordinate, relPath, verified, installCatalogs)
+	return commitVerifiedInstall(ctx, w, destDir, coordinate, relPath, verified, installCatalogs)
 }
 
 // commitVerifiedInstall caches the plugin's catalogs, then writes the verified
 // binary and its manifest entry. Catalogs go first so a failed catalog install
 // leaves no manifest entry: otherwise `install --from-config` and autoinstall,
 // which skip anything already in the manifest, would never retry it.
-func commitVerifiedInstall(w io.Writer, destDir, coordinate, relPath string, verified *verify.VerifiedPlugin, installCatalogs func() ([]error, error)) error {
+func commitVerifiedInstall(ctx context.Context, w io.Writer, destDir, coordinate, relPath string, verified *verify.VerifiedPlugin, installCatalogs func() ([]error, error)) error {
 	unpublished, err := installCatalogs()
 	if err != nil {
 		return fmt.Errorf("installing catalogs for %s:%s: %w", coordinate, verified.Version, err)
 	}
 
-	if err := writeVerifiedBinary(destDir, relPath, verified.Binary); err != nil {
-		return fmt.Errorf("writing plugin binary: %w", err)
-	}
-
-	// Record provenance for update/re-verify + TOFU (pin on first install).
-	// Route the write through manifest.Update so it re-reads under a lock before
-	// adding: concurrent installs of other plugins (autoinstall / `install
-	// --from-config`) can't clobber this entry.
-	if err := manifest.Update(destDir, func(m *manifest.Manifest) error {
-		m.Add(verifiedEntry(coordinate, relPath, verified))
-		return nil
-	}); err != nil {
-		return fmt.Errorf("saving plugin manifest: %w", err)
+	if err := installStoreBinary(ctx, destDir, verifiedEntry(coordinate, relPath, verified), verified.Binary); err != nil {
+		return err
 	}
 
 	_, _ = fmt.Fprintf(w, "Successfully installed %s:%s (signed by %s)\n", coordinate, verified.Version, verified.SignerIdentity)
@@ -282,23 +269,4 @@ func pinnedIdentityFor(existing *manifest.Plugin, hubIdentity string) (pin strin
 		localPin = existing.SignerIdentity
 	}
 	return verify.PinnedIdentityFor(localPin, hubIdentity, "uninstall first to accept the new identity")
-}
-
-// writeVerifiedBinary writes the verified bytes to {destDir}/{relPath}, +x,
-// atomically (temp + rename) so a crash mid-write can't leave a partial binary
-// that go-plugin would try to exec. relPath may contain subdirectories (the
-// per-plugin, per-version layout), so the full parent chain is created. The
-// atomic write itself is delegated to utils.WriteFileAtomic.
-//
-// A binary overwrite check is no longer needed here: each (plugin, version)
-// install lands at its own coordinate/version/entrypoint path, so distinct
-// plugins and versions can never resolve to the same file, and the run-time
-// resolver picks the binary by name+version from the manifest rather than by a
-// globally-unique filename.
-func writeVerifiedBinary(destDir, relPath string, data []byte) error {
-	dest := filepath.Join(destDir, relPath)
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return fmt.Errorf("creating binaries dir: %w", err)
-	}
-	return utils.WriteFileAtomic(dest, data, 0o755)
 }

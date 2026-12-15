@@ -33,7 +33,7 @@ func uninstallCmd(writerFn func() Writer) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			w := writerFn()
 			defer func() { _ = w.Flush() }()
-			return install.Uninstall(w, args[0], opts)
+			return install.UninstallContext(cmd.Context(), w, args[0], opts)
 		},
 	}
 	cmd.Flags().BoolVar(&opts.All, "all", false, "Remove every installed version when no @<version> is given")

@@ -171,20 +171,6 @@ func TestLocal_AllowsWhenNoConfigOrSigningDisabled(t *testing.T) {
 	}
 }
 
-func TestMoveFileWithCrashProtection_ReturnsDigest(t *testing.T) {
-	src := filepath.Join(t.TempDir(), "plugin")
-	if err := os.WriteFile(src, []byte("bytes"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	digest, err := moveFileWithCrashProtection(src, t.TempDir(), "plugin")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := manifest.DigestBytes([]byte("bytes")); digest != want {
-		t.Errorf("got %q, want %q", digest, want)
-	}
-}
-
 // `go build -o my-plugin .` gives a file with no extension on every OS, and
 // Windows will not run one. The installed copy must be runnable, and the plugin
 // must keep the name it was given.
@@ -209,16 +195,21 @@ func TestLocal_InstalledBinaryIsRunnable(t *testing.T) {
 	if _, err := exec.LookPath(filepath.Join(binDir, entry.BinaryPath)); err != nil {
 		t.Errorf("installed binary cannot be run: %v", err)
 	}
+	if want := manifest.DigestBytes([]byte("not a real binary")); entry.BinaryDigest != want {
+		t.Errorf("recorded digest = %q, want %q", entry.BinaryDigest, want)
+	}
 }
 
 // On Windows my-plugin and my-plugin.exe install to the same file. Only the
 // name installed last may stay: the other one's digest no longer matches.
-func TestSaveManifest_DropsOtherNameForSameFile(t *testing.T) {
+func TestInstallStoreBinary_DropsOtherNameForSameLocalFile(t *testing.T) {
 	old := manifest.Plugin{Name: "local/my-plugin.exe", Version: "local", BinaryPath: filepath.Join("local", "my-plugin.exe"), BinaryDigest: "sha256:old"}
 	other := manifest.Plugin{Name: "local/other", Version: "local", BinaryPath: filepath.Join("local", "other")}
 	binDir := setupInstalled(t, []manifest.Plugin{old, other})
 
-	if err := saveManifestInMem(binDir, "my-plugin", "my-plugin.exe", "sha256:new"); err != nil {
+	data := []byte("new binary")
+	entry := manifest.Plugin{Name: "local/my-plugin", Version: "local", BinaryPath: old.BinaryPath, BinaryDigest: manifest.DigestBytes(data)}
+	if err := installStoreBinary(t.Context(), binDir, entry, data); err != nil {
 		t.Fatal(err)
 	}
 	m, err := manifest.Load(binDir)
