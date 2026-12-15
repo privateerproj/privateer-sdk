@@ -387,46 +387,6 @@ func overlayEnvVars(vars map[string]interface{}, serviceName, svcKey string, req
 	}
 }
 
-func sanitizeVars(vars map[string]interface{}) map[string]interface{} {
-	sanitizedVars := make(map[string]interface{}, len(vars))
-	for key, value := range vars {
-		sanitizedVars[key] = sanitizeValue(key, value)
-	}
-	return sanitizedVars
-}
-
-// sanitizeValue redacts values under sensitive keys and recurses into nested
-// maps and slices, so secrets such as {github: {token: ...}} are redacted at
-// any depth instead of only at the top level of the vars map.
-func sanitizeValue(key string, value interface{}) interface{} {
-	if isSensitiveKey(key) {
-		return "REDACTED"
-	}
-	switch typed := value.(type) {
-	case map[string]interface{}:
-		return sanitizeVars(typed)
-	case []interface{}:
-		sanitized := make([]interface{}, len(typed))
-		for i, elem := range typed {
-			sanitized[i] = sanitizeValue(key, elem)
-		}
-		return sanitized
-	default:
-		return value
-	}
-}
-
-func isSensitiveKey(key string) bool {
-	sensitivePatterns := []string{"token", "auth", "password", "secret", "apikey", "api_key"}
-	lower := strings.ToLower(key)
-	for _, pattern := range sensitivePatterns {
-		if strings.Contains(lower, pattern) {
-			return true
-		}
-	}
-	return false
-}
-
 // defaultWritePath returns the default write directory, computed once per
 // process so that every config created during a run shares the same
 // timestamped log directory.
