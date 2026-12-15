@@ -25,9 +25,18 @@ func WithWriteLock(ctx context.Context, binariesPath string, edit func(*Manifest
 		ctx = context.Background()
 	}
 	lockPath := filepath.Join(binariesPath, lockFilename)
+	info, statErr := os.Stat(lockPath)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("locking plugin store %s: %w", binariesPath, statErr)
+	}
+	if info != nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("locking plugin store %s: %s is not a regular file", binariesPath, lockPath)
+	}
 	// Leave the file in place. Deleting it could give two waiting processes
 	// locks on different files while each thinks it owns the same store.
-	lock := flock.New(lockPath, flock.SetFlag(os.O_CREATE|os.O_RDWR))
+	// Use flock's platform defaults so a shared store can reuse a readable
+	// lock file even when its current writer cannot write to the file itself.
+	lock := flock.New(lockPath, flock.SetPermissions(0o644))
 	locked, err := lock.TryLockContext(ctx, lockRetry)
 	if err != nil {
 		return fmt.Errorf("locking plugin store %s: %w", binariesPath, err)

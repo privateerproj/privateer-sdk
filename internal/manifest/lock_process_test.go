@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -234,4 +235,54 @@ func TestWithWriteLock_LockFailurePreservesTheStore(t *testing.T) {
 	if err != nil || got.Find("local/keep") == nil {
 		t.Fatalf("lock error changed the manifest: %v, %v", got, err)
 	}
+}
+
+func TestWithWriteLock_SharedStorePermissions(t *testing.T) {
+	t.Run("creation respects umask like the manifest", func(t *testing.T) {
+		store := t.TempDir()
+		example := filepath.Join(store, "example")
+		if err := os.WriteFile(example, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		want, err := os.Stat(example)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := WithWriteLock(t.Context(), store, func(*Manifest) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.Stat(filepath.Join(store, lockFilename))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Mode().Perm() != want.Mode().Perm() {
+			t.Errorf("lock mode = %04o, want %04o", got.Mode().Perm(), want.Mode().Perm())
+		}
+	})
+
+	t.Run("writer can reuse an existing read-only lock file", func(t *testing.T) {
+		switch runtime.GOOS {
+		case "aix", "solaris", "illumos":
+			t.Skip("flock's platform defaults require a writable handle here")
+		}
+		store := t.TempDir()
+		lockPath := filepath.Join(store, lockFilename)
+		if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockPath, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockPath, 0o600) })
+
+		writer := startManifestWorker(t, store, "local/shared", false)
+		writer.wait(t)
+		m, err := Load(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.FindVersion("local/shared", "1.0.0") == nil {
+			t.Errorf("writer did not save its entry: %+v", m.Plugins)
+		}
+	})
 }

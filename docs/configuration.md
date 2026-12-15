@@ -30,6 +30,8 @@ Install and uninstall commands that share a `binaries-path` take turns updating
 the manifest and its binaries. Privateer keeps a `.plugins.lock` file in that
 directory for these updates. The operating system releases the lock when the
 writer exits. An install or uninstall waiting for the lock can be cancelled.
+Install and uninstall stop if the filesystem cannot provide the required file
+lock, which can happen on some NFS mounts.
 
 Example `config.yml`:
 
