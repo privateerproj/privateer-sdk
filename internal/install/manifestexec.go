@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +17,14 @@ import (
 // manifestExecTimeout bounds running the plugin's publish-manifest subcommand.
 // It is the user's own freshly-built binary, so this only guards against a
 // hung process, not a hostile one.
-const manifestExecTimeout = 30 * time.Second
+var manifestExecTimeout = 30 * time.Second
+
+// manifestWaitDelay bounds how long runManifest keeps reading the plugin's
+// output after the plugin itself has exited or been killed. A plugin that
+// starts a helper process leaves it holding the plugin's stdout and stderr, so
+// without a bound the read does not end until that helper does, whatever the
+// timeout above says.
+var manifestWaitDelay = 2 * time.Second
 
 // RunPublishManifest runs the plugin binary's publish-manifest subcommand and
 // decodes its JSON stdout. Only ever run on the user's own build (publish, or
@@ -49,7 +57,11 @@ func runManifest(ctx context.Context, hostBinaryPath string, flags ...string) (p
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	cmd.WaitDelay = manifestWaitDelay
+	// A plugin that exits 0 but leaves a helper holding its output makes Run
+	// report ErrWaitDelay once the delay passes. Everything it printed before
+	// exiting is already in stdout, so that is not a failure.
+	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		if detail := strings.TrimSpace(stderr.String()); detail != "" {
 			return zero, fmt.Errorf("%s %s: %w: %s", filepath.Base(hostBinaryPath), pluginkit.PublishManifestCommand, err, detail)
 		}

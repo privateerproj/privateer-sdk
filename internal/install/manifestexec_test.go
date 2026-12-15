@@ -8,7 +8,54 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
+
+// shortenManifestBounds makes a hung stub plugin fail the test in milliseconds
+// rather than half a minute, and puts the real bounds back afterwards.
+func shortenManifestBounds(t *testing.T, timeout, waitDelay time.Duration) {
+	t.Helper()
+	oldTimeout, oldDelay := manifestExecTimeout, manifestWaitDelay
+	manifestExecTimeout, manifestWaitDelay = timeout, waitDelay
+	t.Cleanup(func() { manifestExecTimeout, manifestWaitDelay = oldTimeout, oldDelay })
+}
+
+const stubManifest = `{"coordinate":"acme/p","license":"MIT","catalogs":["acme/cat@v2"],"evaluates":[]}`
+
+// A plugin that starts a helper keeps that helper holding its stdout. Reading
+// the plugin's output must end when the plugin does, not when the helper does.
+func TestRunPublishManifest_DoesNotWaitForDescendants(t *testing.T) {
+	shortenManifestBounds(t, 10*time.Second, 100*time.Millisecond)
+	plugin := stubPlugin(t, "sleep 3 &\necho '"+stubManifest+"'\n")
+
+	start := time.Now()
+	m, err := RunPublishManifest(context.Background(), plugin)
+	if err != nil {
+		t.Fatalf("got %v, want the manifest the plugin printed before exiting", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("took %v: waited for the helper process instead of the plugin", elapsed)
+	}
+	if m.Coordinate != "acme/p" || !slices.Equal(m.Catalogs, []string{"acme/cat@v2"}) {
+		t.Errorf("got %+v, want the printed manifest", m)
+	}
+}
+
+// The same helper must not turn a plugin's failure into a wait either: the
+// error still names the exit status and what the plugin said.
+func TestRunPublishManifest_FailureDoesNotWaitForDescendants(t *testing.T) {
+	shortenManifestBounds(t, 10*time.Second, 100*time.Millisecond)
+	plugin := stubPlugin(t, "sleep 3 &\necho 'no Publisher' >&2\nexit 3\n")
+
+	start := time.Now()
+	_, err := RunPublishManifest(context.Background(), plugin)
+	if err == nil || !strings.Contains(err.Error(), "no Publisher") {
+		t.Fatalf("got %v, want an error carrying the plugin's message", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("took %v: waited for the helper process", elapsed)
+	}
+}
 
 // stubPlugin writes a shell script standing in for a plugin binary.
 func stubPlugin(t *testing.T, script string) string {
