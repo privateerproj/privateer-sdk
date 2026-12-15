@@ -36,8 +36,8 @@ type EvaluationSuite struct {
 	steps         map[string][]gemara.AssessmentStep // steps is a map of control IDs to their assessment steps
 	invalid       map[string]string                  // invalid maps requirement IDs the catalog leaves unjudgeable to the reason
 
-	importedFrom     map[string]string                 // importedFrom maps an imported control ID to the reference ID of its source catalog
-	importedCatalogs map[string]*gemara.ControlCatalog // importedCatalogs maps those reference IDs to the catalogs, for mapping-references
+	importedFrom     map[string]string          // importedFrom maps an imported control ID to the reference ID of its source catalog
+	importedCatalogs map[string]importedCatalog // importedCatalogs maps those reference IDs to the catalogs, for mapping-references
 
 	evalSuccesses int // successes is the number of successful evaluations
 	evalFailures  int // failures is the number of failed evaluations
@@ -53,6 +53,13 @@ type EvaluationSuite struct {
 
 // AddChangeManager sets up the change manager for the evaluation suite. It
 // attaches and permits it only when the run sets invasive.
+func (e *EvaluationSuite) AddChangeManager(cm *ChangeManager) {
+	if e.config.Invasive && cm != nil {
+		e.changeManager = cm
+		e.changeManager.permit()
+	}
+}
+
 // referenceId returns the catalog a control belongs to: the catalog it was
 // imported from, or else the suite's own catalog.
 func (e *EvaluationSuite) referenceId(controlId string) string {
@@ -60,13 +67,6 @@ func (e *EvaluationSuite) referenceId(controlId string) string {
 		return ref
 	}
 	return e.CatalogId
-}
-
-func (e *EvaluationSuite) AddChangeManager(cm *ChangeManager) {
-	if e.config.Invasive && cm != nil {
-		e.changeManager = cm
-		e.changeManager.permit()
-	}
 }
 
 // Evaluate executes a list of EvaluationLog provided by a Plugin and customized by user config.

@@ -543,7 +543,7 @@ func BenchmarkGetImportedControls(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = getImportedControls(primary, refs)
+		_ = getImportedControls(primary, refs)
 	}
 }
 

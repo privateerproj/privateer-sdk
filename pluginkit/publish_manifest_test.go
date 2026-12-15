@@ -489,26 +489,117 @@ func TestImportedControlsReferenceTheirSourceCatalog(t *testing.T) {
 	}
 }
 
-// TestImportOrigins_OwnControlWins checks that a control id the importing
-// catalog defines itself is never attributed to an imported catalog.
-func TestImportOrigins_OwnControlWins(t *testing.T) {
+// TestImportedControls_OwnControlWins checks a control id the importing catalog
+// also defines: it is evaluated once, as the importing catalog's own control,
+// with that catalog's requirements and reference-id.
+func TestImportedControls_OwnControlWins(t *testing.T) {
 	primary := &gemara.ControlCatalog{
-		Metadata: gemara.Metadata{Id: "primary"},
-		Controls: []gemara.Control{{Id: "X-1"}},
+		Metadata: gemara.Metadata{Id: "primary", Version: "1.0"},
+		Controls: []gemara.Control{{Id: "X-1", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "X-1.OWN"}}}},
 		Imports: []gemara.MultiEntryMapping{{
 			ReferenceId: "imported",
 			Entries:     []gemara.ArtifactMapping{{ReferenceId: "X-1"}, {ReferenceId: "I-1"}},
 		}},
 	}
 	imported := &gemara.ControlCatalog{
+		Metadata: gemara.Metadata{Id: "imported", Version: "2.0"},
+		Controls: []gemara.Control{
+			{Id: "X-1", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "X-1.IMPORTED"}}},
+			{Id: "I-1", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "I-1.T01"}}},
+		},
+	}
+	orch := &EvaluationOrchestrator{referenceCatalogs: map[string]*gemara.ControlCatalog{"primary": primary, "imported": imported}}
+	orch.config = setBasicConfig()
+	steps := map[string][]gemara.AssessmentStep{"X-1.OWN": {step_Pass}, "X-1.IMPORTED": {step_Pass}, "I-1.T01": {step_Pass}}
+	if err := orch.AddEvaluationSuite("primary", nil, steps); err != nil {
+		t.Fatalf("AddEvaluationSuite: %v", err)
+	}
+	suite := orch.possibleSuites[0]
+	orch.resolveImports(suite)
+
+	evalLog, err := suite.setupEvalLog(steps)
+	if err != nil {
+		t.Fatalf("setupEvalLog: %v", err)
+	}
+	var x1 []*gemara.ControlEvaluation
+	for _, evaluation := range evalLog.Evaluations {
+		if evaluation.Control.EntryId == "X-1" {
+			x1 = append(x1, evaluation)
+		}
+	}
+	if len(x1) != 1 {
+		t.Fatalf("X-1 evaluated %d times, want once", len(x1))
+	}
+	if x1[0].Control.ReferenceId != "primary" {
+		t.Errorf("X-1 reference-id = %q, want primary", x1[0].Control.ReferenceId)
+	}
+	if len(x1[0].AssessmentLogs) != 1 || x1[0].AssessmentLogs[0].Requirement.EntryId != "X-1.OWN" {
+		t.Errorf("X-1 should carry only its own requirement, got %+v", x1[0].AssessmentLogs)
+	}
+}
+
+// TestGetImportedControls_FirstImportWins checks that a control id imported
+// from two catalogs is taken once, from the first import, and that its
+// recorded source matches the copy that is kept.
+func TestGetImportedControls_FirstImportWins(t *testing.T) {
+	primary := &gemara.ControlCatalog{
+		Metadata: gemara.Metadata{Id: "primary"},
+		Imports: []gemara.MultiEntryMapping{
+			{ReferenceId: "first", Entries: []gemara.ArtifactMapping{{ReferenceId: "D-1"}}},
+			{ReferenceId: "second", Entries: []gemara.ArtifactMapping{{ReferenceId: "D-1"}}},
+		},
+	}
+	first := &gemara.ControlCatalog{Metadata: gemara.Metadata{Id: "first"}, Controls: []gemara.Control{{Id: "D-1", Title: "from first"}}}
+	second := &gemara.ControlCatalog{Metadata: gemara.Metadata{Id: "second"}, Controls: []gemara.Control{{Id: "D-1", Title: "from second"}}}
+
+	got := getImportedControls(primary, map[string]*gemara.ControlCatalog{"first": first, "second": second})
+
+	if len(got.controls) != 1 || got.controls[0].Title != "from first" {
+		t.Errorf("controls = %+v, want only the copy from first", got.controls)
+	}
+	if got.from["D-1"] != "first" {
+		t.Errorf("D-1 source = %q, want first", got.from["D-1"])
+	}
+	if _, ok := got.catalogs["second"]; ok {
+		t.Errorf("second contributed no control, so it should not be a mapping-reference")
+	}
+	if !reflect.DeepEqual(got.duplicates, []string{"D-1"}) {
+		t.Errorf("duplicates = %v, want [D-1]", got.duplicates)
+	}
+}
+
+// TestImportedGrcStoreCatalog_VersionFromCoordinate checks that the version
+// fallback from #489 also covers an imported grc.store catalog whose metadata
+// has no version: it is stored under its coordinate, and the reference takes
+// the version from there while keeping the id the log entries use.
+func TestImportedGrcStoreCatalog_VersionFromCoordinate(t *testing.T) {
+	primary := &gemara.ControlCatalog{
+		Metadata: gemara.Metadata{Id: "primary", Version: "1.0"},
+		Controls: []gemara.Control{{Id: "P-1", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "P-1.T01"}}}},
+		Imports:  []gemara.MultiEntryMapping{{ReferenceId: "imported", Entries: []gemara.ArtifactMapping{{ReferenceId: "I-1"}}}},
+	}
+	imported := &gemara.ControlCatalog{
 		Metadata: gemara.Metadata{Id: "imported"},
-		Controls: []gemara.Control{{Id: "X-1"}, {Id: "I-1"}},
+		Controls: []gemara.Control{{Id: "I-1", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "I-1.T01"}}}},
 	}
-	from, catalogs := importOrigins(primary, map[string]*gemara.ControlCatalog{"imported": imported})
-	if want := map[string]string{"I-1": "imported"}; !reflect.DeepEqual(from, want) {
-		t.Errorf("importedFrom = %v, want %v", from, want)
+	orch := &EvaluationOrchestrator{referenceCatalogs: map[string]*gemara.ControlCatalog{
+		"primary":              primary,
+		"acme/imported@v2.1.0": imported,
+	}}
+	orch.config = setBasicConfig()
+	steps := map[string][]gemara.AssessmentStep{"P-1.T01": {step_Pass}, "I-1.T01": {step_Pass}}
+	if err := orch.AddEvaluationSuite("primary", nil, steps); err != nil {
+		t.Fatalf("AddEvaluationSuite: %v", err)
 	}
-	if catalogs["imported"] != imported || len(catalogs) != 1 {
-		t.Errorf("importedCatalogs = %v, want only the imported catalog", catalogs)
+	suite := orch.possibleSuites[0]
+	orch.resolveImports(suite)
+	orch.stampEvaluationLog(suite)
+
+	want := []gemara.MappingReference{
+		{Id: "primary", Title: "primary", Version: "1.0"},
+		{Id: "imported", Title: "imported", Version: "v2.1.0"},
+	}
+	if got := suite.EvaluationLog.Metadata.MappingReferences; !reflect.DeepEqual(got, want) {
+		t.Errorf("mapping-references = %+v, want %+v", got, want)
 	}
 }
