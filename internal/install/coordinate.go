@@ -10,6 +10,12 @@ import (
 // path-component-valid shape.
 var validNameSegmentRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
 
+// validVersionRegex bounds a version pin to what a release version can be: it
+// starts with a letter or digit and holds only letters, digits and . _ + -, so
+// semver (build metadata included), calendar versions and tags like "next" pass,
+// and anything with a path separator, another @ or a leading dot does not.
+var validVersionRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$`)
+
 // parseCoordinate splits a "<namespace>/<plugin_id>[@<version>]" argument.
 // grc.store has no default namespace, so a bare name (no '/') is an error
 func parseCoordinate(arg string) (namespace, pluginId, version string, err error) {
@@ -28,6 +34,10 @@ func parseCoordinate(arg string) (namespace, pluginId, version string, err error
 		return
 	}
 	version = normalizeVersion(ver)
+	if version != "" && !validVersionRegex.MatchString(version) {
+		err = fmt.Errorf("invalid version %q in %q — a version is letters, digits and . _ + -, for example 1.4.0", ver, arg)
+		return
+	}
 
 	namespace, pluginId, ok := strings.Cut(coord, "/")
 	if !ok {
