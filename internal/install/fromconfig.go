@@ -48,6 +48,10 @@ func (e *configUnreadableError) Unwrap() []error {
 // parallel pulls.
 const maxConcurrentInstalls = 4
 
+// installFromStore installs one grc.store coordinate. It is FromStore; tests
+// replace it so FromConfig's scheduling can be checked without a hub.
+var installFromStore = FromStore
+
 // FromConfig installs every plugin referenced by the active config that is not
 // already present in the local manifest. A non-empty target scopes that to the
 // single named service: other services' plugins are neither resolved nor
@@ -93,7 +97,7 @@ func FromConfig(ctx context.Context, w io.Writer, target string) error {
 	g.SetLimit(maxConcurrentInstalls)
 	for i, arg := range args {
 		g.Go(func() error {
-			err := FromStore(ctx, &bufs[i], arg)
+			err := installFromStore(ctx, &bufs[i], arg)
 			flushMu.Lock()
 			_, _ = io.Copy(w, &bufs[i])
 			flushMu.Unlock()

@@ -1,12 +1,17 @@
 package install
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/spf13/viper"
 
@@ -123,5 +128,97 @@ func TestMissingFromConfig_TargetScoping(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// stubInstaller replaces installFromStore for one test and records what
+// FromConfig asked it to install.
+type stubInstaller struct {
+	mu      sync.Mutex
+	started []string
+	running int
+	peak    int
+	fn      func(ctx context.Context, w io.Writer, arg string) error
+}
+
+func useStubInstaller(t *testing.T, fn func(ctx context.Context, w io.Writer, arg string) error) *stubInstaller {
+	t.Helper()
+	s := &stubInstaller{fn: fn}
+	old := installFromStore
+	installFromStore = func(ctx context.Context, w io.Writer, arg string) error {
+		s.mu.Lock()
+		s.started = append(s.started, arg)
+		s.running++
+		s.peak = max(s.peak, s.running)
+		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			s.running--
+			s.mu.Unlock()
+		}()
+		return s.fn(ctx, w, arg)
+	}
+	t.Cleanup(func() { installFromStore = old })
+	return s
+}
+
+func (s *stubInstaller) calls() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.started)
+}
+
+// configureServicesWithPlugins sets n services, each requesting its own plugin,
+// with nothing installed.
+func configureServicesWithPlugins(t *testing.T, n int) []string {
+	t.Helper()
+	viper.Reset()
+	configload.Record(nil)
+	t.Cleanup(viper.Reset)
+	viper.Set("binaries-path", t.TempDir())
+	services := map[string]interface{}{}
+	var plugins []string
+	for i := 0; i < n; i++ {
+		plugin := fmt.Sprintf("acme/p%02d", i)
+		services[fmt.Sprintf("svc-%02d", i)] = map[string]interface{}{"plugin": plugin}
+		plugins = append(plugins, plugin)
+	}
+	viper.Set("services", services)
+	return plugins
+}
+
+func TestFromConfig_InstallsEveryMissingPluginAndKeepsEachOnesOutputTogether(t *testing.T) {
+	plugins := configureServicesWithPlugins(t, 3)
+	useStubInstaller(t, func(_ context.Context, w io.Writer, arg string) error {
+		for i := 0; i < 20; i++ {
+			_, _ = fmt.Fprintf(w, "%s line %d\n", arg, i)
+			time.Sleep(time.Millisecond)
+		}
+		return nil
+	})
+
+	var out bytes.Buffer
+	if err := FromConfig(context.Background(), &out, ""); err != nil {
+		t.Fatalf("FromConfig() = %v, want nil", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 60 {
+		t.Fatalf("got %d lines, want 60", len(lines))
+	}
+	// Each plugin's 20 lines are one block: a plugin's name changes at most
+	// twice in the whole output (three blocks), never back to an earlier one.
+	var seen []string
+	for _, line := range lines {
+		name := strings.Fields(line)[0]
+		if len(seen) == 0 || seen[len(seen)-1] != name {
+			seen = append(seen, name)
+		}
+	}
+	sort.Strings(plugins)
+	sorted := slices.Clone(seen)
+	sort.Strings(sorted)
+	if !slices.Equal(sorted, plugins) {
+		t.Errorf("blocks %v interleave: want exactly one block per plugin %v", seen, plugins)
 	}
 }
