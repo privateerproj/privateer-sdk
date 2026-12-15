@@ -162,6 +162,11 @@ interrupt, so there a running plugin finishes its run too.
 A harness that cannot wait can kill every plugin with
 `hcplugin.CleanupClients`, but a killed plugin reverts nothing.
 
+The `benchmark` command stops the same way when its command's context is
+done: it starts no plugin run, or interrupts the running plugin and waits for
+it, then exits `2` (Aborted) without a report, since an interrupted run has
+no complete timings.
+
 ## Publishing from CI
 
 `pvtr publish` needs two independent tokens:
