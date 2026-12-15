@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"text/template"
 
@@ -42,6 +41,9 @@ func planScaffold(templatesDir string, catalog *gemara.ControlCatalog) ([]scaffo
 				return filepath.SkipDir
 			}
 			return nil
+		}
+		if entry.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("template input %s is a symbolic link", path)
 		}
 		rel, err := filepath.Rel(templatesDir, path)
 		if err != nil {
@@ -84,11 +86,9 @@ func checkScaffoldPaths(files []scaffoldFile) error {
 }
 
 func scaffoldPathKey(path string) string {
-	path = filepath.Clean(path)
-	if runtime.GOOS == "windows" {
-		return strings.ToLower(path)
-	}
-	return path
+	// Generated scaffolds can be used on case-insensitive volumes regardless
+	// of the platform that created them.
+	return strings.ToLower(filepath.Clean(path))
 }
 
 func renderScaffoldFile(file *scaffoldFile, data CatalogData) error {
@@ -191,20 +191,58 @@ func checkScaffoldDir(path string) error {
 	return nil
 }
 
-// writeScaffoldFile uses a sibling temporary file so a write failure cannot
-// truncate the destination. Creating it inside a private temporary directory
-// lets OpenFile apply the umask to new files and keeps the rename on one volume.
-func writeScaffoldFile(root string, file scaffoldFile) error {
+type stagedScaffoldFile struct {
+	name string
+	temp string
+	dest string
+}
+
+type stagedScaffold struct {
+	files       []stagedScaffoldFile
+	stageDirs   map[string]string
+	createdDirs []string
+}
+
+func writeScaffold(root string, files []scaffoldFile) error {
+	staged, err := stageScaffold(root, files)
+	if err != nil {
+		return err
+	}
+	defer staged.cleanup()
+	return staged.publish()
+}
+
+// stageScaffold writes every file before any rename into a final path. A
+// staging failure leaves destination files untouched.
+func stageScaffold(root string, files []scaffoldFile) (*stagedScaffold, error) {
+	staged := &stagedScaffold{stageDirs: make(map[string]string)}
+	for _, file := range files {
+		if err := staged.add(root, file); err != nil {
+			staged.cleanup()
+			return nil, err
+		}
+	}
+	return staged, nil
+}
+
+// utils.WriteFileAtomic writes and publishes in one call and sets an exact
+// mode. Here all writes must finish before publication begins. OpenFile in a
+// private staging directory also applies the caller's umask to new files.
+func (s *stagedScaffold) add(root string, file scaffoldFile) error {
 	dest := filepath.Join(root, file.name)
 	dir := filepath.Dir(dest)
-	if err := os.MkdirAll(dir, utils.DirPermissions); err != nil {
-		return fmt.Errorf("creating output directory for %s: %w", dest, err)
+	stage := s.stageDirs[dir]
+	if stage == "" {
+		if err := s.ensureDir(dir); err != nil {
+			return fmt.Errorf("creating output directory for %s: %w", dest, err)
+		}
+		var err error
+		stage, err = os.MkdirTemp(dir, ".pvtr-generate-")
+		if err != nil {
+			return fmt.Errorf("staging output file %s: %w", dest, err)
+		}
+		s.stageDirs[dir] = stage
 	}
-	stage, err := os.MkdirTemp(dir, ".pvtr-generate-")
-	if err != nil {
-		return fmt.Errorf("staging output file %s: %w", dest, err)
-	}
-	defer func() { _ = os.RemoveAll(stage) }()
 	tmp := filepath.Join(stage, filepath.Base(dest))
 	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, file.mode)
 	if err != nil {
@@ -216,10 +254,60 @@ func writeScaffoldFile(root string, file scaffoldFile) error {
 		modeErr = out.Chmod(file.mode)
 	}
 	if err := errors.Join(writeErr, modeErr, out.Close()); err != nil {
-		return fmt.Errorf("writing output file %s: %w", dest, err)
+		return fmt.Errorf("writing staged output file %s: %w", dest, err)
 	}
-	if err := os.Rename(tmp, dest); err != nil {
-		return fmt.Errorf("publishing output file %s: %w", dest, err)
+	s.files = append(s.files, stagedScaffoldFile{name: file.name, temp: tmp, dest: dest})
+	return nil
+}
+
+func (s *stagedScaffold) ensureDir(dir string) error {
+	info, err := os.Stat(dir)
+	if err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("%s must be a directory", dir)
+		}
+		return nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	parent := filepath.Dir(dir)
+	if parent == dir {
+		return err
+	}
+	if err := s.ensureDir(parent); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, utils.DirPermissions); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			info, statErr := os.Stat(dir)
+			if statErr == nil && info.IsDir() {
+				return nil
+			}
+		}
+		return err
+	}
+	s.createdDirs = append(s.createdDirs, dir)
+	return nil
+}
+
+func (s *stagedScaffold) publish() error {
+	published := make([]string, 0, len(s.files))
+	for _, file := range s.files {
+		if err := os.Rename(file.temp, file.dest); err != nil {
+			return fmt.Errorf("publishing output file %s (files already published: %q): %w", file.dest, published, err)
+		}
+		published = append(published, file.name)
 	}
 	return nil
+}
+
+func (s *stagedScaffold) cleanup() {
+	for _, dir := range s.stageDirs {
+		_ = os.RemoveAll(dir)
+	}
+	// Remove only directories this attempt created and left empty.
+	for i := len(s.createdDirs) - 1; i >= 0; i-- {
+		_ = os.Remove(s.createdDirs[i])
+	}
 }

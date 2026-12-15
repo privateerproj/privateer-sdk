@@ -63,7 +63,7 @@ func TestRenderStaticScaffoldFile(t *testing.T) {
 			if err := renderScaffoldFile(&file, data); err != nil {
 				t.Fatal(err)
 			}
-			if err := writeScaffoldFile(outDir, file); err != nil {
+			if err := writeScaffold(outDir, []scaffoldFile{file}); err != nil {
 				t.Fatal(err)
 			}
 
@@ -96,7 +96,7 @@ func TestStaticScaffoldFilePreservesMode(t *testing.T) {
 	if err := renderScaffoldFile(&file, data); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeScaffoldFile(outDir, file); err != nil {
+	if err := writeScaffold(outDir, []scaffoldFile{file}); err != nil {
 		t.Fatal(err)
 	}
 

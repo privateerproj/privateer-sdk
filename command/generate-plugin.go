@@ -108,11 +108,9 @@ func generatePlugin(logger hclog.Logger, cfg PluginConfig) (exitCode int) {
 		logger.Error(err.Error())
 		return InternalError
 	}
-	for _, file := range files {
-		if err := writeScaffoldFile(cfg.OutputDir, file); err != nil {
-			logger.Error(err.Error())
-			return InternalError
-		}
+	if err := writeScaffold(cfg.OutputDir, files); err != nil {
+		logger.Error(err.Error())
+		return InternalError
 	}
 
 	if err := updateGeneratedPluginDependencies(cfg.OutputDir, logger); err != nil {

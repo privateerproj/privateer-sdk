@@ -2,6 +2,7 @@ package command
 
 import (
 	"bytes"
+	"errors"
 	"io/fs"
 	"maps"
 	"os"
@@ -39,6 +40,12 @@ func TestGeneratePlugin_RejectsIncompleteScaffoldBeforeWriting(t *testing.T) {
 			wantLog:   []string{"main.go", "main.go.tmpl", "conflict"},
 		},
 		{
+			name: "static and template output differ only by case", wantCode: TestFail,
+			templates: map[string]string{"Main.go": "static", "main.go.tmpl": "rendered"},
+			existing:  map[string]string{"main.go": "working scanner"},
+			wantLog:   []string{"Main.go", "main.go.tmpl", "conflict"},
+		},
+		{
 			name: "template output would replace a directory used by another file", wantCode: TestFail,
 			templates: map[string]string{"src.tmpl": "file", "src/data.go.tmpl": "package data"},
 			wantLog:   []string{"src.tmpl", "data.go.tmpl", "conflict"},
@@ -48,6 +55,16 @@ func TestGeneratePlugin_RejectsIncompleteScaffoldBeforeWriting(t *testing.T) {
 			templates: map[string]string{catalogPath + ".tmpl": "template catalog"},
 			existing:  map[string]string{catalogPath: "working catalog"},
 			wantLog:   []string{"catalog_TEST_1_0_0.yaml.tmpl", "catalog_TEST_1_0_0.yaml", "conflict"},
+		},
+		{
+			name: "catalog and template output differ only by case", wantCode: TestFail,
+			templates: map[string]string{"data/catalogs/catalog_test_1_0_0.yaml.tmpl": "template catalog"},
+			wantLog:   []string{"catalog_test_1_0_0.yaml.tmpl", "catalog_TEST_1_0_0.yaml", "conflict"},
+		},
+		{
+			name: "output parent and file differ only by case", wantCode: TestFail,
+			templates: map[string]string{"Src.tmpl": "file", "src/data.go.tmpl": "package data"},
+			wantLog:   []string{"Src.tmpl", "data.go.tmpl", "conflict"},
 		},
 		{
 			name: "template has no output filename", wantCode: TestFail,
@@ -89,6 +106,186 @@ func TestGeneratePlugin_RejectsIncompleteScaffoldBeforeWriting(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestGeneratePlugin_RegeneratesFileWithExistingMode(t *testing.T) {
+	cfg := scaffoldFixture(t, map[string]string{"main.go.tmpl": "package main\n// {{.ServiceName}}\n"})
+	writeScaffoldFixtures(t, cfg.OutputDir, map[string]string{"main.go": "old", "notes.txt": "keep"})
+	path := filepath.Join(cfg.OutputDir, "main.go")
+	setScaffoldMode(t, path, 0o700)
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := generatePlugin(hclog.NewNullLogger(), cfg); code != TestPass {
+		t.Fatalf("generation exit code = %d", code)
+	}
+	after, err := os.Stat(path)
+	if err != nil || after.Mode().Perm() != before.Mode().Perm() {
+		t.Errorf("mode changed after regeneration: before %v, after %v (%v)", before, after, err)
+	}
+	files := snapshotScaffold(t, cfg.OutputDir)
+	if files["main.go"] != "package main\n// test-svc\n" || files["notes.txt"] != "keep" {
+		t.Errorf("unexpected scaffold contents: %v", files)
+	}
+	assertNoScaffoldStaging(t, cfg.OutputDir)
+}
+
+func TestGeneratePlugin_RefusesSourceAndDestinationLinks(t *testing.T) {
+	for _, linkIn := range []string{"source", "destination"} {
+		t.Run(linkIn, func(t *testing.T) {
+			cfg := scaffoldFixture(t, map[string]string{"a.go.tmpl": "valid", "z.go.tmpl": "new"})
+			var link string
+			wantCode := InternalError
+			wantLog := "regular file"
+			if linkIn == "source" {
+				link = filepath.Join(cfg.TemplatesDir, "z-link.tmpl")
+				wantLog = "symbolic link"
+			} else {
+				writeScaffoldFixtures(t, cfg.OutputDir, map[string]string{"a.go": "old"})
+				link = filepath.Join(cfg.OutputDir, "z.go")
+			}
+			target := filepath.Join(t.TempDir(), "target.txt")
+			if err := os.WriteFile(target, []byte("original"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Skipf("creating symlink: %v", err)
+			}
+			assertScaffoldFailure(t, cfg, wantCode, wantLog)
+			if got, err := os.Readlink(link); err != nil || got != target {
+				t.Errorf("link changed: %q (%v)", got, err)
+			}
+			if got, err := os.ReadFile(target); err != nil || string(got) != "original" {
+				t.Errorf("link target changed: %q (%v)", got, err)
+			}
+			if linkIn == "destination" {
+				if files := snapshotScaffold(t, cfg.OutputDir); !maps.Equal(files, map[string]string{"a.go": "old", "z.go": "original"}) {
+					t.Errorf("scaffold changed: %v", files)
+				}
+				assertNoScaffoldStaging(t, cfg.OutputDir)
+			} else if _, err := os.Stat(cfg.OutputDir); !os.IsNotExist(err) {
+				t.Errorf("generator with a symlinked input created output: %v", err)
+			}
+		})
+	}
+}
+
+func TestGeneratePlugin_ReadOnlyPathsLeaveOutputIntact(t *testing.T) {
+	for _, readOnly := range []string{"file", "directory"} {
+		t.Run(readOnly, func(t *testing.T) {
+			cfg := scaffoldFixture(t, map[string]string{"a.tmpl": "new a", "z/out.tmpl": "new z"})
+			original := map[string]string{"a": "old a", "z/out": "old z"}
+			writeScaffoldFixtures(t, cfg.OutputDir, original)
+			parent := filepath.Join(cfg.OutputDir, "z")
+			destination := filepath.Join(parent, "out")
+			if readOnly == "file" {
+				setScaffoldMode(t, destination, 0o444)
+				f, err := os.OpenFile(destination, os.O_WRONLY, 0)
+				if err == nil {
+					_ = f.Close()
+					t.Skip("current user can open a read-only file for writing")
+				}
+				if !errors.Is(err, fs.ErrPermission) {
+					t.Fatal(err)
+				}
+				assertScaffoldFailure(t, cfg, InternalError, "checking write access")
+			} else {
+				setScaffoldMode(t, parent, 0o555)
+				tmp, err := os.MkdirTemp(parent, "probe-")
+				if err == nil {
+					_ = os.Remove(tmp)
+					t.Skip("current user can create files in a read-only directory")
+				}
+				if !errors.Is(err, fs.ErrPermission) {
+					t.Fatal(err)
+				}
+				assertScaffoldFailure(t, cfg, InternalError, "staging output file")
+			}
+			if got := snapshotScaffold(t, cfg.OutputDir); !maps.Equal(got, original) {
+				t.Errorf("scaffold changed: got %v, want %v", got, original)
+			}
+			assertNoScaffoldStaging(t, cfg.OutputDir)
+		})
+	}
+}
+
+func TestStageScaffold_CleansCreatedDirectoriesOnFailure(t *testing.T) {
+	root := t.TempDir()
+	writeScaffoldFixtures(t, root, map[string]string{"blocked": "keep"})
+	files := []scaffoldFile{
+		{name: filepath.Join("created", "nested", "first"), data: []byte("first"), mode: 0o644},
+		{name: filepath.Join("blocked", "second"), data: []byte("second"), mode: 0o644},
+	}
+	if staged, err := stageScaffold(root, files); err == nil {
+		staged.cleanup()
+		t.Fatal("expected staging to fail")
+	}
+	if _, err := os.Stat(filepath.Join(root, "created")); !os.IsNotExist(err) {
+		t.Errorf("empty directory left behind after staging failed: %v", err)
+	}
+	assertNoScaffoldStaging(t, root)
+}
+
+func TestStagedScaffold_ReportsPublishedFilesOnRenameFailure(t *testing.T) {
+	root := t.TempDir()
+	writeScaffoldFixtures(t, root, map[string]string{"a": "old a", "c": "old c"})
+	files := []scaffoldFile{
+		{name: "a", data: []byte("new a"), mode: 0o644},
+		{name: "b", data: []byte("new b"), mode: 0o644},
+		{name: "c", data: []byte("new c"), mode: 0o644},
+	}
+	staged, err := stageScaffold(root, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(staged.cleanup)
+	if err := os.Mkdir(filepath.Join(root, "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err = staged.publish()
+	if err == nil || !strings.Contains(err.Error(), `files already published: ["a"]`) {
+		t.Errorf("rename failure omitted published paths: %v", err)
+	}
+	staged.cleanup()
+	if got := snapshotScaffold(t, root); !maps.Equal(got, map[string]string{"a": "new a", "c": "old c"}) {
+		t.Errorf("unexpected files after publishing stopped: %v", got)
+	}
+	assertNoScaffoldStaging(t, root)
+}
+
+func assertScaffoldFailure(t *testing.T, cfg PluginConfig, wantCode int, wantLog string) {
+	t.Helper()
+	var log bytes.Buffer
+	logger := hclog.New(&hclog.LoggerOptions{Output: &log, Level: hclog.Error})
+	if code := generatePlugin(logger, cfg); code != wantCode || !strings.Contains(log.String(), wantLog) {
+		t.Errorf("exit code = %d, want %d and diagnostic %q\n%s", code, wantCode, wantLog, log.String())
+	}
+}
+
+func setScaffoldMode(t *testing.T, path string, mode fs.FileMode) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, info.Mode().Perm()) })
+}
+
+func assertNoScaffoldStaging(t *testing.T, root string) {
+	t.Helper()
+	err := fs.WalkDir(os.DirFS(root), ".", func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && strings.HasPrefix(entry.Name(), ".pvtr-generate-") {
+			t.Errorf("temporary staging path left behind: %s", path)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 

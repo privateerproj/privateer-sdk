@@ -42,7 +42,7 @@ See the [plugin development guide](https://privateerproj.com/developer-reference
 
 Plugin binaries created with `command.NewPluginCommands` provide a `version` command. Use `version --verbose` for build details; either form returns an error if its output cannot be written.
 
-`pvtr generate-plugin` checks that templates and the generated catalog have distinct output paths and renders all files before publishing any of them. If a template fails or an output path conflicts, the existing scaffold files are preserved.
+`pvtr generate-plugin` checks output paths for conflicts, including names that differ only by case, and stages the whole scaffold before publishing files. Rendering and staging errors leave existing scaffold files intact. If a rename fails during publication, the error lists the files already published.
 
 The SDK's `pvtr search` command exits 0 when a search completes, even if no plugins match. Hub, manifest, output write and output flush failures exit 3. Unreadable configuration and invalid flags exit 4. If the search itself fails, the command still attempts to flush and preserves the search error if flushing also fails.
 
