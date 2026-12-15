@@ -56,6 +56,25 @@ func GeneratePlugin(logger hclog.Logger) (exitCode int) {
 	if exitCode != TestPass {
 		return exitCode
 	}
+	if cfg.TemplatesDir == "" {
+		// Keep the checkout private to this invocation until it has finished
+		// rendering. A different generator can be cloning at the same time.
+		dir, err := os.MkdirTemp("", "privateer-templates-")
+		if err != nil {
+			logger.Error(fmt.Sprintf("creating temporary templates directory: %s", err))
+			return InternalError
+		}
+		defer func() {
+			if err := os.RemoveAll(dir); err != nil {
+				logger.Warn("could not remove temporary templates directory", "path", dir, "error", err)
+			}
+		}()
+		if err := setupTemplatesDir(dir, logger); err != nil {
+			logger.Error(fmt.Sprintf("error setting up templates directory: %s", err))
+			return InternalError
+		}
+		cfg.TemplatesDir = dir
+	}
 	return generatePlugin(logger, cfg)
 }
 
@@ -159,10 +178,8 @@ func updateGeneratedPluginDependencies(outputDir string, logger hclog.Logger) er
 	return nil
 }
 
-// setupTemplatingEnvironment validates and sets up the environment for plugin
-// generation. Returns the same exit codes as GeneratePlugin: BadUsage when
-// a required flag is missing, InternalError for I/O failures, TestPass when
-// the config is ready.
+// setupTemplatingEnvironment reads the generator's flags. It returns BadUsage
+// when a required flag is missing, or TestPass when the config is ready.
 func setupTemplatingEnvironment(logger hclog.Logger) (PluginConfig, int) {
 	cfg := PluginConfig{}
 
@@ -184,16 +201,7 @@ func setupTemplatingEnvironment(logger hclog.Logger) (PluginConfig, int) {
 		return cfg, BadUsage
 	}
 
-	if viper.GetString("local-templates") != "" {
-		cfg.TemplatesDir = viper.GetString("local-templates")
-	} else {
-		cfg.TemplatesDir = filepath.Join(os.TempDir(), "privateer-templates")
-		if err := setupTemplatesDir(cfg.TemplatesDir, logger); err != nil {
-			logger.Error(fmt.Sprintf("error setting up templates directory: %s", err))
-			return cfg, InternalError
-		}
-	}
-
+	cfg.TemplatesDir = viper.GetString("local-templates")
 	cfg.OutputDir = viper.GetString("output-dir")
 	logger.Trace(fmt.Sprintf("Generated plugin will be stored in this directory: %s", cfg.OutputDir))
 
@@ -201,15 +209,9 @@ func setupTemplatingEnvironment(logger hclog.Logger) (PluginConfig, int) {
 }
 
 func setupTemplatesDir(templatesDir string, logger hclog.Logger) error {
-	// Remove any old templates
-	err := os.RemoveAll(templatesDir)
-	if err != nil {
-		logger.Error("Failed to remove templates directory: %s", err)
-	}
-
 	// Pull latest templates from git
 	logger.Trace(fmt.Sprintf("Cloning templates repo to: %s", templatesDir))
-	_, err = git.PlainClone(templatesDir, false, &git.CloneOptions{
+	_, err := git.PlainClone(templatesDir, false, &git.CloneOptions{
 		URL:      "https://github.com/privateerproj/plugin-generator-templates.git",
 		Progress: os.Stdout,
 	})
