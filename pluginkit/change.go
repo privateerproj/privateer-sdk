@@ -85,9 +85,10 @@ type Change struct {
 
 // application is one successful apply of a change to its target.
 type application struct {
-	// tried is true once a revert of it has been attempted, and reverted once
+	// tried is the Change whose revert was attempted, and reverted is true once
 	// one has succeeded.
-	tried, reverted bool
+	tried    *Change
+	reverted bool
 }
 
 // allowDeprecated is logged, once per change manager, when Allow is called.
@@ -224,6 +225,10 @@ func stderrLogger() hclog.Logger {
 
 // Revert reverts a specific change by name, including any earlier change of
 // that name that AddChange replaced after it was applied, the latest first.
+//
+// A revert that failed can be tried again by clearing the change's Error and
+// calling Revert or RevertAll. Only the Change whose revert failed can retry: a
+// copy of it, even one added back with its Error cleared, is left as it is.
 func (cm *ChangeManager) Revert(changeName string) {
 	cm.revert(cm.Changes[changeName])
 	for i := len(cm.applied) - 1; i >= 0; i-- {
@@ -309,12 +314,18 @@ func (c *Change) revert(data interface{}) {
 		return
 	}
 	if c.application != nil {
-		if c.application.tried {
-			// A copy of this change already tried. Its outcome stands.
+		if c.application.tried == c && c.Error != nil {
+			// One Revert call reaches a change twice. Leave the error from the
+			// failed attempt as the plugin's RevertFunc returned it.
+			return
+		}
+		if c.application.tried != nil && c.application.tried != c {
+			// A copy of this change already tried. Its outcome stands. The
+			// change that tried can try again, once its Error is cleared.
 			c.Reverted = c.application.reverted
 			return
 		}
-		c.application.tried = true
+		c.application.tried = c
 	}
 	err := c.precheck()
 	if err != nil {
