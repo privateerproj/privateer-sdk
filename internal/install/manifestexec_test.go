@@ -247,3 +247,72 @@ echo '`+stubManifest+`'
 		t.Errorf("plugin was run as %q, want %q", calls, want)
 	}
 }
+
+// A plugin that prints without end is stopped at the size limit, not left to
+// fill memory until the timeout.
+func TestRunPublishManifest_StopsEndlessOutput(t *testing.T) {
+	shortenManifestBounds(t, 30*time.Second, 100*time.Millisecond)
+	plugin := stubPlugin(t, "exec yes '{\"coordinate\":\"acme/p\"}'\n")
+
+	start := time.Now()
+	_, err := RunPublishManifest(context.Background(), plugin)
+	if !errors.Is(err, errManifestTooLarge) {
+		t.Fatalf("got %v, want errManifestTooLarge", err)
+	}
+	if !strings.Contains(err.Error(), "4194304 bytes") {
+		t.Errorf("error %q does not state the limit", err)
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("took %v: the plugin ran on after the limit", elapsed)
+	}
+}
+
+// What a failing plugin said last is the reason it failed; what it said first
+// is usually noise. Only the end of a long stderr goes into the error.
+func TestRunPublishManifest_ErrorKeepsTheEndOfStderr(t *testing.T) {
+	plugin := stubPlugin(t, "yes 'filler line that is not the reason' | head -n 20000 >&2\necho 'the actual reason' >&2\nexit 3\n")
+
+	_, err := RunPublishManifest(context.Background(), plugin)
+	if err == nil || !strings.Contains(err.Error(), "the actual reason") {
+		t.Fatalf("got %v, want an error ending with the plugin's last words", err)
+	}
+	if !strings.Contains(err.Error(), ": ...") {
+		t.Errorf("error %q does not show that the start of stderr was dropped", err)
+	}
+	if len(err.Error()) > maxManifestDetail+200 {
+		t.Errorf("error is %d bytes, want the detail capped near %d", len(err.Error()), maxManifestDetail)
+	}
+}
+
+func TestRunPublishManifest_ShortStderrIsKeptWhole(t *testing.T) {
+	plugin := stubPlugin(t, "echo 'plugin declares no grc.store Publisher' >&2\nexit 3\n")
+
+	_, err := RunPublishManifest(context.Background(), plugin)
+	if err == nil || !strings.HasSuffix(err.Error(), ": plugin declares no grc.store Publisher") {
+		t.Fatalf("got %v, want the whole message after the exit status", err)
+	}
+}
+
+func TestRunPublishManifest_RejectsOutputThatIsNotJSON(t *testing.T) {
+	plugin := stubPlugin(t, "echo 'hello'\n")
+
+	_, err := RunPublishManifest(context.Background(), plugin)
+	if err == nil || !strings.Contains(err.Error(), "decoding publish manifest JSON") {
+		t.Fatalf("got %v, want a decoding error", err)
+	}
+}
+
+func TestTailWriter(t *testing.T) {
+	w := &tailWriter{max: 5}
+	for _, chunk := range []string{"ab", "cd", "efgh"} {
+		if n, err := w.Write([]byte(chunk)); n != len(chunk) || err != nil {
+			t.Fatalf("Write(%q) = %d, %v; want all of it and no error", chunk, n, err)
+		}
+	}
+	if got := w.detail(); got != "...defgh" {
+		t.Errorf("detail() = %q, want %q", got, "...defgh")
+	}
+	if got := (&tailWriter{max: 5}).detail(); got != "" {
+		t.Errorf("detail() of nothing = %q, want empty", got)
+	}
+}

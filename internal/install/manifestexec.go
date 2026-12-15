@@ -26,6 +26,64 @@ var manifestExecTimeout = 30 * time.Second
 // timeout above says.
 var manifestWaitDelay = 2 * time.Second
 
+// maxManifestOutput caps the stdout runManifest keeps. A publish manifest is a
+// few KiB of JSON; a plugin printing without end (a debug build, a loop) would
+// otherwise fill memory until the timeout.
+const maxManifestOutput = 4 << 20
+
+// maxManifestDetail caps the stderr tail that goes into an error message.
+const maxManifestDetail = 2 << 10
+
+// errManifestTooLarge is the error cappedWriter gives once a plugin has printed
+// more than its limit.
+var errManifestTooLarge = errors.New("output exceeds the size limit")
+
+// cappedWriter keeps what is written to it up to max bytes. Past that it stops
+// the plugin by calling stop, because a plugin blocked writing to a full pipe
+// would otherwise only end at the timeout.
+type cappedWriter struct {
+	buf  bytes.Buffer
+	max  int
+	stop context.CancelFunc
+	over bool
+}
+
+func (w *cappedWriter) Write(p []byte) (int, error) {
+	if w.buf.Len()+len(p) > w.max {
+		w.over = true
+		w.stop()
+		return 0, errManifestTooLarge
+	}
+	return w.buf.Write(p)
+}
+
+// tailWriter keeps the last max bytes written to it and never fails, so a
+// chatty plugin is not blocked on stderr.
+type tailWriter struct {
+	buf       []byte
+	max       int
+	truncated bool
+}
+
+func (w *tailWriter) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	if len(w.buf) > w.max {
+		w.buf = w.buf[len(w.buf)-w.max:]
+		w.truncated = true
+	}
+	return len(p), nil
+}
+
+// detail is the captured text for an error message: trimmed, and marked when
+// the start of it was dropped.
+func (w *tailWriter) detail() string {
+	text := strings.TrimSpace(string(w.buf))
+	if w.truncated && text != "" {
+		return "..." + text
+	}
+	return text
+}
+
 // RunPublishManifest runs the plugin binary's publish-manifest subcommand and
 // decodes its JSON stdout. Only ever run on the user's own build (publish, or
 // a --local install); install never executes bytes pulled from a registry.
@@ -57,16 +115,20 @@ func runManifest(ctx context.Context, hostBinaryPath string, flags ...string) (p
 	parent := ctx
 	ctx, cancel := context.WithTimeout(parent, manifestExecTimeout)
 	defer cancel()
+	stdout := &cappedWriter{max: maxManifestOutput, stop: cancel}
+	stderr := &tailWriter{max: maxManifestDetail}
 
 	cmd := exec.CommandContext(ctx, hostBinaryPath, append([]string{pluginkit.PublishManifestCommand}, flags...)...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	cmd.WaitDelay = manifestWaitDelay
 	// A plugin that exits 0 but leaves a helper holding its output makes Run
 	// report ErrWaitDelay once the delay passes. Everything it printed before
 	// exiting is already in stdout, so that is not a failure.
 	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+		if stdout.over {
+			return zero, fmt.Errorf("%s %s: %w (%d bytes)", filepath.Base(hostBinaryPath), pluginkit.PublishManifestCommand, errManifestTooLarge, maxManifestOutput)
+		}
 		// A plugin stopped by the context reports "signal: killed", which says
 		// nothing about why. Name the timeout, or the caller's cancellation,
 		// and keep the context error so callers can tell them apart.
@@ -77,13 +139,13 @@ func runManifest(ctx context.Context, hostBinaryPath string, flags ...string) (p
 			}
 			return zero, fmt.Errorf("%s %s: %w", name, pluginkit.PublishManifestCommand, ctxErr)
 		}
-		if detail := strings.TrimSpace(stderr.String()); detail != "" {
+		if detail := stderr.detail(); detail != "" {
 			return zero, fmt.Errorf("%s %s: %w: %s", filepath.Base(hostBinaryPath), pluginkit.PublishManifestCommand, err, detail)
 		}
 		return zero, fmt.Errorf("%s %s: %w", filepath.Base(hostBinaryPath), pluginkit.PublishManifestCommand, err)
 	}
 	var m pluginkit.PublishManifest
-	if err := json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &m); err != nil {
+	if err := json.Unmarshal(bytes.TrimSpace(stdout.buf.Bytes()), &m); err != nil {
 		return zero, fmt.Errorf("decoding publish manifest JSON: %w", err)
 	}
 	return m, nil
