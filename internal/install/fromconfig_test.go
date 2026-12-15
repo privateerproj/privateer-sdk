@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/internal/configload"
+	"github.com/privateerproj/privateer-sdk/internal/manifest"
 )
 
 // configureServices sets the viper state missingFromConfig reads: an empty
@@ -332,5 +333,143 @@ func TestFromConfig_CancelledContextStartsNothing(t *testing.T) {
 	_ = FromConfig(ctx, io.Discard, "")
 	if got := stub.calls(); len(got) != 0 {
 		t.Errorf("%d installs were started on a cancelled context: %v", len(got), got)
+	}
+}
+
+// markInstalled records plugins as already installed in the binaries path.
+func markInstalled(t *testing.T, entries ...manifest.Plugin) {
+	t.Helper()
+	m := &manifest.Manifest{}
+	for _, e := range entries {
+		m.Add(e)
+	}
+	if err := m.Save(viper.GetString("binaries-path")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Installed plugins are left alone. An unpinned service is satisfied by any
+// installed version, a pinned one only by that version.
+func TestFromConfig_InstallsOnlyWhatIsMissing(t *testing.T) {
+	viper.Reset()
+	configload.Record(nil)
+	t.Cleanup(viper.Reset)
+	viper.Set("binaries-path", t.TempDir())
+	viper.Set("services", map[string]interface{}{
+		"a": map[string]interface{}{"plugin": "acme/have"},
+		"b": map[string]interface{}{"plugin": "acme/new"},
+		"c": map[string]interface{}{"plugin": "acme/pinned", "version": "2.0.0"},
+		"d": map[string]interface{}{"plugin": "acme/pinned-ok", "version": "v1.0.0"},
+	})
+	markInstalled(t,
+		manifest.Plugin{Name: "acme/have", Version: "0.3.0", BinaryPath: "have"},
+		manifest.Plugin{Name: "acme/pinned", Version: "1.0.0", BinaryPath: "pinned"},
+		manifest.Plugin{Name: "acme/pinned-ok", Version: "1.0.0", BinaryPath: "pinned-ok"},
+	)
+	stub := useStubInstaller(t, func(context.Context, io.Writer, string) error { return nil })
+
+	if err := FromConfig(context.Background(), io.Discard, ""); err != nil {
+		t.Fatal(err)
+	}
+	got := stub.calls()
+	sort.Strings(got)
+	if want := []string{"acme/new", "acme/pinned@2.0.0"}; !slices.Equal(got, want) {
+		t.Errorf("installed %v, want %v", got, want)
+	}
+}
+
+func TestFromConfig_NothingMissingInstallsNothing(t *testing.T) {
+	plugins := configureServicesWithPlugins(t, 3)
+	var entries []manifest.Plugin
+	for _, p := range plugins {
+		entries = append(entries, manifest.Plugin{Name: p, Version: "1.0.0", BinaryPath: strings.ReplaceAll(p, "/", "-")})
+	}
+	markInstalled(t, entries...)
+	stub := useStubInstaller(t, func(context.Context, io.Writer, string) error { return nil })
+
+	if err := FromConfig(context.Background(), io.Discard, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := stub.calls(); len(got) != 0 {
+		t.Errorf("installed %v, want nothing", got)
+	}
+}
+
+// A target scopes the install to that service, matched without regard to case
+// as the run's own target scoping is.
+func TestFromConfig_TargetInstallsOnlyThatServicesPlugin(t *testing.T) {
+	configureServicesWithPlugins(t, 4)
+	stub := useStubInstaller(t, func(context.Context, io.Writer, string) error { return nil })
+
+	if err := FromConfig(context.Background(), io.Discard, "SVC-02"); err != nil {
+		t.Fatal(err)
+	}
+	if got := stub.calls(); !slices.Equal(got, []string{"acme/p02"}) {
+		t.Errorf("installed %v, want only acme/p02", got)
+	}
+}
+
+// A plugin that fails has still said what it did, and the caller sees it. The
+// error names the plugin and keeps the cause.
+func TestFromConfig_FailedInstallKeepsItsOutputAndCause(t *testing.T) {
+	configureServicesWithPlugins(t, 1)
+	cause := errors.New("signer does not match the pinned identity")
+	useStubInstaller(t, func(_ context.Context, w io.Writer, arg string) error {
+		_, _ = fmt.Fprintf(w, "Resolving %s...\n", arg)
+		return cause
+	})
+
+	var out bytes.Buffer
+	err := FromConfig(context.Background(), &out, "")
+	if !errors.Is(err, cause) {
+		t.Fatalf("FromConfig() = %v, want it to wrap the install's error", err)
+	}
+	if want := "installing acme/p00: signer does not match the pinned identity"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err, want)
+	}
+	if got := out.String(); got != "Resolving acme/p00...\n" {
+		t.Errorf("output = %q, want what the install printed before failing", got)
+	}
+}
+
+// A bad plugin field is the config's mistake and stops everything before
+// anything is installed.
+func TestFromConfig_InvalidPluginFieldInstallsNothing(t *testing.T) {
+	viper.Reset()
+	configload.Record(nil)
+	t.Cleanup(viper.Reset)
+	viper.Set("binaries-path", t.TempDir())
+	viper.Set("services", map[string]interface{}{
+		"good": map[string]interface{}{"plugin": "acme/alpha"},
+		"bad":  map[string]interface{}{"plugin": "acme/beta@1.2.0"},
+	})
+	stub := useStubInstaller(t, func(context.Context, io.Writer, string) error { return nil })
+
+	if err := FromConfig(context.Background(), io.Discard, ""); err == nil {
+		t.Fatal("FromConfig() = nil, want the invalid plugin field refused")
+	}
+	if got := stub.calls(); len(got) != 0 {
+		t.Errorf("installed %v before refusing the config, want nothing", got)
+	}
+}
+
+// The same plugin requested by several services is installed once.
+func TestFromConfig_SharedPluginIsInstalledOnce(t *testing.T) {
+	viper.Reset()
+	configload.Record(nil)
+	t.Cleanup(viper.Reset)
+	viper.Set("binaries-path", t.TempDir())
+	services := map[string]interface{}{}
+	for i := 0; i < 6; i++ {
+		services[fmt.Sprintf("repo-%d", i)] = map[string]interface{}{"plugin": "acme/scanner", "version": "1.4.0"}
+	}
+	viper.Set("services", services)
+	stub := useStubInstaller(t, func(context.Context, io.Writer, string) error { return nil })
+
+	if err := FromConfig(context.Background(), io.Discard, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := stub.calls(); !slices.Equal(got, []string{"acme/scanner@1.4.0"}) {
+		t.Errorf("installed %v, want one install of acme/scanner@1.4.0", got)
 	}
 }
