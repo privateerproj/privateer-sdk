@@ -44,6 +44,8 @@ Plugin binaries created with `command.NewPluginCommands` provide a `version` com
 
 `pvtr generate-plugin` checks output paths for conflicts, including names that differ only by case, and stages the whole scaffold before publishing files. It also parses each generated Go file and fails if one is not valid Go. Rendering and staging errors leave existing scaffold files intact. If a rename fails during publication, the error lists the files already published.
 
+Without `--local-templates`, each generator invocation clones the templates into its own temporary directory and removes that checkout when it finishes.
+
 The SDK's `pvtr search` command exits 0 when a search completes, even if no plugins match. Hub, manifest, output write and output flush failures exit 3. Unreadable configuration and invalid flags exit 4. If the search itself fails, the command still attempts to flush and preserves the search error if flushing also fails.
 
 The SDK's `pvtr install` command exits 3 when installation succeeds but flushing its output fails. If installation or configuration handling fails first, the command preserves the original error and exit code (4 for an unreadable configuration), even if flushing also fails.
