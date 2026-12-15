@@ -403,13 +403,17 @@ var defaultWritePath = sync.OnceValue(func() string {
 // SetupLogging configures logging for the plugin with the given name and format.
 func (c *Config) SetupLogging(name string, jsonFormat bool) {
 	var logFilePath string
-	logFile := name + ".log"
+	// The name is a target's, chosen by the user, and becomes a directory and a
+	// file name: "owner/repo" must not become two directories, nor a name with
+	// ".." leave the write directory.
+	safeName := utils.SafeFileName(name)
+	logFile := safeName + ".log"
 	if name == defaultServiceName {
 		// if this is not a plugin, do not nest within a directory
 		logFilePath = filepath.Join(c.WriteDirectory, logFile)
 	} else {
 		// otherwise, nest within a directory with the same name as the plugin
-		logFilePath = filepath.Join(c.WriteDirectory, name, logFile)
+		logFilePath = filepath.Join(c.WriteDirectory, safeName, logFile)
 	}
 
 	writer := io.Writer(os.Stderr)
