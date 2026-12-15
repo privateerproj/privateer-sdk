@@ -64,6 +64,10 @@ either enables it. `vars` merges the two instead (see
 
 The `ai_*` keys a plugin reads are listed in [AI-assisted assessments](ai-assist.md).
 
+If a plugin registers a nil step, `output: gemara` lists it as
+`Assessment step is nil`. An applicable assessment with a nil step reports
+`Unknown` with zero steps executed, including when benchmarking is enabled.
+
 When two controls use the same requirement ID, they share the steps registered
 for that ID. Each assessment reports its own catalog recommendation and any
 validation failure for its own requirement, including for imported controls.

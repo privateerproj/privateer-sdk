@@ -287,6 +287,10 @@ func (e *EvaluationSuite) timedSteps(controlId, requirementId string, steps []ge
 	}
 	timed := make([]gemara.AssessmentStep, len(steps))
 	for i, step := range steps {
+		// Keep nil visible to Gemara's precheck instead of wrapping a call to it.
+		if step == nil {
+			continue
+		}
 		name := step.String()
 		timed[i] = func(payload interface{}) (gemara.Result, string, gemara.ConfidenceLevel) {
 			start := time.Now()
