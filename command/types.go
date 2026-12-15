@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/internal/configfield"
 	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 )
@@ -51,6 +52,9 @@ type PluginPkg struct {
 	Error       error
 
 	entry *manifest.Plugin // manifest entry the binary was resolved from
+	// configError marks an invalid config entry (a version pinned in the
+	// plugin field) so the run reports the config error, not "not installed".
+	configError bool
 }
 
 // getBinary resolves the on-disk path of the plugin binary from the manifest.
@@ -332,12 +336,19 @@ func (p *PluginPkg) closeClient(serviceName string, client *hcplugin.Client, log
 // NewPluginPkg creates a new PluginPkg for the given plugin name, requested
 // version (empty for "latest installed"), and service. It resolves the binary
 // from the manifest: on success the package is marked Installed with its Path
-// set; on failure Error is recorded and Installed stays false.
+// set; on failure Error is recorded and Installed stays false. A name carrying
+// an @<version> pin is a config error: the version belongs in the version
+// argument, so the package fails with an error that names the field and the fix.
 func NewPluginPkg(pluginName, version, serviceName string) *PluginPkg {
 	plugin := &PluginPkg{
 		Name:          pluginName,
 		Version:       version,
 		ServiceTarget: serviceName,
+	}
+	if err := configfield.ValidatePlugin(pluginName); err != nil {
+		plugin.Error = err
+		plugin.configError = true
+		return plugin
 	}
 	path, err := plugin.getBinary()
 	if err != nil {

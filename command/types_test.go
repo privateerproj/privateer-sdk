@@ -58,6 +58,26 @@ func TestGetBinary_ResolvesViaManifest(t *testing.T) {
 	}
 }
 
+// NewPluginPkg reports a version pinned in the plugin field as a config error
+// before it consults the manifest: a name containing @<version> is not a
+// manifest name, and resolving it as one produced a misleading "not installed".
+func TestNewPluginPkg_RejectsVersionPinInName(t *testing.T) {
+	viper.Set("binaries-path", t.TempDir()) // empty manifest: must not be read
+	t.Cleanup(func() { viper.Set("binaries-path", "") })
+
+	pkg := NewPluginPkg("acme/scanner@1.2.0", "", "svc-a")
+	if pkg.Installed {
+		t.Error("pinned plugin field must not resolve as installed")
+	}
+	if !pkg.configError {
+		t.Error("pinned plugin field must be marked as a config error")
+	}
+	want := `plugin "acme/scanner@1.2.0": put the version in version: 1.2.0`
+	if pkg.Error == nil || pkg.Error.Error() != want {
+		t.Errorf("Error = %v, want %q", pkg.Error, want)
+	}
+}
+
 func TestQueueCmd_PassesBinariesPathToPlugin(t *testing.T) {
 	viper.Set("binaries-path", "/opt/pvtr/bin")
 	t.Cleanup(func() { viper.Set("binaries-path", "") })

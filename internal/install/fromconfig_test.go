@@ -27,6 +27,33 @@ func configureServices(t *testing.T) {
 	})
 }
 
+// Config pins a version with the version key only. A pin in the plugin field
+// is refused before anything is installed, and a targeted run checks only the
+// named service, so an unrelated broken entry does not block it.
+func TestMissingFromConfig_RejectsVersionPinInPluginField(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	viper.Set("binaries-path", t.TempDir())
+	viper.Set("services", map[string]interface{}{
+		"good": map[string]interface{}{"plugin": "acme/alpha"},
+		"bad":  map[string]interface{}{"plugin": "acme/beta@1.2.0"},
+	})
+
+	_, err := missingFromConfig("")
+	want := `plugin "acme/beta@1.2.0": put the version in version: 1.2.0`
+	if err == nil || err.Error() != want {
+		t.Errorf("missingFromConfig(\"\") error = %v, want %q", err, want)
+	}
+
+	got, err := missingFromConfig("good")
+	if err != nil {
+		t.Fatalf("targeted lookup hit another service's invalid plugin field: %v", err)
+	}
+	if len(got) != 1 || got[0] != "acme/alpha" {
+		t.Errorf("missingFromConfig(\"good\") = %v, want [acme/alpha]", got)
+	}
+}
+
 // ReadConfig logs a config it cannot read and carries on. FromConfig must not
 // then install nothing and report success.
 func TestFromConfigRefusesAConfigThatDidNotLoad(t *testing.T) {

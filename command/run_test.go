@@ -12,6 +12,8 @@ import (
 
 	hclog "github.com/hashicorp/go-hclog"
 	"github.com/spf13/viper"
+
+	"github.com/privateerproj/privateer-sdk/internal/configfield"
 )
 
 // TestPlanRun covers Run's selection logic (which plugins execute and the
@@ -62,6 +64,19 @@ func TestPlanRun(t *testing.T) {
 			wantRun:    nil,
 			wantExit:   BadUsage,
 			wantErrMsg: "requested plugin that is not installed: acme/missing (required by targets: svc-a)",
+		},
+		{
+			name: "a version pin in the plugin field reports the config error, not not-installed",
+			plugins: []*PluginPkg{{
+				Name:          "acme/scanner@1.2.0",
+				ServiceTarget: "svc-a",
+				Requested:     true,
+				configError:   true,
+				Error:         configfield.ValidatePlugin("acme/scanner@1.2.0"),
+			}},
+			wantRun:    nil,
+			wantExit:   BadUsage,
+			wantErrMsg: `plugin "acme/scanner@1.2.0": put the version in version: 1.2.0`,
 		},
 		{
 			name: "mixed list selects only requested-and-installed, in order",
@@ -116,6 +131,22 @@ func TestPlanRun(t *testing.T) {
 			plugins: []*PluginPkg{
 				pkg("acme/scanner", "svc-a", true, true),
 				pkg("acme/missing", "svc-b", false, true),
+			},
+			target:   "svc-a",
+			wantRun:  []string{"acme/scanner"},
+			wantExit: 0,
+		},
+		{
+			name: "target ignores another service's invalid plugin field",
+			plugins: []*PluginPkg{
+				pkg("acme/scanner", "svc-a", true, true),
+				{
+					Name:          "acme/other@1.2.0",
+					ServiceTarget: "svc-b",
+					Requested:     true,
+					configError:   true,
+					Error:         configfield.ValidatePlugin("acme/other@1.2.0"),
+				},
 			},
 			target:   "svc-a",
 			wantRun:  []string{"acme/scanner"},
