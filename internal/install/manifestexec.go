@@ -39,7 +39,11 @@ func RunPublishManifest(ctx context.Context, hostBinaryPath string) (pluginkit.P
 // flag existed.
 func ReadDeclaredCatalogs(ctx context.Context, hostBinaryPath string) ([]string, error) {
 	m, err := runManifest(ctx, hostBinaryPath, "--"+pluginkit.CatalogsOnlyFlag)
-	if err != nil {
+	// A plugin that rejects the flag exits at once, which is what the retry is
+	// for. One that was stopped by the timeout or by the caller is not going to
+	// answer the second question either: asking again would double the wait, or
+	// start a process after the user cancelled.
+	if err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 		m, err = runManifest(ctx, hostBinaryPath)
 	}
 	if err != nil {

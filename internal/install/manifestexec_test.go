@@ -177,3 +177,73 @@ func TestRunPublishManifest_CallerDeadlineIsNotOurTimeout(t *testing.T) {
 		t.Errorf("error %q quotes the plugin timeout for the caller's deadline", err)
 	}
 }
+
+// countingPlugin is a stub plugin that records one line in the returned file
+// per invocation, then runs script.
+func countingPlugin(t *testing.T, script string) (plugin, calls string) {
+	t.Helper()
+	calls = filepath.Join(t.TempDir(), "calls")
+	return stubPlugin(t, "echo \"$*\" >> '"+calls+"'\n"+script), calls
+}
+
+func invocations(t *testing.T, calls string) []string {
+	t.Helper()
+	data, err := os.ReadFile(calls)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSpace(string(data)), "\n")
+}
+
+// A plugin that hung on --catalogs-only will hang on the full manifest too.
+// Asking again would make the caller wait the timeout twice.
+func TestReadDeclaredCatalogs_HungPluginIsAskedOnce(t *testing.T) {
+	// Long enough for a freshly written script to start and record its call.
+	shortenManifestBounds(t, time.Second, 100*time.Millisecond)
+	plugin, calls := countingPlugin(t, "sleep 5\n")
+
+	_, err := ReadDeclaredCatalogs(context.Background(), plugin)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want an error matching context.DeadlineExceeded", err)
+	}
+	if got := invocations(t, calls); !slices.Equal(got, []string{"publish-manifest --catalogs-only"}) {
+		t.Errorf("plugin was run as %q, want only publish-manifest --catalogs-only", got)
+	}
+}
+
+// Once the caller cancels, no further plugin process may be started for them.
+func TestReadDeclaredCatalogs_CancelledCallerStartsNothingMore(t *testing.T) {
+	shortenManifestBounds(t, 10*time.Second, 100*time.Millisecond)
+	plugin, calls := countingPlugin(t, "sleep 5\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(time.Second, cancel)
+
+	_, err := ReadDeclaredCatalogs(ctx, plugin)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want an error matching context.Canceled", err)
+	}
+	if got := invocations(t, calls); len(got) != 1 {
+		t.Errorf("plugin was run %d times (%q), want once", len(got), got)
+	}
+}
+
+// A plugin that rejects the flag still gets the second question, in order.
+func TestReadDeclaredCatalogs_RejectedFlagIsRetriedWithoutIt(t *testing.T) {
+	plugin, calls := countingPlugin(t, `[ "$2" = "--catalogs-only" ] && { echo "unknown flag" >&2; exit 1; }
+echo '`+stubManifest+`'
+`)
+	got, err := ReadDeclaredCatalogs(context.Background(), plugin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{"acme/cat@v2"}) {
+		t.Errorf("got %v, want [acme/cat@v2]", got)
+	}
+	want := []string{"publish-manifest --catalogs-only", "publish-manifest"}
+	if calls := invocations(t, calls); !slices.Equal(calls, want) {
+		t.Errorf("plugin was run as %q, want %q", calls, want)
+	}
+}
