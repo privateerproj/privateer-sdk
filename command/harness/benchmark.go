@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -86,7 +87,7 @@ func benchmarkCmd(writerFn func() Writer) *cobra.Command {
 			if jsonOut {
 				pluginStdout = os.Stderr
 			}
-			report, exitCode, err := runBenchmark(binPath, service, writeDir, payloadOnly, pluginStdout)
+			report, exitCode, err := runBenchmark(cmd.Context(), binPath, service, writeDir, payloadOnly, pluginStdout)
 			if err != nil {
 				return err
 			}
@@ -232,7 +233,16 @@ func benchmarkClientConfig(pluginCmd *exec.Cmd, logger hclog.Logger, pluginStdou
 // runBenchmark executes the plugin once in benchmark mode and returns the
 // report it wrote. Failed controls are not errors — benchmarking a failing run
 // is valid — so the plugin's exit code is returned alongside the report.
-func runBenchmark(binPath, service, writeDir string, payloadOnly bool, pluginStdout io.Writer) (*pluginkit.BenchmarkReport, int, error) {
+//
+// When ctx is done, it starts no plugin run, or asks the running plugin to
+// stop the way pvtr run does, waits for it to revert its changes and exit,
+// and returns an Aborted error: an interrupted run's timings are not a
+// benchmark. Without this, the plugin went on running after the harness had
+// exited.
+func runBenchmark(ctx context.Context, binPath, service, writeDir string, payloadOnly bool, pluginStdout io.Writer) (*pluginkit.BenchmarkReport, int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	reportPath := filepath.Join(writeDir, service, pluginkit.BenchmarkFileName)
 	// A reused --write-directory may hold an earlier run's report; clear it so a
 	// run that produces none says so instead of presenting the stale file as its own.
@@ -261,9 +271,21 @@ func runBenchmark(binPath, service, writeDir string, payloadOnly bool, pluginStd
 		return nil, InternalError, fmt.Errorf("dispensing plugin RPC client: %w", err)
 	}
 	plugin := rawPlugin.(shared.Pluginer)
+	// A cancel that came while the plugin was starting stops it here, before
+	// it runs anything; the deferred Kill ends the process.
+	if ctx.Err() != nil {
+		return nil, Aborted, &ExitCodeError{Code: Aborted, Err: errors.New("benchmark interrupted before the plugin started its run")}
+	}
+	// From here on a cancel interrupts the plugin rather than killing it, so
+	// it can revert its changes. Start returns once the plugin has stopped.
+	stopInterrupting := context.AfterFunc(ctx, func() { interruptBenchmarkPlugin(logger, pluginCmd) })
 	exitCode, startErr := plugin.Start()
+	stopInterrupting()
 	wallClock := time.Since(wallStart)
 	exitCode = settleBenchmarkStart(logger, exitCode, startErr)
+	if ctx.Err() != nil {
+		return nil, Aborted, &ExitCodeError{Code: Aborted, Err: fmt.Errorf("benchmark interrupted: the plugin stopped with exit code %d, so it has no complete timings to report", exitCode)}
+	}
 
 	data, readErr := os.ReadFile(reportPath)
 	report, err := parseBenchmarkReport(data, readErr, startErr, reportPath)
@@ -272,6 +294,23 @@ func runBenchmark(binPath, service, writeDir string, payloadOnly bool, pluginStd
 	}
 	report.WallClockNs = wallClock.Nanoseconds()
 	return report, exitCode, nil
+}
+
+// interruptBenchmarkPlugin asks the plugin to stop, as command.RunContext
+// does for pvtr run. A plugin built with this SDK finishes the control it is
+// on, reverts its changes and returns Aborted. One built before that ignores
+// the interrupt, as go-plugin servers do, and finishes its run. Windows cannot
+// send an interrupt to another process, so there the plugin finishes its run
+// too.
+func interruptBenchmarkPlugin(logger hclog.Logger, cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		logger.Debug(fmt.Sprintf("could not interrupt the plugin, so it finishes its run: %s", err))
+		return
+	}
+	logger.Error("asked the plugin to stop; it reverts its changes before it exits")
 }
 
 // parseBenchmarkReport returns the report or the best explanation of its absence.

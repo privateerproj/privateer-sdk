@@ -2,6 +2,7 @@ package harness
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -287,7 +288,7 @@ func TestRunBenchmark_ClearsStaleReport(t *testing.T) {
 	}
 
 	// The binary does not exist, so this run produces no report of its own.
-	report, _, err := runBenchmark(filepath.Join(writeDir, "no-such-plugin"), service, writeDir, false, os.Stdout)
+	report, _, err := runBenchmark(context.Background(), filepath.Join(writeDir, "no-such-plugin"), service, writeDir, false, os.Stdout)
 	if err == nil {
 		t.Fatalf("expected an error for a failed run, got report %+v", report)
 	}
