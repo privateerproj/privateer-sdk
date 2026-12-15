@@ -90,23 +90,12 @@ func UninstallContext(ctx context.Context, w io.Writer, arg string, opts Uninsta
 		if err != nil {
 			return err
 		}
-		for _, r := range planned {
-			m.RemoveVersion(r.entry.Name, r.entry.Version)
+		committed, err := commitRemovals(m, root, binDir, planned)
+		if committed {
+			removals = planned
+			removedLast = len(m.Versions(name)) == 0
 		}
-		if err := m.Save(binDir); err != nil {
-			return err
-		}
-		removals = planned
-		removedLast = len(m.Versions(name)) == 0
-		var errs []error
-		for _, r := range removals {
-			if r.binary != "" {
-				if err := removeBinary(root, r.binary); err != nil {
-					errs = append(errs, fmt.Errorf("deleting %s: %w", filepath.Join(binDir, r.binary), err))
-				}
-			}
-		}
-		return errors.Join(errs...)
+		return err
 	})
 	for _, r := range removals {
 		_, _ = fmt.Fprintf(w, "Removed %s %s%s\n", r.entry.Name, r.entry.Version, binaryNote(r))
@@ -115,6 +104,30 @@ func UninstallContext(ctx context.Context, w io.Writer, arg string, opts Uninsta
 		_, _ = fmt.Fprintf(w, "The signer identity pinned for %s (%s) was removed with it; the next install trusts the identity grc.store reports.\n", name, pin)
 	}
 	return err
+}
+
+// commitRemovals publishes the manifest before deleting files. The caller
+// holds the store write lock. Restore the in-memory entries on a save failure
+// so a caller pruning several versions can continue from the persisted state.
+func commitRemovals(m *manifest.Manifest, root *os.Root, binDir string, removals []removal) (bool, error) {
+	for _, r := range removals {
+		m.RemoveVersion(r.entry.Name, r.entry.Version)
+	}
+	if err := m.Save(binDir); err != nil {
+		for _, r := range removals {
+			m.Add(r.entry)
+		}
+		return false, err
+	}
+	var errs []error
+	for _, r := range removals {
+		if r.binary != "" {
+			if err := removeBinary(root, r.binary); err != nil {
+				errs = append(errs, fmt.Errorf("deleting %s: %w", filepath.Join(binDir, r.binary), err))
+			}
+		}
+	}
+	return true, errors.Join(errs...)
 }
 
 // parseUninstallArg splits "<name>[@<version>]". The version is normalized the

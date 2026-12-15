@@ -73,7 +73,7 @@ func updateFixture(t *testing.T, entries ...manifest.Plugin) (string, *stubHub, 
 func runUpdate(t *testing.T, hub *stubHub, inst *fakeInstaller, opts UpdateOptions) (string, error) {
 	t.Helper()
 	var buf bytes.Buffer
-	err := update(context.Background(), &buf, updater{hub: hub, install: inst.install, uninstall: UninstallContext}, opts)
+	err := update(context.Background(), &buf, updater{hub: hub, install: inst.install}, opts)
 	return buf.String(), err
 }
 
@@ -537,23 +537,15 @@ func TestUpdate_PruneOnlyAfterASuccessfulUpdate(t *testing.T) {
 func TestUpdate_PruneFailureIsReported(t *testing.T) {
 	binDir, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"), grcEntry("acme/scanner", "1.1.0"))
 	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.1.0", "1.0.0")
-	failing := func(ctx context.Context, w io.Writer, arg string, opts UninstallOptions) error {
-		if arg == "acme/scanner@1.0.0" {
-			return errors.New("deleting: permission denied")
-		}
-		return UninstallContext(ctx, w, arg, opts)
-	}
-
-	var buf bytes.Buffer
-	err := update(context.Background(), &buf, updater{hub: hub, install: inst.install, uninstall: failing}, UpdateOptions{Prune: true})
+	setUnprunableUpdateEntry(t, binDir)
+	out, err := runUpdate(t, hub, inst, UpdateOptions{Prune: true})
 	if !errors.Is(err, ErrUpdateFailed) || errors.Is(err, ErrConfigUnreadable) || !strings.Contains(err.Error(), "acme/scanner") {
 		t.Fatalf("expected ErrUpdateFailed (not ErrConfigUnreadable) naming acme/scanner, got %v", err)
 	}
-	out := buf.String()
 	for _, want := range []string{
 		"Updated acme/scanner 1.1.0 -> 1.2.0",
 		"  Pruned acme/scanner 1.1.0",
-		"  Could not prune acme/scanner 1.0.0: deleting: permission denied",
+		"  Could not prune acme/scanner 1.0.0: refusing to uninstall acme/scanner 1.0.0",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected %q in:\n%s", want, out)
@@ -571,27 +563,13 @@ func TestUpdate_PruneRequiresTheNewVersionRecorded(t *testing.T) {
 	binDir, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"), grcEntry("acme/scanner", "1.1.0"))
 	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.1.0", "1.0.0")
 	inst.recordAs = map[string]string{"acme/scanner@1.2.0": "acme/elsewhere"}
-	uninstalls := 0
-	counting := func(ctx context.Context, w io.Writer, arg string, opts UninstallOptions) error {
-		uninstalls++
-		return UninstallContext(ctx, w, arg, opts)
-	}
-
-	var buf bytes.Buffer
-	err := update(context.Background(), &buf, updater{hub: hub, install: inst.install, uninstall: counting}, UpdateOptions{Prune: true, JSON: true})
+	results, err := runUpdateJSON(t, hub, inst, UpdateOptions{Prune: true})
 	if !errors.Is(err, ErrUpdateFailed) {
 		t.Fatalf("expected ErrUpdateFailed, got %v", err)
-	}
-	var results []UpdateResult
-	if jerr := json.Unmarshal(buf.Bytes(), &results); jerr != nil {
-		t.Fatalf("invalid JSON: %v\n%s", jerr, buf.String())
 	}
 	r := results[0]
 	if r.Status != UpdateStatusFailed || !strings.Contains(r.Reason, "records no acme/scanner@1.2.0") || len(r.Pruned) != 0 {
 		t.Errorf("unexpected result: %+v", r)
-	}
-	if uninstalls != 0 {
-		t.Errorf("prune ran %d uninstalls after an unrecorded install", uninstalls)
 	}
 	for _, v := range []string{"1.0.0", "1.1.0"} {
 		if !strings.Contains(strings.Join(installedKeys(t, binDir), ","), "acme/scanner@"+v) {
@@ -625,36 +603,19 @@ func TestUpdate_HubTextIsEscaped(t *testing.T) {
 	}
 }
 
-// --dry-run --prune asks Uninstall's dry run about each version, so a version
-// the real run would refuse is reported, not listed as "Would prune".
-func TestUpdate_PruneDryRunGoesThroughUninstall(t *testing.T) {
+// The prune preview uses the same path checks as a real removal.
+func TestUpdate_PruneDryRunChecksRemovalPaths(t *testing.T) {
 	binDir, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"), grcEntry("acme/scanner", "1.1.0"))
 	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.1.0", "1.0.0")
-	var asked []string
-	refusing := func(ctx context.Context, w io.Writer, arg string, opts UninstallOptions) error {
-		if !opts.DryRun {
-			t.Errorf("a dry run called Uninstall for real on %s", arg)
-			return nil
-		}
-		asked = append(asked, arg)
-		if arg == "acme/scanner@1.0.0" {
-			return errors.New("refusing to delete a binary outside the binaries directory")
-		}
-		return UninstallContext(ctx, w, arg, opts)
-	}
+	setUnprunableUpdateEntry(t, binDir)
 
-	var buf bytes.Buffer
-	err := update(context.Background(), &buf, updater{hub: hub, install: inst.install, uninstall: refusing}, UpdateOptions{DryRun: true, Prune: true})
+	out, err := runUpdate(t, hub, inst, UpdateOptions{DryRun: true, Prune: true})
 	if !errors.Is(err, ErrUpdateFailed) {
 		t.Fatalf("expected the refused prune to fail the dry run, got %v", err)
 	}
-	if got := strings.Join(asked, ","); got != "acme/scanner@1.0.0,acme/scanner@1.1.0" {
-		t.Errorf("asked Uninstall about %s", got)
-	}
-	out := buf.String()
 	for _, want := range []string{
 		"  Would prune acme/scanner 1.1.0",
-		"  Could not prune acme/scanner 1.0.0: refusing to delete a binary outside the binaries directory",
+		"  Could not prune acme/scanner 1.0.0: refusing to uninstall acme/scanner 1.0.0",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected %q in:\n%s", want, out)
@@ -665,6 +626,18 @@ func TestUpdate_PruneDryRunGoesThroughUninstall(t *testing.T) {
 	}
 	if got := strings.Join(installedKeys(t, binDir), ","); got != "acme/scanner@1.0.0,acme/scanner@1.1.0" {
 		t.Errorf("dry run changed the install: %s", got)
+	}
+}
+
+func setUnprunableUpdateEntry(t *testing.T, binDir string) {
+	t.Helper()
+	if err := manifest.Update(binDir, func(m *manifest.Manifest) error {
+		entry := m.FindVersion("acme/scanner", "1.0.0")
+		entry.BinaryPath = filepath.Join(t.TempDir(), "old-scanner")
+		m.Add(*entry)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
