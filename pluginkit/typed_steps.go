@@ -37,16 +37,22 @@ func adaptTypedSteps[S ~func(T) (gemara.Result, string, gemara.ConfidenceLevel),
 ) map[string][]gemara.AssessmentStep {
 	adapted := make(map[string][]gemara.AssessmentStep, len(steps))
 	for id, list := range steps {
-		for _, step := range list {
-			adapted[id] = append(adapted[id], gemara.NamedStep(FuncName(step), func(payload any) (gemara.Result, string, gemara.ConfidenceLevel) {
+		converted := make([]gemara.AssessmentStep, len(list))
+		for i, step := range list {
+			// Preserve nil for the same Gemara precheck as an untyped step.
+			if step == nil {
+				continue
+			}
+			converted[i] = gemara.NamedStep(FuncName(step), func(payload any) (gemara.Result, string, gemara.ConfidenceLevel) {
 				typed, ok := payload.(T)
 				if !ok {
 					var zero T
 					return gemara.Unknown, fmt.Sprintf("expected %T, got %T", zero, payload), 0
 				}
 				return step(typed)
-			}))
+			})
 		}
+		adapted[id] = converted
 	}
 	return adapted
 }
