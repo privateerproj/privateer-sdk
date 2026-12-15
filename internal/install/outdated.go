@@ -126,7 +126,11 @@ func outdated(ctx context.Context, w io.Writer, hub pluginDetailSource, opts Out
 			return fmt.Errorf("writing JSON: %w", err)
 		}
 	} else {
-		writeOutdatedTable(w, report, binDir)
+		var text strings.Builder
+		writeOutdatedTable(&text, report, binDir)
+		if _, err := io.WriteString(w, text.String()); err != nil {
+			return fmt.Errorf("writing output: %w", err)
+		}
 	}
 
 	var failed []string
