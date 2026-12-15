@@ -50,27 +50,66 @@ func runLogin(ctx context.Context, writer Writer) error {
 }
 
 // logoutCmd returns `pvtr logout` — forgets the stored credentials for the
-// hub's issuer.
+// hub's issuer, or with --all every stored credential, without contacting
+// the hub.
 func logoutCmd(writerFn func() Writer) *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "logout",
 		Short: "Forget stored grc.store credentials.",
+		Long: "Forget the credentials `pvtr login` stored for the issuer the hub advertises " +
+			"(hub-url config / PVTR_HUB_URL → discovery → oidc_issuer). This needs the hub: when it " +
+			"cannot be reached, or advertises no issuer, nothing is removed and logout fails.\n\n" +
+			"With --all, every stored pvtr credential is forgotten without contacting the hub, " +
+			"for example to drop a leaked token while the hub is down.\n\n" +
+			"Either way the tokens are only deleted from this machine. They are not revoked, so a " +
+			"leaked refresh token stays valid at the identity provider until it expires or is revoked there.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			writer := writerFn()
-			defer func() { _ = writer.Flush() }()
-			ctx := cmd.Context()
-			if ctx == nil {
-				ctx = context.Background()
-			}
-			disco, err := hub.Discover(ctx, oci.HubURL())
+			all, err := cmd.Flags().GetBool("all")
 			if err != nil {
-				return fmt.Errorf("hub discovery: %w", err)
-			}
-			if err := auth.Logout(disco.OIDCIssuer); err != nil {
 				return err
 			}
-			_, _ = fmt.Fprintln(writer, "Logged out.")
-			return nil
+			if all {
+				return runLogoutAll(writerFn())
+			}
+			return runLogout(cmd.Context(), writerFn())
 		},
 	}
+	cmd.Flags().Bool("all", false, "Forget every stored pvtr credential, without contacting the hub")
+	return cmd
+}
+
+// logoutAllHint is how a logout that cannot learn the issuer points at --all.
+const logoutAllHint = "run `pvtr logout --all` to forget every stored credential without contacting the hub"
+
+func runLogout(ctx context.Context, writer Writer) error {
+	defer func() { _ = writer.Flush() }()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// The store holds tokens for every issuer, so only the hub's own entry is
+	// removed. If the issuer cannot be learned, fail and remove nothing: a
+	// mistyped or hostile hub-url must not log the user out of everything.
+	disco, err := hub.Discover(ctx, oci.HubURL())
+	if err != nil {
+		return fmt.Errorf("hub discovery: %w; %s", err, logoutAllHint)
+	}
+	if disco.OIDCIssuer == "" {
+		return fmt.Errorf("the hub at %s does not advertise an OIDC issuer, so pvtr cannot tell which credentials to forget; %s", oci.HubURL(), logoutAllHint)
+	}
+	if err := auth.Logout(disco.OIDCIssuer); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintln(writer, "Logged out.")
+	return nil
+}
+
+// runLogoutAll forgets every stored pvtr credential without contacting the hub.
+func runLogoutAll(writer Writer) error {
+	defer func() { _ = writer.Flush() }()
+	path, err := auth.LogoutAll()
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(writer, "Forgot every stored pvtr credential (%s).\nLogged out.\n", path)
+	return nil
 }
