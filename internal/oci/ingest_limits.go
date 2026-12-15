@@ -7,9 +7,11 @@ import (
 	"github.com/revanite-io/grc-store-protocol/limits"
 )
 
-// IngestLimits are the hub's caps on one plugin version, which a publisher
-// must stay under or be rejected after the push. The values come from the
-// protocol's limits package; the type exists so tests can use small ones.
+// IngestLimits are the caps on one plugin version that a publisher must stay
+// under: the hub's, which reject it after the push, and the installer's cap on
+// a binary, which publishes it but leaves nobody able to install it. The hub's
+// values come from the protocol's limits package; the type exists so tests can
+// use small ones.
 type IngestLimits struct {
 	// BlobBytes caps each non-binary blob: the index, each child manifest and
 	// each config blob.
@@ -18,6 +20,10 @@ type IngestLimits struct {
 	// child manifests name, each counted once, binaries included.
 	VersionBytes int64
 	VersionBlobs int
+	// BinaryBytes caps each binary layer. It is the installer's cap, not the
+	// hub's: the hub accepts a larger binary, but `pvtr install` refuses to
+	// fetch it. Zero means no cap.
+	BinaryBytes int64
 }
 
 // HubIngestLimits returns the limits the hub enforces today.
@@ -26,6 +32,7 @@ func HubIngestLimits() IngestLimits {
 		BlobBytes:    limits.MaxPluginBlobBytes,
 		VersionBytes: limits.MaxPluginVersionBytes,
 		VersionBlobs: limits.MaxPluginVersionBlobs,
+		BinaryBytes:  MaxBinaryBytes,
 	}
 }
 
@@ -50,6 +57,9 @@ func (idx *AssembledIndex) CheckIngestLimits(l IngestLimits) error {
 	for _, b := range idx.Blobs {
 		if b.MediaType != MediaTypePluginBinary && int64(len(b.Data)) > l.BlobBytes {
 			return fmt.Errorf("a plugin config blob (%s) is %d bytes; the hub accepts at most %d bytes for one (is the evaluates list far larger than a catalog's requirements?)", b.Digest, len(b.Data), l.BlobBytes)
+		}
+		if b.MediaType == MediaTypePluginBinary && l.BinaryBytes > 0 && int64(len(b.Data)) > l.BinaryBytes {
+			return fmt.Errorf("a plugin binary (%s) is %d bytes; the installer refuses a binary over %d bytes, so it could be published but not installed", b.Digest, len(b.Data), l.BinaryBytes)
 		}
 		distinct[b.Digest] = int64(len(b.Data))
 	}

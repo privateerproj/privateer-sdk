@@ -37,6 +37,7 @@ func TestHubIngestLimits_FollowTheProtocol(t *testing.T) {
 		BlobBytes:    limits.MaxPluginBlobBytes,
 		VersionBytes: limits.MaxPluginVersionBytes,
 		VersionBlobs: limits.MaxPluginVersionBlobs,
+		BinaryBytes:  500 << 20,
 	}
 	if got != want {
 		t.Errorf("HubIngestLimits() = %+v, want %+v", got, want)
@@ -167,5 +168,24 @@ func TestCheckIngestLimits_ConfigBlobOverTheHubsCap(t *testing.T) {
 	err = idx.CheckIngestLimits(HubIngestLimits())
 	if err == nil || !strings.Contains(err.Error(), "plugin config blob") || !strings.Contains(err.Error(), "at most 4194304 bytes") {
 		t.Fatalf("got %v, want the config blob over the hub's 4 MiB cap", err)
+	}
+}
+
+// The hub does not read the binary, so it would accept this one, but pvtr
+// install refuses to fetch a binary over MaxBinaryBytes.
+func TestCheckIngestLimits_BinaryTheInstallerWouldRefuse(t *testing.T) {
+	idx := assembleN(t, 2, 1000)
+	l := IngestLimits{BlobBytes: 1 << 20, VersionBlobs: 64, VersionBytes: 1 << 30, BinaryBytes: 999}
+	err := idx.CheckIngestLimits(l)
+	if err == nil || !strings.Contains(err.Error(), "could be published but not installed") || !strings.Contains(err.Error(), "over 999 bytes") {
+		t.Fatalf("got %v, want the installer's binary cap reported", err)
+	}
+	l.BinaryBytes = 1000
+	if err := idx.CheckIngestLimits(l); err != nil {
+		t.Fatalf("got %v, want a binary exactly at the cap accepted", err)
+	}
+	l.BinaryBytes = 0
+	if err := idx.CheckIngestLimits(IngestLimits{BlobBytes: 1 << 20, VersionBlobs: 64, VersionBytes: 1 << 30}); err != nil {
+		t.Fatalf("got %v, want no binary cap when BinaryBytes is zero", err)
 	}
 }

@@ -16,8 +16,8 @@ import (
 // Fetch caps for the verify walk. A child manifest/config blob is small; the
 // binary layer is bounded but generous.
 const (
-	maxBlobBytes   int64 = 16 << 20  // 16 MiB
-	maxBinaryBytes int64 = 500 << 20 // 500 MiB
+	maxBlobBytes   int64 = 16 << 20 // 16 MiB
+	maxBinaryBytes int64 = oci.MaxBinaryBytes
 )
 
 // IdentityPolicy decides whether a verified signer identity is acceptable.
