@@ -950,20 +950,14 @@ func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result [
 		v.config.Logger.Warn("write directory for this plugin created for results, but should have been created when initializing logs", "directory", dir)
 	}
 
-	file, err := os.OpenFile(filepath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640)
-	if err != nil {
-		v.config.Logger.Error("Error opening file", "filepath", filepath)
+	// A rewrite into a directory a previous run used must not destroy that run's
+	// results before the new ones exist: truncating in place leaves an empty or
+	// partial file if the run is killed or the disk fills mid-write, and a
+	// reader (CI, pvtr's summary) can see it. Write a temporary file and rename it.
+	if err := utils.WriteFileAtomic(filepath, result, 0o640); err != nil {
+		v.config.Logger.Error("Error writing results", "filepath", filepath)
 		return err
 	}
-	defer func() {
-		_ = file.Close()
-	}()
-
-	_, err = file.Write(result)
-	if err != nil {
-		return err
-	}
-
 	return nil
 }
 
