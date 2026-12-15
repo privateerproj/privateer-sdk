@@ -73,7 +73,7 @@ func updateFixture(t *testing.T, entries ...manifest.Plugin) (string, *stubHub, 
 func runUpdate(t *testing.T, hub *stubHub, inst *fakeInstaller, opts UpdateOptions) (string, error) {
 	t.Helper()
 	var buf bytes.Buffer
-	err := update(context.Background(), &buf, updater{hub: hub, install: inst.install, uninstall: Uninstall}, opts)
+	err := update(context.Background(), &buf, updater{hub: hub, install: inst.install, uninstall: UninstallContext}, opts)
 	return buf.String(), err
 }
 
@@ -537,11 +537,11 @@ func TestUpdate_PruneOnlyAfterASuccessfulUpdate(t *testing.T) {
 func TestUpdate_PruneFailureIsReported(t *testing.T) {
 	binDir, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"), grcEntry("acme/scanner", "1.1.0"))
 	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.1.0", "1.0.0")
-	failing := func(w io.Writer, arg string, opts UninstallOptions) error {
+	failing := func(ctx context.Context, w io.Writer, arg string, opts UninstallOptions) error {
 		if arg == "acme/scanner@1.0.0" {
 			return errors.New("deleting: permission denied")
 		}
-		return Uninstall(w, arg, opts)
+		return UninstallContext(ctx, w, arg, opts)
 	}
 
 	var buf bytes.Buffer
@@ -572,9 +572,9 @@ func TestUpdate_PruneRequiresTheNewVersionRecorded(t *testing.T) {
 	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.1.0", "1.0.0")
 	inst.recordAs = map[string]string{"acme/scanner@1.2.0": "acme/elsewhere"}
 	uninstalls := 0
-	counting := func(w io.Writer, arg string, opts UninstallOptions) error {
+	counting := func(ctx context.Context, w io.Writer, arg string, opts UninstallOptions) error {
 		uninstalls++
-		return Uninstall(w, arg, opts)
+		return UninstallContext(ctx, w, arg, opts)
 	}
 
 	var buf bytes.Buffer
@@ -631,7 +631,7 @@ func TestUpdate_PruneDryRunGoesThroughUninstall(t *testing.T) {
 	binDir, hub, inst := updateFixture(t, grcEntry("acme/scanner", "1.0.0"), grcEntry("acme/scanner", "1.1.0"))
 	hub.details["acme/scanner"] = hubRecord("acme/scanner", testPin, "1.2.0", "1.1.0", "1.0.0")
 	var asked []string
-	refusing := func(w io.Writer, arg string, opts UninstallOptions) error {
+	refusing := func(ctx context.Context, w io.Writer, arg string, opts UninstallOptions) error {
 		if !opts.DryRun {
 			t.Errorf("a dry run called Uninstall for real on %s", arg)
 			return nil
@@ -640,7 +640,7 @@ func TestUpdate_PruneDryRunGoesThroughUninstall(t *testing.T) {
 		if arg == "acme/scanner@1.0.0" {
 			return errors.New("refusing to delete a binary outside the binaries directory")
 		}
-		return Uninstall(w, arg, opts)
+		return UninstallContext(ctx, w, arg, opts)
 	}
 
 	var buf bytes.Buffer

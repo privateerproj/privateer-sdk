@@ -26,6 +26,11 @@ binaries, which share the flag set, but a plugin serving itself ignores it).
 
 <!-- markdownlint-enable MD013 -->
 
+Install and uninstall commands that share a `binaries-path` take turns updating
+the manifest and its binaries. Privateer keeps a `.plugins.lock` file in that
+directory for these updates. The operating system releases the lock when the
+writer exits. An install or uninstall waiting for the lock can be cancelled.
+
 Example `config.yml`:
 
 ```yaml

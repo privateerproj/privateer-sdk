@@ -1,6 +1,7 @@
 package install
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -36,8 +37,8 @@ type removal struct {
 // arg is the plugin's installed name (the grc.store coordinate, or
 // "local/<binary>" for --local installs), optionally with "@<version>".
 //
-// The manifest is updated first, under its lock, so it never points at a
-// binary that is gone; files are deleted afterwards. A binary path is only
+// The manifest is updated first so it never points at a binary that is gone.
+// The lock stays held until its files have been deleted. A binary path is only
 // deleted when it resolves inside the binaries directory, so a tampered
 // manifest cannot make uninstall delete files elsewhere; deletes go through an
 // os.Root on the binaries directory, so a symlink inside it cannot send them
@@ -45,6 +46,12 @@ type removal struct {
 // never a symlinked one. Cached catalogs are kept, since other plugins may
 // evaluate them.
 func Uninstall(w io.Writer, arg string, opts UninstallOptions) error {
+	return UninstallContext(context.Background(), w, arg, opts)
+}
+
+// UninstallContext gives command callers cancellation while waiting for the
+// store lock. After a removal commits, its file cleanup runs to completion.
+func UninstallContext(ctx context.Context, w io.Writer, arg string, opts UninstallOptions) error {
 	name, version, err := parseUninstallArg(arg)
 	if err != nil {
 		return err
@@ -58,26 +65,13 @@ func Uninstall(w io.Writer, arg string, opts UninstallOptions) error {
 		defer func() { _ = root.Close() }()
 	}
 
-	var removals []removal
-	var removedLast bool // no version of name is left installed
-	plan := func(m *manifest.Manifest) error {
-		removals, err = planUninstall(m, root, binDir, name, version, opts.All)
-		if err != nil {
-			return err
-		}
-		for _, r := range removals {
-			m.RemoveVersion(r.entry.Name, r.entry.Version)
-		}
-		removedLast = len(m.Versions(name)) == 0
-		return nil
-	}
-
 	if opts.DryRun {
 		m, err := manifest.Load(binDir)
 		if err != nil {
 			return fmt.Errorf("loading plugin manifest: %w", err)
 		}
-		if err := plan(m); err != nil {
+		removals, err := planUninstall(m, root, binDir, name, version, opts.All)
+		if err != nil {
 			return err
 		}
 		for _, r := range removals {
@@ -85,24 +79,42 @@ func Uninstall(w io.Writer, arg string, opts UninstallOptions) error {
 		}
 		return nil
 	}
-
-	if err := manifest.Update(binDir, plan); err != nil {
-		return err
+	if root == nil {
+		return notInstalledError(&manifest.Manifest{}, binDir, name, version)
 	}
 
-	var errs []error
-	for _, r := range removals {
-		if r.binary != "" && root != nil {
-			if err := removeBinary(root, r.binary); err != nil {
-				errs = append(errs, fmt.Errorf("deleting %s: %w", filepath.Join(binDir, r.binary), err))
+	var removals []removal
+	var removedLast bool
+	err = manifest.WithWriteLock(ctx, binDir, func(m *manifest.Manifest) error {
+		planned, err := planUninstall(m, root, binDir, name, version, opts.All)
+		if err != nil {
+			return err
+		}
+		for _, r := range planned {
+			m.RemoveVersion(r.entry.Name, r.entry.Version)
+		}
+		if err := m.Save(binDir); err != nil {
+			return err
+		}
+		removals = planned
+		removedLast = len(m.Versions(name)) == 0
+		var errs []error
+		for _, r := range removals {
+			if r.binary != "" {
+				if err := removeBinary(root, r.binary); err != nil {
+					errs = append(errs, fmt.Errorf("deleting %s: %w", filepath.Join(binDir, r.binary), err))
+				}
 			}
 		}
+		return errors.Join(errs...)
+	})
+	for _, r := range removals {
 		_, _ = fmt.Fprintf(w, "Removed %s %s%s\n", r.entry.Name, r.entry.Version, binaryNote(r))
 	}
 	if pin := droppedPin(removals); removedLast && pin != "" {
 		_, _ = fmt.Fprintf(w, "The signer identity pinned for %s (%s) was removed with it; the next install trusts the identity grc.store reports.\n", name, pin)
 	}
-	return errors.Join(errs...)
+	return err
 }
 
 // parseUninstallArg splits "<name>[@<version>]". The version is normalized the

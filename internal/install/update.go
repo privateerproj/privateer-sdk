@@ -131,7 +131,7 @@ type updater struct {
 	// writing progress to w.
 	install func(ctx context.Context, w io.Writer, arg string) error
 	// uninstall removes "<name>@<version>" the way `pvtr uninstall` does.
-	uninstall func(w io.Writer, arg string, opts UninstallOptions) error
+	uninstall func(ctx context.Context, w io.Writer, arg string, opts UninstallOptions) error
 }
 
 // Update installs the newest grc.store release of each installed plugin that
@@ -155,7 +155,7 @@ type updater struct {
 // One plugin failing does not stop the others. Update writes a report to w
 // and returns an error wrapping ErrUpdateFailed when any plugin failed.
 func Update(ctx context.Context, w io.Writer, opts UpdateOptions) error {
-	return update(ctx, w, updater{hub: oci.NewClient(), install: FromStore, uninstall: Uninstall}, opts)
+	return update(ctx, w, updater{hub: oci.NewClient(), install: FromStore, uninstall: UninstallContext}, opts)
 }
 
 func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) error {
@@ -195,7 +195,7 @@ func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) err
 		if r.Status == UpdateStatusUpdated || r.Status == UpdateStatusWouldUpdate {
 			r.ConfigPins = olderPins(pins[name], r.To)
 			if opts.Prune {
-				prune(u, m, &r, pins[name], opts.DryRun)
+				prune(ctx, u, m, &r, pins[name], opts.DryRun)
 			}
 			r.RetainedDefault = retainedOtherDefault(m, r.Name, r.coordinate, r.To, opts.DryRun)
 		}
@@ -393,7 +393,7 @@ func retainedOtherDefault(m *manifest.Manifest, name, coordinate, to string, dry
 // what would be pruned, and a version the real run would refuse is reported
 // as a prune error rather than listed. Uninstall's own output is dropped; the
 // result reports each version.
-func prune(u updater, m *manifest.Manifest, r *UpdateResult, pins []ConfigPin, dryRun bool) {
+func prune(ctx context.Context, u updater, m *manifest.Manifest, r *UpdateResult, pins []ConfigPin, dryRun bool) {
 	for _, old := range m.FromCoordinate(r.coordinate) {
 		switch {
 		case manifest.CompareVersions(old.Version, r.To) == 0:
@@ -401,7 +401,7 @@ func prune(u updater, m *manifest.Manifest, r *UpdateResult, pins []ConfigPin, d
 		case pinsVersion(pins, old.Version):
 			r.Kept = append(r.Kept, old.Version)
 		default:
-			if err := u.uninstall(io.Discard, r.Name+"@"+old.Version, UninstallOptions{DryRun: dryRun}); err != nil {
+			if err := u.uninstall(ctx, io.Discard, r.Name+"@"+old.Version, UninstallOptions{DryRun: dryRun}); err != nil {
 				r.PruneErrors = append(r.PruneErrors, fmt.Sprintf("%s: %v", old.Version, err))
 				continue
 			}

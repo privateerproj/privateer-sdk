@@ -102,7 +102,7 @@ func TestPinnedIdentityFor_EmptySignerIdentityInExistingEntry(t *testing.T) {
 	}
 }
 
-// --- writeVerifiedBinary layout tests ---------------------------------------
+// --- writePluginBinary layout tests ---------------------------------------
 
 // Two versions of the same plugin write to distinct per-version paths and so
 // coexist instead of overwriting one another. This per-(name,version) layout is
@@ -113,10 +113,10 @@ func TestWriteVerifiedBinary_VersionsCoexist(t *testing.T) {
 	v1 := filepath.Join("acme/myplugin", "1.0.0", "myplugin")
 	v2 := filepath.Join("acme/myplugin", "2.0.0", "myplugin")
 
-	if err := writeVerifiedBinary(dir, v1, []byte("one")); err != nil {
+	if err := writePluginBinary(dir, v1, []byte("one")); err != nil {
 		t.Fatalf("writing v1: %v", err)
 	}
-	if err := writeVerifiedBinary(dir, v2, []byte("two")); err != nil {
+	if err := writePluginBinary(dir, v2, []byte("two")); err != nil {
 		t.Fatalf("writing v2: %v", err)
 	}
 
@@ -158,7 +158,7 @@ func TestPathContainmentCheck(t *testing.T) {
 func TestWriteVerifiedBinary_CreatesNestedDirs(t *testing.T) {
 	dir := t.TempDir()
 	rel := filepath.Join("ns/id", "3.2.1", "entry")
-	if err := writeVerifiedBinary(dir, rel, []byte("x")); err != nil {
+	if err := writePluginBinary(dir, rel, []byte("x")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, rel)); err != nil {
@@ -206,7 +206,7 @@ func TestCommitVerifiedInstall_CatalogFailureLeavesNothingInstalled(t *testing.T
 	rel := filepath.Join("ossf/scanner", "1.0.0", "scanner")
 	var w bytes.Buffer
 
-	err := commitVerifiedInstall(&w, dir, "ossf/scanner", rel, testVerifiedPlugin(), func() ([]error, error) {
+	err := commitVerifiedInstall(t.Context(), &w, dir, "ossf/scanner", rel, testVerifiedPlugin(), func() ([]error, error) {
 		return nil, errors.New("registry unreachable")
 	})
 	if err == nil || !strings.Contains(err.Error(), "installing catalogs for ossf/scanner:1.0.0") {
@@ -234,7 +234,7 @@ func TestCommitVerifiedInstall_CatalogsFirstThenBinaryAndEntry(t *testing.T) {
 	rel := filepath.Join("ossf/scanner", "1.0.0", "scanner")
 	var w bytes.Buffer
 
-	err := commitVerifiedInstall(&w, dir, "ossf/scanner", rel, testVerifiedPlugin(), func() ([]error, error) {
+	err := commitVerifiedInstall(t.Context(), &w, dir, "ossf/scanner", rel, testVerifiedPlugin(), func() ([]error, error) {
 		if _, err := os.Stat(filepath.Join(dir, rel)); !os.IsNotExist(err) {
 			t.Error("binary already written when catalogs were installed")
 		}
@@ -274,7 +274,7 @@ func TestCommitVerifiedInstall_CatalogFailureKeepsExistingInstall(t *testing.T) 
 			dir := t.TempDir()
 			oldRel := filepath.Join("ossf/scanner", "1.0.0", "scanner")
 			oldBinary := []byte("old-binary")
-			if err := writeVerifiedBinary(dir, oldRel, oldBinary); err != nil {
+			if err := writePluginBinary(dir, oldRel, oldBinary); err != nil {
 				t.Fatal(err)
 			}
 			seeded := manifest.Plugin{
@@ -296,7 +296,7 @@ func TestCommitVerifiedInstall_CatalogFailureKeepsExistingInstall(t *testing.T) 
 			newPlugin := testVerifiedPlugin()
 			newPlugin.Version = tc.newVersion
 			newRel := filepath.Join("ossf/scanner", tc.newVersion, "scanner")
-			err := commitVerifiedInstall(&bytes.Buffer{}, dir, "ossf/scanner", newRel, newPlugin, func() ([]error, error) {
+			err := commitVerifiedInstall(t.Context(), &bytes.Buffer{}, dir, "ossf/scanner", newRel, newPlugin, func() ([]error, error) {
 				return nil, errors.New("registry unreachable")
 			})
 			if err == nil {

@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 
 	"golang.org/x/mod/semver"
 
@@ -153,36 +152,6 @@ func (m *Manifest) Save(binariesPath string) error {
 
 	dest := filepath.Join(binariesPath, filename)
 	return utils.WriteFileAtomic(dest, data, 0o644)
-}
-
-// updateMu serializes the read-modify-write performed by Update. The manifest is
-// rewritten whole, so two unsynchronized Load -> mutate -> Save sequences clobber
-// each other: the second Save overwrites the entry the first added. Update closes
-// that window by re-reading inside the lock.
-//
-// This guards in-process concurrency only (multiple goroutines, e.g. the
-// concurrent installer behind `pvtr install --from-config` / autoinstall). Two
-// separate pvtr processes sharing one binaries dir would still need an OS-level
-// file lock; that is intentionally out of scope here.
-var updateMu sync.Mutex
-
-// Update applies mutate to a freshly-loaded manifest and saves the result while
-// holding updateMu, so concurrent in-process installers serialize cleanly. The
-// load happens INSIDE the lock — callers must route mutations through Update
-// rather than doing their own Load/mutate/Save, or they reintroduce the
-// lost-update race Update exists to prevent.
-func Update(binariesPath string, mutate func(*Manifest) error) error {
-	updateMu.Lock()
-	defer updateMu.Unlock()
-
-	m, err := Load(binariesPath)
-	if err != nil {
-		return err
-	}
-	if err := mutate(m); err != nil {
-		return err
-	}
-	return m.Save(binariesPath)
 }
 
 // Add upserts a plugin entry. The entry is keyed by name@version, so adding a
