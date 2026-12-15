@@ -37,6 +37,10 @@ type removal struct {
 // arg is the plugin's installed name (the grc.store coordinate, or
 // "local/<binary>" for --local installs), optionally with "@<version>".
 //
+// It refuses to run when the active config could not be read: viper would be
+// empty, binaries-path would fall back to the default store, and a same-named
+// plugin there would be removed instead of the one the config names.
+//
 // The manifest is updated first so it never points at a binary that is gone.
 // The lock stays held until its files have been deleted. A binary path is only
 // deleted when it resolves inside the binaries directory, so a tampered
@@ -52,6 +56,9 @@ func Uninstall(w io.Writer, arg string, opts UninstallOptions) error {
 // UninstallContext gives command callers cancellation while waiting for the
 // store lock. After a removal commits, its file cleanup runs to completion.
 func UninstallContext(ctx context.Context, w io.Writer, arg string, opts UninstallOptions) error {
+	if err := EnsureConfigLoaded(); err != nil {
+		return err
+	}
 	name, version, err := parseUninstallArg(arg)
 	if err != nil {
 		return err
