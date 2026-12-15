@@ -52,7 +52,7 @@ func search(ctx context.Context, w io.Writer, hub pluginBrowser, hubURL string, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ensureConfigLoaded(); err != nil {
+	if err := EnsureConfigLoaded(); err != nil {
 		return err
 	}
 	terms := searchTerms(opts.Terms)

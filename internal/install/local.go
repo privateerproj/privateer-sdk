@@ -31,7 +31,7 @@ var ErrUnsignedLocalInstall = errors.New("refusing to install a local plugin bin
 // build, the same trust `pvtr publish` extends. Progress is written to w; the
 // caller owns flushing w.
 func Local(ctx context.Context, w io.Writer, binaryPath string) error {
-	if err := ensureConfigLoaded(); err != nil {
+	if err := EnsureConfigLoaded(); err != nil {
 		return err
 	}
 	if config.RequireSignedPlugins() {

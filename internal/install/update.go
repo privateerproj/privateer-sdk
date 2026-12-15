@@ -162,7 +162,7 @@ func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) err
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ensureConfigLoaded(); err != nil {
+	if err := EnsureConfigLoaded(); err != nil {
 		return err
 	}
 	binDir := config.GetBinariesPath()
