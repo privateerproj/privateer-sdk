@@ -352,63 +352,112 @@ func (v *EvaluationOrchestrator) resolveImports(suite *EvaluationSuite) {
 	if suite.source == nil {
 		return
 	}
-	imported, unmatched := getImportedControls(suite.source, v.referenceCatalogs)
-	if len(unmatched) > 0 {
-		v.config.Logger.Warn("catalog imports reference no loaded catalog; those controls will not be evaluated", "catalog", suite.CatalogId, "unmatched", unmatched)
+	imported := getImportedControls(suite.source, v.referenceCatalogs)
+	if len(imported.unmatched) > 0 {
+		v.config.Logger.Warn("catalog imports reference no loaded catalog; those controls will not be evaluated", "catalog", suite.CatalogId, "unmatched", imported.unmatched)
+	}
+	if len(imported.shadowed) > 0 {
+		v.config.Logger.Warn("catalog imports control ids it also defines; its own controls are evaluated", "catalog", suite.CatalogId, "controls", imported.shadowed)
+	}
+	if len(imported.duplicates) > 0 {
+		v.config.Logger.Warn("catalog imports the same control id more than once; the first copy is evaluated", "catalog", suite.CatalogId, "controls", imported.duplicates)
 	}
 	suite.catalog = suite.source
-	if len(imported) > 0 {
+	suite.importedFrom, suite.importedCatalogs = imported.from, imported.catalogs
+	if len(imported.controls) > 0 {
 		combined := *suite.source
-		combined.Controls = append(append([]gemara.Control{}, suite.source.Controls...), imported...)
+		combined.Controls = append(append([]gemara.Control{}, suite.source.Controls...), imported.controls...)
 		suite.catalog = &combined
 	}
 }
 
-// getImportedControls returns controls from imported catalogs that are listed
-// in the primary catalog's imports, plus the reference ids that matched no
-// loaded catalog. An import names a catalog by its metadata id; embedded
-// catalogs are keyed by that id, declared ones by their coordinate, so a
-// declared catalog is found by scanning values. Two declared versions of the
-// same catalog share a metadata id and cannot be told apart, so that import
-// counts as unmatched rather than silently picking one.
-func getImportedControls(catalog *gemara.ControlCatalog, referenceCatalogs map[string]*gemara.ControlCatalog) (result []gemara.Control, unmatched []string) {
+// importedCatalog is a catalog a suite imports controls from, with the
+// referenceCatalogs key it was found under. For a declared grc.store catalog
+// that key is the coordinate, which carries the version when the catalog's
+// metadata does not.
+type importedCatalog struct {
+	key     string
+	catalog *gemara.ControlCatalog
+}
+
+// importedControls is what a catalog's imports resolve to.
+type importedControls struct {
+	controls   []gemara.Control           // imported controls, in import order
+	from       map[string]string          // control id -> reference id of the catalog it came from
+	catalogs   map[string]importedCatalog // reference id -> that catalog
+	unmatched  []string                   // import reference ids that matched no loaded catalog
+	shadowed   []string                   // imported ids the importing catalog also defines; its own control is kept
+	duplicates []string                   // ids imported more than once; the first copy is kept
+}
+
+// getImportedControls resolves the controls a catalog imports, and records
+// for each one the catalog it came from, in one pass so the two cannot
+// disagree. An import names a catalog by its metadata id; embedded catalogs
+// are keyed by that id, declared ones by their coordinate, so a declared
+// catalog is found by scanning values. Two declared versions of the same
+// catalog share a metadata id and cannot be told apart, so that import counts
+// as unmatched rather than silently picking one. A control id appears in the
+// evaluation at most once: the importing catalog's own control wins over an
+// imported one, and the first import wins over later ones.
+func getImportedControls(catalog *gemara.ControlCatalog, referenceCatalogs map[string]*gemara.ControlCatalog) (result importedControls) {
 	if len(catalog.Imports) == 0 {
-		return nil, nil
+		return result
 	}
+	own := make(map[string]bool, len(catalog.Controls))
+	for _, c := range catalog.Controls {
+		own[c.Id] = true
+	}
+	result.from = make(map[string]string)
+	result.catalogs = make(map[string]importedCatalog)
 	for _, importEntry := range catalog.Imports {
-		refCatalog := findReferenceCatalog(referenceCatalogs, importEntry.ReferenceId)
+		key, refCatalog := findReferenceCatalog(referenceCatalogs, importEntry.ReferenceId)
 		if refCatalog == nil {
-			unmatched = append(unmatched, importEntry.ReferenceId)
+			result.unmatched = append(result.unmatched, importEntry.ReferenceId)
 			continue
 		}
 		for _, mapping := range importEntry.Entries {
 			for i := range refCatalog.Controls {
 				c := refCatalog.Controls[i]
-				if c.Id == mapping.ReferenceId {
-					result = append(result, c)
-					break
+				if c.Id != mapping.ReferenceId {
+					continue
 				}
+				switch {
+				case own[c.Id]:
+					result.shadowed = append(result.shadowed, c.Id)
+				case result.from[c.Id] != "":
+					result.duplicates = append(result.duplicates, c.Id)
+				default:
+					result.controls = append(result.controls, c)
+					result.from[c.Id] = importEntry.ReferenceId
+					result.catalogs[importEntry.ReferenceId] = importedCatalog{key: key, catalog: refCatalog}
+				}
+				break
 			}
 		}
 	}
-	return result, unmatched
+	return result
 }
 
-func findReferenceCatalog(referenceCatalogs map[string]*gemara.ControlCatalog, id string) *gemara.ControlCatalog {
+// findReferenceCatalog returns the catalog an import names, and the
+// referenceCatalogs key it is stored under.
+func findReferenceCatalog(referenceCatalogs map[string]*gemara.ControlCatalog, id string) (string, *gemara.ControlCatalog) {
 	if c, ok := referenceCatalogs[id]; ok {
-		return c
+		return id, c
 	}
-	var found *gemara.ControlCatalog
-	for _, c := range referenceCatalogs {
+	var (
+		foundKey string
+		found    *gemara.ControlCatalog
+	)
+	for key, c := range referenceCatalogs {
 		if c.Metadata.Id != id {
 			continue
 		}
 		if found != nil {
-			return nil // ambiguous
+			return "", nil // ambiguous
 		}
-		found = c
+		foundKey, found = key, c
 	}
-	return found
+	return foundKey, found
 }
 
 // preflightAI refuses a bad AI configuration before any evidence is collected:
@@ -662,27 +711,21 @@ func (v *EvaluationOrchestrator) stampEvaluationLog(suite *EvaluationSuite) {
 	}
 
 	// Every control and requirement in the log uses CatalogId as its
-	// reference-id, so declare it here with the catalog's version. Without
-	// this a reader cannot tell which version of the catalog was evaluated.
-	// Older catalogs have no title, so fall back to the id. A grc.store
-	// catalog is keyed by its coordinate (ns/id@version); when its metadata
-	// has no version, the coordinate's version is the one that was evaluated.
+	// reference-id, except imported ones, which use the id of the catalog
+	// they were imported from. Declare each of those catalogs here with its
+	// version, so a reader can tell which version of each was evaluated.
 	if suite.catalog != nil {
-		title := suite.catalog.Title
-		if title == "" {
-			title = suite.CatalogId
+		refs := []gemara.MappingReference{catalogReference(suite.CatalogId, suite.CatalogId, suite.catalog)}
+		importedIds := make([]string, 0, len(suite.importedCatalogs))
+		for id := range suite.importedCatalogs {
+			importedIds = append(importedIds, id)
 		}
-		version := suite.catalog.Metadata.Version
-		if version == "" {
-			if c, err := ParseCatalogCoordinate(suite.CatalogId); err == nil {
-				version = c.Version
-			}
+		slices.Sort(importedIds)
+		for _, id := range importedIds {
+			imported := suite.importedCatalogs[id]
+			refs = append(refs, catalogReference(id, imported.key, imported.catalog))
 		}
-		suite.EvaluationLog.Metadata.MappingReferences = []gemara.MappingReference{{
-			Id:      suite.CatalogId,
-			Title:   title,
-			Version: version,
-		}}
+		suite.EvaluationLog.Metadata.MappingReferences = refs
 	}
 
 	// The suite aggregates per-evaluation results; mirror that onto the log so
@@ -940,4 +983,23 @@ func (v *EvaluationOrchestrator) setupConfig() {
 			suite.config = v.config
 		}
 	}
+}
+
+// catalogReference describes a catalog for an evaluation log's
+// mapping-references, under the id the log's entries use. Older catalogs have
+// no title, so it falls back to the id. A grc.store catalog is stored under
+// its coordinate (ns/id@version); when its metadata has no version, the
+// coordinate's version is the one that was evaluated.
+func catalogReference(id, key string, catalog *gemara.ControlCatalog) gemara.MappingReference {
+	title := catalog.Title
+	if title == "" {
+		title = id
+	}
+	version := catalog.Metadata.Version
+	if version == "" {
+		if c, err := ParseCatalogCoordinate(key); err == nil {
+			version = c.Version
+		}
+	}
+	return gemara.MappingReference{Id: id, Title: title, Version: version}
 }
