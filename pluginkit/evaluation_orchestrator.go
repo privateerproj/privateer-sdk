@@ -930,8 +930,12 @@ func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result [
 	if !strings.Contains(extension, ".") {
 		extension = fmt.Sprintf(".%s", extension)
 	}
-	dir := path.Join(v.config.WriteDirectory, serviceName)
-	filename := fmt.Sprintf("%s%s", v.ServiceName, extension)
+	// The target's name is the user's, and "owner/repo" is a natural one. It
+	// names one directory and one file, so a separator in it must not make
+	// either a path.
+	name := utils.SafeFileName(serviceName)
+	dir := path.Join(v.config.WriteDirectory, name)
+	filename := fmt.Sprintf("%s%s", name, extension)
 	filepath := path.Join(dir, filename)
 
 	v.config.Logger.Trace("Writing results", "filepath", filepath)
