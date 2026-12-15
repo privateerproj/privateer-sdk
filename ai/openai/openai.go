@@ -155,10 +155,10 @@ func (c *Client) Analyze(ctx context.Context, prompt, content string, schema *pr
 	}
 
 	if httpResp.StatusCode != http.StatusOK {
-		message := strings.TrimSpace(string(respBody))
+		message := provider.ErrorText(string(respBody))
 		var failure chatCompletionsResponse
-		if err := json.Unmarshal(respBody, &failure); err == nil && failure.Error != nil && strings.TrimSpace(failure.Error.Message) != "" {
-			message = failure.Error.Message
+		if err := json.Unmarshal(respBody, &failure); err == nil && failure.Error != nil && provider.ErrorText(failure.Error.Message) != "" {
+			message = provider.ErrorText(failure.Error.Message)
 		}
 		if message == "" {
 			message = fmt.Sprintf("openai returned status %d", httpResp.StatusCode)
