@@ -97,6 +97,10 @@ func (v *Verifier) signer(ctx context.Context, fetched *oci.FetchedIndex, policy
 	indexDigest := fetched.IndexDescriptor.Digest.String()
 
 	if len(fetched.SignatureBundles) == 0 {
+		if fetched.SignaturesTruncated {
+			return "", fmt.Errorf("%w: no signature bundle found within the referrer inspection limit, and the index carries more referrers (a valid signature may exist beyond the limit; the registry may be flooding referrers)",
+				ErrSignatureInvalid)
+		}
 		return "", ErrUnsigned
 	}
 
