@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
+	"github.com/privateerproj/privateer-sdk/internal/verify"
 	"github.com/privateerproj/privateer-sdk/utils"
 )
 
@@ -32,6 +33,12 @@ func installStoreBinary(ctx context.Context, store string, entry manifest.Plugin
 					m.RemoveVersion(installed.Name, installed.Version)
 				}
 			}
+		} else if existing := pinEntry(m, entry.Coordinate); existing != nil && existing.SignerIdentity != "" && existing.SignerIdentity != entry.SignerIdentity {
+			// Another concurrent install may have established a TOFU pin after
+			// verifyAndInstall's unlocked manifest read. Reject before writing
+			// the binary or mutating the manifest.
+			return fmt.Errorf("verifying %s:%s: %w: got %q, pinned %q",
+				entry.Coordinate, entry.Version, verify.ErrIdentityMismatch, entry.SignerIdentity, existing.SignerIdentity)
 		}
 		m.Add(entry)
 		return commitBinary(store, entry.BinaryPath, data, func() error {
