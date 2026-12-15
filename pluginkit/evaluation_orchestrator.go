@@ -887,9 +887,38 @@ func mergeSARIF(docs [][]byte) ([]byte, error) {
 func (v *EvaluationOrchestrator) marshalGemara() ([]byte, error) {
 	logs := make([]gemara.EvaluationLog, 0, len(v.Evaluation_Suites))
 	for _, suite := range v.Evaluation_Suites {
-		logs = append(logs, suite.EvaluationLog)
+		log := suite.EvaluationLog
+		log.Evaluations = slices.Clone(log.Evaluations)
+		for i, source := range log.Evaluations {
+			if source == nil {
+				continue
+			}
+			evaluation := *source
+			evaluation.AssessmentLogs = slices.Clone(evaluation.AssessmentLogs)
+			for j, assessment := range evaluation.AssessmentLogs {
+				evaluation.AssessmentLogs[j] = gemaraOutputAssessment(assessment)
+			}
+			log.Evaluations[i] = &evaluation
+		}
+		logs = append(logs, log)
 	}
 	return yaml.Marshal(logs)
+}
+
+// Gemara requires strings in steps. Describe nil entries in a report-only copy
+// so the original assessment still reflects the registered steps.
+func gemaraOutputAssessment(assessment *gemara.AssessmentLog) *gemara.AssessmentLog {
+	if assessment == nil || !slices.ContainsFunc(assessment.Steps, func(step gemara.AssessmentStep) bool { return step == nil }) {
+		return assessment
+	}
+	output := *assessment
+	output.Steps = slices.Clone(assessment.Steps)
+	for i, step := range output.Steps {
+		if step == nil {
+			output.Steps[i] = gemara.NamedStep("Assessment step is nil", nil)
+		}
+	}
+	return &output
 }
 
 func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result []byte, extension string) error {

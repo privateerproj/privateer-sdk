@@ -64,6 +64,10 @@ either enables it. `vars` merges the two instead (see
 
 The `ai_*` keys a plugin reads are listed in [AI-assisted assessments](ai-assist.md).
 
+If a plugin registers a nil step, `output: gemara` lists it as
+`Assessment step is nil`. An applicable assessment with a nil step reports
+`Unknown` with zero steps executed, including when benchmarking is enabled.
+
 ## Plugin vars
 
 A plugin's settings are the `vars` of its target, on top of the top-level
