@@ -18,9 +18,16 @@ func parseCoordinate(arg string) (namespace, pluginId, version string, err error
 		err = fmt.Errorf("plugin coordinate must not be empty")
 		return
 	}
-	coord, ver, _ := strings.Cut(arg, "@") // version is optional
+	coord, ver, pinned := strings.Cut(arg, "@") // version is optional
 	coord = strings.TrimSpace(coord)
-	version = normalizeVersion(strings.TrimSpace(ver))
+	ver = strings.TrimSpace(ver)
+	// An "@" with nothing after it is a pin that was not finished. Reading it as
+	// "no pin" would install the latest version, which is not what was typed.
+	if pinned && ver == "" {
+		err = fmt.Errorf("%q has an @ with no version after it — use <namespace>/<plugin_id>@<version>, or leave the @ off for the latest", arg)
+		return
+	}
+	version = normalizeVersion(ver)
 
 	namespace, pluginId, ok := strings.Cut(coord, "/")
 	if !ok {
