@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,7 +52,8 @@ func benchmarkCmd(writerFn func() Writer) *cobra.Command {
 			"Takes the path to a compiled plugin binary — the plugin runs as a separate " +
 			"process, so build it first (`make build`, or `go build -o <name> .`) and pass " +
 			"the resulting executable. The named --target (or its legacy alias --service) " +
-			"must exist in the config file so the plugin has its vars, catalogs, and applicability.",
+			"must exist in the config file so the plugin has its vars, catalogs, and applicability. " +
+			"With --json, the report goes to stdout and plugin console output goes to stderr.",
 		Args: cobra.ExactArgs(1),
 		// runtime failures shouldn't reprint usage text
 		SilenceUsage: true,
@@ -80,7 +82,11 @@ func benchmarkCmd(writerFn func() Writer) *cobra.Command {
 				}
 			}
 
-			report, exitCode, err := runBenchmark(binPath, service, writeDir, payloadOnly)
+			pluginStdout := os.Stdout
+			if jsonOut {
+				pluginStdout = os.Stderr
+			}
+			report, exitCode, err := runBenchmark(binPath, service, writeDir, payloadOnly, pluginStdout)
 			if err != nil {
 				return err
 			}
@@ -205,13 +211,13 @@ func benchmarkPluginCmd(binPath, service, writeDir string, payloadOnly bool) *ex
 	return cmd
 }
 
-func benchmarkClientConfig(pluginCmd *exec.Cmd, logger hclog.Logger) *hcplugin.ClientConfig {
+func benchmarkClientConfig(pluginCmd *exec.Cmd, logger hclog.Logger, pluginStdout io.Writer) *hcplugin.ClientConfig {
 	return &hcplugin.ClientConfig{
 		HandshakeConfig: shared.GetHandshakeConfig(),
 		Plugins:         map[string]hcplugin.Plugin{shared.PluginName: &shared.Plugin{}},
 		Cmd:             pluginCmd,
 		Logger:          logger,
-		SyncStdout:      os.Stdout,
+		SyncStdout:      pluginStdout,
 		SyncStderr:      os.Stderr,
 		// benchmarkPluginCmd already seeds cmd.Env from os.Environ() before
 		// appending PVTR_* overrides; skip go-plugin's second os.Environ()
@@ -226,7 +232,7 @@ func benchmarkClientConfig(pluginCmd *exec.Cmd, logger hclog.Logger) *hcplugin.C
 // runBenchmark executes the plugin once in benchmark mode and returns the
 // report it wrote. Failed controls are not errors — benchmarking a failing run
 // is valid — so the plugin's exit code is returned alongside the report.
-func runBenchmark(binPath, service, writeDir string, payloadOnly bool) (*pluginkit.BenchmarkReport, int, error) {
+func runBenchmark(binPath, service, writeDir string, payloadOnly bool, pluginStdout io.Writer) (*pluginkit.BenchmarkReport, int, error) {
 	reportPath := filepath.Join(writeDir, service, pluginkit.BenchmarkFileName)
 	// A reused --write-directory may hold an earlier run's report; clear it so a
 	// run that produces none says so instead of presenting the stale file as its own.
@@ -241,7 +247,7 @@ func runBenchmark(binPath, service, writeDir string, payloadOnly bool) (*plugink
 		Level:  hclog.LevelFromString(viper.GetString("loglevel")),
 		Output: os.Stderr,
 	})
-	client := hcplugin.NewClient(benchmarkClientConfig(pluginCmd, logger))
+	client := hcplugin.NewClient(benchmarkClientConfig(pluginCmd, logger, pluginStdout))
 	defer client.Kill()
 
 	// brackets startup, handshake, and RPC — what the plugin-side total can't see
