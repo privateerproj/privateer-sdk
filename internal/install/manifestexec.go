@@ -50,7 +50,8 @@ func ReadDeclaredCatalogs(ctx context.Context, hostBinaryPath string) ([]string,
 
 func runManifest(ctx context.Context, hostBinaryPath string, flags ...string) (pluginkit.PublishManifest, error) {
 	var zero pluginkit.PublishManifest
-	ctx, cancel := context.WithTimeout(ctx, manifestExecTimeout)
+	parent := ctx
+	ctx, cancel := context.WithTimeout(parent, manifestExecTimeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, hostBinaryPath, append([]string{pluginkit.PublishManifestCommand}, flags...)...)
@@ -62,6 +63,16 @@ func runManifest(ctx context.Context, hostBinaryPath string, flags ...string) (p
 	// report ErrWaitDelay once the delay passes. Everything it printed before
 	// exiting is already in stdout, so that is not a failure.
 	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+		// A plugin stopped by the context reports "signal: killed", which says
+		// nothing about why. Name the timeout, or the caller's cancellation,
+		// and keep the context error so callers can tell them apart.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			name := filepath.Base(hostBinaryPath)
+			if parent.Err() == nil {
+				return zero, fmt.Errorf("%s %s did not finish within %s: %w", name, pluginkit.PublishManifestCommand, manifestExecTimeout, ctxErr)
+			}
+			return zero, fmt.Errorf("%s %s: %w", name, pluginkit.PublishManifestCommand, ctxErr)
+		}
 		if detail := strings.TrimSpace(stderr.String()); detail != "" {
 			return zero, fmt.Errorf("%s %s: %w: %s", filepath.Base(hostBinaryPath), pluginkit.PublishManifestCommand, err, detail)
 		}

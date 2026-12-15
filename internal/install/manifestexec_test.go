@@ -2,6 +2,7 @@ package install
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -116,5 +117,63 @@ echo "plugin declares no grc.store Publisher" >&2; exit 3`,
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// A plugin that never answers fails with the timeout, not "signal: killed",
+// and the error still matches the context error.
+func TestRunPublishManifest_HungPluginReportsTimeout(t *testing.T) {
+	shortenManifestBounds(t, 200*time.Millisecond, 100*time.Millisecond)
+	plugin := stubPlugin(t, "sleep 5\n")
+
+	start := time.Now()
+	_, err := RunPublishManifest(context.Background(), plugin)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want an error matching context.DeadlineExceeded", err)
+	}
+	for _, want := range []string{"plugin publish-manifest", "did not finish within 200ms"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "signal: killed") {
+		t.Errorf("error %q leaks the kill signal instead of the reason", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("took %v, want about the timeout", elapsed)
+	}
+}
+
+// When the caller cancels, the error says the run was cancelled. It must not
+// claim the plugin missed a timeout it was never given the chance to miss.
+func TestRunPublishManifest_CancelledByCaller(t *testing.T) {
+	shortenManifestBounds(t, 10*time.Second, 100*time.Millisecond)
+	plugin := stubPlugin(t, "sleep 5\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(150*time.Millisecond, cancel)
+
+	_, err := RunPublishManifest(ctx, plugin)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want an error matching context.Canceled", err)
+	}
+	if strings.Contains(err.Error(), "did not finish within") {
+		t.Errorf("error %q blames a timeout for a cancellation", err)
+	}
+}
+
+// A deadline the caller set sooner than ours is theirs, not the plugin's
+// 30 seconds, so the error must not quote our figure.
+func TestRunPublishManifest_CallerDeadlineIsNotOurTimeout(t *testing.T) {
+	shortenManifestBounds(t, 10*time.Second, 100*time.Millisecond)
+	plugin := stubPlugin(t, "sleep 5\n")
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	_, err := RunPublishManifest(ctx, plugin)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v, want an error matching context.DeadlineExceeded", err)
+	}
+	if strings.Contains(err.Error(), "did not finish within") {
+		t.Errorf("error %q quotes the plugin timeout for the caller's deadline", err)
 	}
 }
