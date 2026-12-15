@@ -2,6 +2,7 @@ package harness
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/spf13/cobra"
 
@@ -24,7 +25,7 @@ func infoCmd(writerFn func() Writer) *cobra.Command {
 			"against the hub.\n\n" +
 			"Exit status: 0 when the hub publishes the plugin, 1 when it does not (the report is still " +
 			"printed), 3 when the hub cannot be reached or answers with an error, or the manifest cannot " +
-			"be read, and 4 for a usage error such as a malformed coordinate, one with a version, or " +
+			"be read or output cannot be written or flushed, and 4 for a usage error such as a malformed coordinate, one with a version, or " +
 			"an unreadable config.",
 		Example: "  pvtr info openssf/github-repo\n" +
 			"  pvtr info openssf/github-repo --json",
@@ -37,8 +38,11 @@ func infoCmd(writerFn func() Writer) *cobra.Command {
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			w := writerFn()
-			defer func() { _ = w.Flush() }()
-			return infoExitError(install.Info(cmd.Context(), w, args[0], opts))
+			err := install.Info(cmd.Context(), w, args[0], opts)
+			if flushErr := w.Flush(); flushErr != nil && err == nil {
+				err = fmt.Errorf("flushing output: %w", flushErr)
+			}
+			return infoExitError(err)
 		},
 	}
 	cmd.Flags().BoolVar(&opts.JSON, "json", false, "Print the plugin's details as JSON")
