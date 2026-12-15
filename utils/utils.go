@@ -94,6 +94,21 @@ func ReplaceBytesMultipleValues(b []byte, replacer *strings.Replacer) []byte {
 	return []byte(newString)
 }
 
+// SafeFileName returns name as a single path element, for building a file or
+// directory name from a name the user chose, such as a target. Path separators
+// become "_", so "owner/repo" names one directory, not two, and no name can
+// lead out of the directory it is joined to. A name that is empty, "." or ".."
+// is replaced by "_" for the same reason. Every other character is kept, so a
+// name that already was one element, spaces and all, keeps its name.
+func SafeFileName(name string) string {
+	name = strings.NewReplacer("/", "_", `\`, "_", "\x00", "_").Replace(name)
+	switch name {
+	case "", ".", "..":
+		return "_"
+	}
+	return name
+}
+
 // WriteAllowed determines whether a given filepath can be written to.
 func WriteAllowed(path string) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0644)
