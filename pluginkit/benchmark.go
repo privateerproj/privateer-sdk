@@ -93,9 +93,18 @@ func (v *EvaluationOrchestrator) apiCallsReported() (int, bool) {
 	var total int
 	var found bool
 	seen := make(map[uintptr]struct{})
+	counters := make(map[*APICallCounter]struct{})
 	add := func(payload any) {
 		if payload == nil {
 			return
+		}
+		if shared, ok := payload.(interface{ counter() *APICallCounter }); ok {
+			if c := shared.counter(); c != nil {
+				if _, ok := counters[c]; ok {
+					return
+				}
+				counters[c] = struct{}{}
+			}
 		}
 		val := reflect.ValueOf(payload)
 		if val.Kind() == reflect.Pointer || val.Kind() == reflect.UnsafePointer {
@@ -112,12 +121,12 @@ func (v *EvaluationOrchestrator) apiCallsReported() (int, bool) {
 	}
 
 	add(v.Payload)
-	// Each payload a suite loader returned in this run, once. Suites that
-	// share a loader share its payload, and the pointer check above cannot
-	// tell a shared value payload apart, such as a struct that embeds
-	// *APICallCounter as APICallCounter documents, so counting per suite
-	// would add the same calls once for every suite. Suites without a loader
-	// use v.Payload, counted above.
+	// Each payload a suite loader returned in this run. A loader that
+	// fetches once, such as one wrapped in a sync.Once, hands every suite
+	// the same payload. The checks above count that payload once: by its
+	// pointer, or, for a value that embeds *APICallCounter as APICallCounter
+	// documents, by its counter. Suites without a loader use v.Payload,
+	// counted above.
 	for _, payload := range v.suitePayloads {
 		add(payload)
 	}

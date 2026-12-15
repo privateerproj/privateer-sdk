@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -492,8 +493,6 @@ func payloadCounting(calls int64) (any, error) {
 	return counterPayload{Owner: "acme", APICallCounter: counter}, nil
 }
 
-// Separate functions, not closures from one constructor: loaders are told
-// apart by their code.
 func loadFive(*config.Config) (any, error)  { return payloadCounting(5) }
 func loadThree(*config.Config) (any, error) { return payloadCounting(3) }
 func loadFour(*config.Config) (any, error)  { return payloadCounting(4) }
@@ -541,37 +540,64 @@ func benchmarkAPICalls(t *testing.T, orchestratorLoader DataLoader, payloadOnly 
 	return *report.APICalls
 }
 
-// Suites that share a loader share one payload, and its API calls are
-// counted once, not once per suite. The payload is a value, so the pointer
-// check alone cannot see that it is shared.
-func TestBenchmark_SharedValuePayloadCountedOnce(t *testing.T) {
+// loadOnce wraps load in a sync.Once, the way a plugin shares one fetch
+// across suites.
+func loadOnce(load DataLoader) DataLoader {
+	var once sync.Once
+	var data any
+	var err error
+	return func(c *config.Config) (any, error) {
+		once.Do(func() { data, err = load(c) })
+		return data, err
+	}
+}
+
+// Each loader run is counted. A loader wrapped in a sync.Once returns the
+// same payload to every suite, and its API calls are counted once. The
+// payload is a value, so the pointer check alone cannot see that it is
+// shared.
+func TestBenchmark_SuiteLoaderPayloadsCounted(t *testing.T) {
 	ids := []string{"cat-a", "cat-b", "cat-c"}
 
-	t.Run("suites sharing a loader", func(t *testing.T) {
+	t.Run("suites sharing a loader each load", func(t *testing.T) {
 		load := DataLoader(loadFive)
-		if got := benchmarkAPICalls(t, nil, false, ids, []DataLoader{load, load, load}); got != 5 {
-			t.Errorf("api-calls = %d, want 5", got)
+		if got := benchmarkAPICalls(t, nil, false, ids, []DataLoader{load, load, load}); got != 15 {
+			t.Errorf("api-calls = %d, want 15", got)
 		}
 	})
 
-	t.Run("suites sharing the orchestrator's loader", func(t *testing.T) {
+	t.Run("suites sharing the orchestrator's loader each load", func(t *testing.T) {
 		load := DataLoader(loadFive)
-		if got := benchmarkAPICalls(t, load, false, ids, []DataLoader{load, load, load}); got != 5 {
-			t.Errorf("api-calls = %d, want 5", got)
-		}
-	})
-
-	t.Run("payload-only run", func(t *testing.T) {
-		load := DataLoader(loadFive)
-		if got := benchmarkAPICalls(t, nil, true, ids, []DataLoader{load, load, load}); got != 5 {
-			t.Errorf("api-calls = %d, want 5", got)
+		if got := benchmarkAPICalls(t, load, false, ids, []DataLoader{load, load, load}); got != 20 {
+			t.Errorf("api-calls = %d, want 20", got)
 		}
 	})
 
 	t.Run("different loaders are each counted", func(t *testing.T) {
 		loaders := []DataLoader{loadFive, loadThree, loadFive}
-		if got := benchmarkAPICalls(t, loadFour, false, ids, loaders); got != 12 {
-			t.Errorf("api-calls = %d, want 12 (4 orchestrator + 5 shared + 3)", got)
+		if got := benchmarkAPICalls(t, loadFour, false, ids, loaders); got != 17 {
+			t.Errorf("api-calls = %d, want 17 (4 orchestrator + 5 + 3 + 5)", got)
+		}
+	})
+
+	t.Run("sync.Once loader shared by suites", func(t *testing.T) {
+		load := loadOnce(loadFive)
+		if got := benchmarkAPICalls(t, nil, false, ids, []DataLoader{load, load, load}); got != 5 {
+			t.Errorf("api-calls = %d, want 5", got)
+		}
+	})
+
+	t.Run("sync.Once loader shared with the orchestrator", func(t *testing.T) {
+		load := loadOnce(loadFive)
+		if got := benchmarkAPICalls(t, load, false, ids, []DataLoader{load, load, nil}); got != 5 {
+			t.Errorf("api-calls = %d, want 5", got)
+		}
+	})
+
+	t.Run("payload-only run", func(t *testing.T) {
+		load := loadOnce(loadFive)
+		if got := benchmarkAPICalls(t, nil, true, ids, []DataLoader{load, load, load}); got != 5 {
+			t.Errorf("api-calls = %d, want 5", got)
 		}
 	})
 }
