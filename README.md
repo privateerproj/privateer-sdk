@@ -52,6 +52,8 @@ The SDK's `pvtr install` command exits 3 when installation succeeds but flushing
 
 `pvtr update` exits 3 when its text or JSON report cannot be written or flushed. A report error retains any update error and its exit status.
 
+`pvtr update --prune` rechecks the installed release and the versions it plans to remove after downloading the update. It keeps any old entry replaced by another install and reports an incomplete prune. If the new release was removed before pruning, the old versions stay installed.
+
 `results.Summarize` reports an empty result file structure as `Not Run` when it contains an explicit empty suite list. A document without a recognized result structure produces `Unknown` and a parse error. Suites whose changes could not be reverted report `Failed` in the summary.
 
 ## API Reference
