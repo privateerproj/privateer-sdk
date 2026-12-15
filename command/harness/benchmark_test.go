@@ -287,7 +287,7 @@ func TestRunBenchmark_ClearsStaleReport(t *testing.T) {
 	}
 
 	// The binary does not exist, so this run produces no report of its own.
-	report, _, err := runBenchmark(filepath.Join(writeDir, "no-such-plugin"), service, writeDir, false)
+	report, _, err := runBenchmark(filepath.Join(writeDir, "no-such-plugin"), service, writeDir, false, os.Stdout)
 	if err == nil {
 		t.Fatalf("expected an error for a failed run, got report %+v", report)
 	}
@@ -447,7 +447,7 @@ func TestBenchmarkPluginCmd_LogLevelForwarding(t *testing.T) {
 
 	t.Run("benchmark client skips host env re-append", func(t *testing.T) {
 		cmd := benchmarkPluginCmd("/bin/true", "svc", "/tmp/out", false)
-		cfg := benchmarkClientConfig(cmd, hclog.NewNullLogger())
+		cfg := benchmarkClientConfig(cmd, hclog.NewNullLogger(), os.Stdout)
 		if !cfg.SkipHostEnv {
 			t.Error("expected SkipHostEnv=true so go-plugin does not re-append os.Environ() over PVTR_* overrides")
 		}
@@ -455,7 +455,7 @@ func TestBenchmarkPluginCmd_LogLevelForwarding(t *testing.T) {
 
 	t.Run("benchmark client can be stopped with CleanupClients", func(t *testing.T) {
 		cmd := benchmarkPluginCmd("/bin/true", "svc", "/tmp/out", false)
-		cfg := benchmarkClientConfig(cmd, hclog.NewNullLogger())
+		cfg := benchmarkClientConfig(cmd, hclog.NewNullLogger(), os.Stdout)
 		if !cfg.Managed {
 			t.Error("expected Managed=true so an interrupted harness can kill the plugin with hcplugin.CleanupClients")
 		}
