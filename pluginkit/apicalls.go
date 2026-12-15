@@ -43,6 +43,10 @@ func (c *APICallCounter) APICallCount() int {
 	return int(c.n.Load())
 }
 
+// counter returns c. A payload that embeds *APICallCounter gets this method
+// too, so the benchmark can tell that two payload values share one tally.
+func (c *APICallCounter) counter() *APICallCounter { return c }
+
 // Wrap returns base decorated to count every round trip through it. A nil base
 // means http.DefaultTransport, matching http.Client's own behavior. A nil
 // counter returns base undecorated.

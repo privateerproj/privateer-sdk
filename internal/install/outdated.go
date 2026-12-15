@@ -84,9 +84,11 @@ type OutdatedPlugin struct {
 	coordinate string
 }
 
-// Outdated compares the latest installed version of each installed plugin
-// with the latest version grc.store publishes and writes a report to w. It
-// only reads: nothing is installed or changed. A lookup that fails for one
+// Outdated compares the newest grc.store-installed version of each installed
+// plugin (falling back to the latest installed version when a plugin has no
+// grc.store entry, so --local and GitHub Releases installs still appear in the
+// report) with the latest version grc.store publishes and writes a report to w.
+// It only reads: nothing is installed or changed. A lookup that fails for one
 // plugin is reported for that plugin and makes Outdated return an error
 // wrapping ErrHubLookup after the report, so one unreachable entry does not
 // hide the rest.
@@ -97,6 +99,9 @@ func Outdated(ctx context.Context, w io.Writer, opts OutdatedOptions) error {
 func outdated(ctx context.Context, w io.Writer, hub pluginDetailSource, opts OutdatedOptions) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := EnsureConfigLoaded(); err != nil {
+		return err
 	}
 	binDir := config.GetBinariesPath()
 	m, err := manifest.Load(binDir)
@@ -111,7 +116,7 @@ func outdated(ctx context.Context, w io.Writer, hub pluginDetailSource, opts Out
 
 	report := make([]OutdatedPlugin, 0, len(names))
 	for _, name := range names {
-		report = append(report, checkOutdated(ctx, hub, m.Latest(name)))
+		report = append(report, checkOutdated(ctx, hub, entryToCheck(m, name)))
 	}
 
 	if opts.JSON {
@@ -174,6 +179,29 @@ func pluginsToCheck(m *manifest.Manifest, binDir string, requested []string) ([]
 	}
 	sort.Strings(names)
 	return names, nil
+}
+
+// entryToCheck selects the manifest entry for name that outdated and update
+// compare against grc.store: the highest installed version with a non-empty
+// grc.store Coordinate, or the highest installed version overall when no
+// grc.store-sourced entry exists (preserving skipped status reporting for
+// --local and GitHub Releases installs).
+func entryToCheck(m *manifest.Manifest, name string) *manifest.Plugin {
+	if m == nil {
+		return nil
+	}
+	versions := m.Versions(name)
+	if len(versions) == 0 {
+		return nil
+	}
+	for i := len(versions) - 1; i >= 0; i-- {
+		if versions[i].Coordinate != "" {
+			entry := versions[i]
+			return &entry
+		}
+	}
+	latest := versions[len(versions)-1]
+	return &latest
 }
 
 // checkOutdated compares one installed entry with the hub's record.

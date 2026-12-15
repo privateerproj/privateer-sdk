@@ -25,7 +25,15 @@ func getPluginCatalogs(dataDir string, files fs.FS) (catalogs []*gemara.ControlC
 	// fs.FS paths use forward slashes on every OS, but plugins usually build
 	// dataDir with filepath.Join, which gives data\catalogs on Windows.
 	dataDir = filepath.ToSlash(dataDir)
-	dir, err := fs.ReadDir(files, dataDir)
+	entries, err := fs.ReadDir(files, dataDir)
+	// Only .yaml and .yml files are catalogs. A README or a subdirectory kept
+	// next to them is skipped rather than parsed.
+	var dir []fs.DirEntry
+	for _, entry := range entries {
+		if ext := path.Ext(entry.Name()); !entry.IsDir() && (ext == ".yaml" || ext == ".yml") {
+			dir = append(dir, entry)
+		}
+	}
 	// Check if files are in the right place
 	if err != nil || len(dir) == 0 {
 		return nil, fmt.Errorf("no contents found in directory: %s", dataDir)

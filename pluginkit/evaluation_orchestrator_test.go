@@ -1,9 +1,12 @@
 package pluginkit
 
 import (
+	"bytes"
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -540,7 +543,7 @@ func BenchmarkGetImportedControls(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = getImportedControls(primary, refs)
+		_ = getImportedControls(primary, refs)
 	}
 }
 
@@ -1064,6 +1067,72 @@ func TestEvaluationOrchestrator_StampEvaluationLog(t *testing.T) {
 		}
 	})
 
+	t.Run("declares the evaluated catalog in mapping-references", func(t *testing.T) {
+		orchestrator := newOrchestrator()
+		catalog := &gemara.ControlCatalog{
+			Title:    "Test Catalog",
+			Metadata: gemara.Metadata{Id: "test-catalog", Version: "2026.08"},
+		}
+		suite := &EvaluationSuite{CatalogId: "test-catalog", catalog: catalog}
+
+		orchestrator.stampEvaluationLog(suite)
+
+		want := []gemara.MappingReference{{Id: "test-catalog", Title: "Test Catalog", Version: "2026.08"}}
+		if got := suite.EvaluationLog.Metadata.MappingReferences; !reflect.DeepEqual(got, want) {
+			t.Errorf("expected mapping-references %+v, got %+v", want, got)
+		}
+	})
+
+	t.Run("uses the catalog id as title when the catalog has none", func(t *testing.T) {
+		orchestrator := newOrchestrator()
+		catalog := &gemara.ControlCatalog{Metadata: gemara.Metadata{Id: "old-catalog", Version: "2026.02"}}
+		suite := &EvaluationSuite{CatalogId: "old-catalog", catalog: catalog}
+
+		orchestrator.stampEvaluationLog(suite)
+
+		refs := suite.EvaluationLog.Metadata.MappingReferences
+		if len(refs) != 1 || refs[0].Title != "old-catalog" {
+			t.Errorf("expected catalog id as title, got %+v", refs)
+		}
+	})
+
+	t.Run("takes the version from a grc.store coordinate when metadata has none", func(t *testing.T) {
+		orchestrator := newOrchestrator()
+		catalog := &gemara.ControlCatalog{Metadata: gemara.Metadata{Id: "osps-baseline"}}
+		suite := &EvaluationSuite{CatalogId: "openssf/osps-baseline@v2026.08.28", catalog: catalog}
+
+		orchestrator.stampEvaluationLog(suite)
+
+		refs := suite.EvaluationLog.Metadata.MappingReferences
+		if len(refs) != 1 || refs[0].Version != "v2026.08.28" {
+			t.Errorf("expected the coordinate's version, got %+v", refs)
+		}
+	})
+
+	t.Run("leaves the version empty for an embedded catalog without one", func(t *testing.T) {
+		orchestrator := newOrchestrator()
+		catalog := &gemara.ControlCatalog{Metadata: gemara.Metadata{Id: "embedded-catalog"}}
+		suite := &EvaluationSuite{CatalogId: "embedded-catalog", catalog: catalog}
+
+		orchestrator.stampEvaluationLog(suite)
+
+		refs := suite.EvaluationLog.Metadata.MappingReferences
+		if len(refs) != 1 || refs[0].Version != "" {
+			t.Errorf("expected an empty version, got %+v", refs)
+		}
+	})
+
+	t.Run("adds no mapping-references when there is no catalog", func(t *testing.T) {
+		orchestrator := newOrchestrator()
+		suite := &EvaluationSuite{CatalogId: "test-catalog"}
+
+		orchestrator.stampEvaluationLog(suite)
+
+		if refs := suite.EvaluationLog.Metadata.MappingReferences; len(refs) != 0 {
+			t.Errorf("expected no mapping-references, got %+v", refs)
+		}
+	})
+
 	t.Run("author id uses the publish coordinate when Publisher is set", func(t *testing.T) {
 		orchestrator := newOrchestrator()
 		orchestrator.Publisher = "test-org"
@@ -1217,6 +1286,124 @@ func TestEvaluationOrchestrator_WriteResults_IncludePayload(t *testing.T) {
 	})
 }
 
+// unencodablePayload is shaped like a plugin payload that keeps its API
+// client in an exported field. Neither encoder can write a func, so the
+// client cannot be written as json or yaml.
+type unencodablePayload struct {
+	Client *http.Client
+	Hook   func()
+	Owner  string
+}
+
+// writeUnencodable writes results with an unencodable payload included and
+// returns the orchestrator, the results file, the log and the WriteResults
+// error.
+func writeUnencodable(t *testing.T, output string) (*EvaluationOrchestrator, string, string, error) {
+	t.Helper()
+	tmpDir := t.TempDir()
+	var log bytes.Buffer
+	cfg := setBasicConfig()
+	cfg.Output = output
+	cfg.Write = true
+	cfg.WriteDirectory = tmpDir
+	cfg.IncludePayload = true
+	cfg.Logger = hclog.New(&hclog.LoggerOptions{Output: &log, Level: hclog.Error})
+
+	payload := &unencodablePayload{Client: &http.Client{}, Hook: func() {}, Owner: "acme"}
+	orchestrator := &EvaluationOrchestrator{
+		ServiceName: "test-service",
+		PluginName:  "test-plugin",
+		Payload:     payload,
+		config:      cfg,
+	}
+	orchestrator.Evaluation_Suites = []*EvaluationSuite{
+		{CatalogId: "test-catalog", EvaluationLog: createTestEvalLog(), config: cfg},
+	}
+	err := orchestrator.WriteResults()
+	return orchestrator, filepath.Join(tmpDir, "test-service", "test-service."+output), log.String(), err
+}
+
+// A payload the encoder cannot write used to fail WriteResults, so the run
+// lost every result and exited with InternalError even when all its controls
+// passed.
+func TestEvaluationOrchestrator_WriteResults_UnencodablePayload(t *testing.T) {
+	for _, output := range []string{"json", "yaml"} {
+		t.Run("results are written without the payload as "+output, func(t *testing.T) {
+			orchestrator, resultPath, log, err := writeUnencodable(t, output)
+			if err != nil {
+				t.Fatalf("WriteResults failed: %v", err)
+			}
+
+			data, err := os.ReadFile(resultPath)
+			if err != nil {
+				t.Fatalf("expected results at %s: %v", resultPath, err)
+			}
+			if !strings.Contains(string(data), "test-catalog") {
+				t.Errorf("results should hold the evaluation suites, got:\n%s", data)
+			}
+			if strings.Contains(string(data), "acme") || strings.Contains(string(data), "payload") {
+				t.Errorf("the payload should be left out, got:\n%s", data)
+			}
+			if !strings.Contains(log, "payload cannot be written") {
+				t.Errorf("leaving the payload out should be logged at error level, got log:\n%s", log)
+			}
+			if _, ok := orchestrator.Payload.(*unencodablePayload); !ok {
+				t.Errorf("Payload should be restored after WriteResults, got %T", orchestrator.Payload)
+			}
+		})
+	}
+
+	t.Run("a payload that can be written is not logged", func(t *testing.T) {
+		var log bytes.Buffer
+		v := &EvaluationOrchestrator{Payload: map[string]string{"owner": "acme"}, config: setBasicConfig()}
+		v.config.Logger = hclog.New(&hclog.LoggerOptions{Output: &log, Level: hclog.Error})
+
+		data, err := v.marshalEnvelope(json.Marshal)
+		if err != nil {
+			t.Fatalf("marshalEnvelope failed: %v", err)
+		}
+		if !strings.Contains(string(data), "acme") {
+			t.Errorf("an encodable payload should be included, got %s", data)
+		}
+		if log.Len() != 0 {
+			t.Errorf("nothing should be logged, got:\n%s", log.String())
+		}
+	})
+
+	t.Run("an envelope that cannot be written without the payload is still an error", func(t *testing.T) {
+		payload := &unencodablePayload{Owner: "acme"}
+		v := &EvaluationOrchestrator{Payload: payload, config: setBasicConfig()}
+		calls := 0
+		failing := func(any) ([]byte, error) {
+			calls++
+			return nil, errors.New("encoder broken")
+		}
+
+		data, err := v.marshalEnvelope(failing)
+		if err == nil || data != nil {
+			t.Fatalf("marshalEnvelope = %q, %v; want the encoder's error", data, err)
+		}
+		if calls != 2 {
+			t.Errorf("encoder called %d times, want 2 (with and without the payload)", calls)
+		}
+		if v.Payload != payload {
+			t.Errorf("Payload should be restored, got %v", v.Payload)
+		}
+	})
+
+	t.Run("an error without a payload is returned as is", func(t *testing.T) {
+		v := &EvaluationOrchestrator{config: setBasicConfig()}
+		calls := 0
+		_, err := v.marshalEnvelope(func(any) ([]byte, error) {
+			calls++
+			return nil, errors.New("encoder broken")
+		})
+		if err == nil || calls != 1 {
+			t.Errorf("err = %v after %d calls, want the encoder's error after 1", err, calls)
+		}
+	})
+}
+
 // A suite that cannot run must not report a passing run. Mobilize logs the
 // error rather than returning it, so the outcome has to live on the suite.
 func TestMobilize_SuiteThatCannotRunFailsTheRun(t *testing.T) {
@@ -1244,7 +1431,7 @@ func TestMobilize_SuiteThatCannotRunFailsTheRun(t *testing.T) {
 	}
 }
 
-func TestLoadPayload_DeduplicatesOrchestratorAndSuiteLoader(t *testing.T) {
+func TestLoadPayload_SuiteLoaderRunsEvenWhenOrchestratorUsesIt(t *testing.T) {
 	callCount := 0
 	sharedLoader := func(cfg *config.Config) (any, error) {
 		callCount++
@@ -1263,8 +1450,8 @@ func TestLoadPayload_DeduplicatesOrchestratorAndSuiteLoader(t *testing.T) {
 		t.Fatalf("unexpected error from loadPayload: %v", err)
 	}
 
-	if callCount != 1 {
-		t.Errorf("expected sharedLoader to be called once, got %d", callCount)
+	if callCount != 2 {
+		t.Errorf("expected sharedLoader to be called twice, got %d", callCount)
 	}
 	if orchestrator.Payload != "shared-data" {
 		t.Errorf("expected orchestrator.Payload to be 'shared-data', got %v", orchestrator.Payload)
@@ -1277,7 +1464,7 @@ func TestLoadPayload_DeduplicatesOrchestratorAndSuiteLoader(t *testing.T) {
 	}
 }
 
-func TestLoadPayload_DeduplicatesAcrossSuites(t *testing.T) {
+func TestLoadPayload_SharedLoaderRunsOncePerSuite(t *testing.T) {
 	callCount := 0
 	customLoader := func(cfg *config.Config) (any, error) {
 		callCount++
@@ -1296,8 +1483,8 @@ func TestLoadPayload_DeduplicatesAcrossSuites(t *testing.T) {
 		t.Fatalf("unexpected error from loadPayload: %v", err)
 	}
 
-	if callCount != 1 {
-		t.Errorf("expected customLoader to be called once across 3 suites, got %d", callCount)
+	if callCount != 3 {
+		t.Errorf("expected customLoader to be called once per suite, 3 times, got %d", callCount)
 	}
 	for i, suite := range orchestrator.possibleSuites {
 		if suite.payload != "custom-data" {
@@ -1330,8 +1517,8 @@ func TestLoadPayload_DistinctLoadersExecutedIndependently(t *testing.T) {
 		t.Fatalf("unexpected error from loadPayload: %v", err)
 	}
 
-	if countA != 1 {
-		t.Errorf("expected loaderA to be called 1 time, got %d", countA)
+	if countA != 2 {
+		t.Errorf("expected loaderA to be called 2 times, got %d", countA)
 	}
 	if countB != 1 {
 		t.Errorf("expected loaderB to be called 1 time, got %d", countB)
@@ -1341,6 +1528,165 @@ func TestLoadPayload_DistinctLoadersExecutedIndependently(t *testing.T) {
 	}
 	if orchestrator.possibleSuites[2].payload != "payload-B" {
 		t.Errorf("expected suite-B1 to have 'payload-B'")
+	}
+}
+
+// repoLoader loads one repository. A plugin passes its Load method as the
+// DataLoader, one value per repository, so every loader shares Load's code.
+type repoLoader struct {
+	name  string
+	calls int
+}
+
+func (r *repoLoader) Load(*config.Config) (any, error) {
+	r.calls++
+	return r.name, nil
+}
+
+// loaderFor builds a loader for one name. It is not inlined, so every loader
+// it returns shares one function literal's code.
+//
+//go:noinline
+func loaderFor(name string, calls *int) DataLoader {
+	return func(*config.Config) (any, error) {
+		*calls++
+		return name, nil
+	}
+}
+
+// Loaders that share code but not captured state each load their own payload.
+func TestLoadPayload_LoadersSharingCodeLoadSeparately(t *testing.T) {
+	repoA, repoB := &repoLoader{name: "repo-a"}, &repoLoader{name: "repo-b"}
+	var helperCalls, loopCalls int
+	var loop []DataLoader
+	for _, name := range []string{"loop-a", "loop-b"} {
+		loop = append(loop, func(*config.Config) (any, error) {
+			loopCalls++
+			return name, nil
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		a, b   DataLoader
+		wantA  string
+		wantB  string
+		called func() int
+	}{
+		{"method values", repoA.Load, repoB.Load, "repo-a", "repo-b", func() int { return repoA.calls + repoB.calls }},
+		{"closures from a helper", loaderFor("helper-a", &helperCalls), loaderFor("helper-b", &helperCalls), "helper-a", "helper-b", func() int { return helperCalls }},
+		{"closures in a loop", loop[0], loop[1], "loop-a", "loop-b", func() int { return loopCalls }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := &EvaluationOrchestrator{possibleSuites: []*EvaluationSuite{
+				{CatalogId: "suite-A", loader: tc.a},
+				{CatalogId: "suite-B", loader: tc.b},
+			}}
+			if err := o.loadPayload(o.possibleSuites); err != nil {
+				t.Fatalf("loadPayload: %v", err)
+			}
+			if got := o.possibleSuites[0].payload; got != tc.wantA {
+				t.Errorf("suite-A payload = %v, want %s", got, tc.wantA)
+			}
+			if got := o.possibleSuites[1].payload; got != tc.wantB {
+				t.Errorf("suite-B payload = %v, want %s", got, tc.wantB)
+			}
+			if got := tc.called(); got != 2 {
+				t.Errorf("loaders ran %d times, want 2", got)
+			}
+		})
+	}
+
+	t.Run("orchestrator and suite method values", func(t *testing.T) {
+		repoA, repoB := &repoLoader{name: "repo-a"}, &repoLoader{name: "repo-b"}
+		o := &EvaluationOrchestrator{loader: repoA.Load, possibleSuites: []*EvaluationSuite{
+			{CatalogId: "suite-B", loader: repoB.Load},
+		}}
+		if err := o.loadPayload(o.possibleSuites); err != nil {
+			t.Fatalf("loadPayload: %v", err)
+		}
+		if o.Payload != "repo-a" || o.possibleSuites[0].payload != "repo-b" {
+			t.Errorf("orchestrator payload = %v, suite-B payload = %v; want repo-a, repo-b", o.Payload, o.possibleSuites[0].payload)
+		}
+	})
+}
+
+var sharedLoaderCalls int
+
+func loadShared(*config.Config) (any, error) {
+	sharedLoaderCalls++
+	return "shared", nil
+}
+
+// One loader passed to AddLoader and to several suites runs once for the
+// orchestrator and once for each suite that has it, whether it is a
+// top-level function or a method value kept in a variable.
+func TestLoadPayload_ReusedLoaderLoadsOncePerSuite(t *testing.T) {
+	repo := &repoLoader{name: "repo"}
+	method := DataLoader(repo.Load)
+	sharedLoaderCalls = 0
+	for _, tc := range []struct {
+		name   string
+		loader DataLoader
+		want   string
+		called func() int
+	}{
+		{"top-level function", loadShared, "shared", func() int { return sharedLoaderCalls }},
+		{"method value", method, "repo", func() int { return repo.calls }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := &EvaluationOrchestrator{loader: tc.loader, possibleSuites: []*EvaluationSuite{
+				{CatalogId: "suite-1", loader: tc.loader},
+				{CatalogId: "suite-2", loader: tc.loader},
+				{CatalogId: "suite-3"},
+			}}
+			if err := o.loadPayload(o.possibleSuites); err != nil {
+				t.Fatalf("loadPayload: %v", err)
+			}
+			if got := tc.called(); got != 3 {
+				t.Errorf("loader ran %d times, want 3", got)
+			}
+			for _, suite := range o.possibleSuites {
+				if suite.payload != tc.want {
+					t.Errorf("%s payload = %v, want %s", suite.CatalogId, suite.payload, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// Each catalog's steps judge the data its own loader returned, so one
+// repository's result never describes another repository.
+func TestMobilize_EachSuiteJudgesItsOwnLoadersData(t *testing.T) {
+	cfg := setBasicConfig()
+	cfg.Write = false
+	cfg.Policy.ControlCatalogs = []string{"cat-a", "cat-b"}
+	expect := func(want string) gemara.AssessmentStep {
+		return func(payload any) (gemara.Result, string, gemara.ConfidenceLevel) {
+			if payload != want {
+				return gemara.Failed, fmt.Sprintf("judged %v instead of %s", payload, want), gemara.High
+			}
+			return gemara.Passed, "judged " + want, gemara.High
+		}
+	}
+	repoA, repoB := &repoLoader{name: "repo-a"}, &repoLoader{name: "repo-b"}
+	catA, catB := getTestCatalogWithID("cat-a"), getTestCatalogWithID("cat-b")
+	o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
+		{CatalogId: "cat-a", catalog: catA, source: catA, config: cfg, loader: repoA.Load,
+			steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {expect("repo-a")}}},
+		{CatalogId: "cat-b", catalog: catB, source: catB, config: cfg, loader: repoB.Load,
+			steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {expect("repo-b")}}},
+	}}
+	if err := o.Mobilize(); err != nil {
+		t.Fatalf("Mobilize: %v", err)
+	}
+	if len(o.Evaluation_Suites) != 2 {
+		t.Fatalf("got %d suites, want 2", len(o.Evaluation_Suites))
+	}
+	for _, suite := range o.Evaluation_Suites {
+		if suite.Result != gemara.Passed {
+			msg := suite.EvaluationLog.Evaluations[0].AssessmentLogs[0].Message
+			t.Errorf("%s: %v: %s", suite.CatalogId, suite.Result, msg)
+		}
 	}
 }
 
@@ -1372,7 +1718,7 @@ func TestLoadPayload_ErrorPropagates(t *testing.T) {
 	})
 }
 
-func TestBenchmark_APICallReporter_DeduplicatedPayloadDoesNotDoubleCount(t *testing.T) {
+func TestBenchmark_APICallReporter_EachLoaderRunIsCounted(t *testing.T) {
 	callCount := 0
 	countingLoader := func(_ *config.Config) (any, error) {
 		callCount++
@@ -1391,16 +1737,16 @@ func TestBenchmark_APICallReporter_DeduplicatedPayloadDoesNotDoubleCount(t *test
 		t.Fatalf("loadPayload failed: %v", err)
 	}
 
-	if callCount != 1 {
-		t.Fatalf("expected countingLoader to be called once, got %d", callCount)
+	if callCount != 3 {
+		t.Fatalf("expected countingLoader to be called 3 times, got %d", callCount)
 	}
 
 	calls, ok := orchestrator.apiCallsReported()
 	if !ok {
 		t.Fatal("expected apiCallsReported to return true")
 	}
-	if calls != 7 {
-		t.Errorf("expected total api calls to be 7, got %d (double counting occurred)", calls)
+	if calls != 21 {
+		t.Errorf("expected total api calls to be 21, 7 for each of 3 loads, got %d", calls)
 	}
 }
 
@@ -1509,15 +1855,15 @@ func TestMobilize_LoadsOnlyRequestedSuites(t *testing.T) {
 		}
 	})
 
-	t.Run("loader shared by requested suites runs once", func(t *testing.T) {
+	t.Run("loader shared by requested suites runs once per suite", func(t *testing.T) {
 		var calls int
 		loader := DataLoader(func(_ *config.Config) (any, error) { calls++; return "payload", nil })
 		o, err := run(t, []string{"cat-a", "cat-b"}, loader, loader)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if calls != 1 {
-			t.Errorf("shared loader ran %d times, want 1", calls)
+		if calls != 2 {
+			t.Errorf("shared loader ran %d times, want 2", calls)
 		}
 		if len(o.Evaluation_Suites) != 2 {
 			t.Errorf("evaluated %d suites, want 2", len(o.Evaluation_Suites))

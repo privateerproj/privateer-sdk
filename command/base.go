@@ -29,6 +29,10 @@ func SetBase(cmd *cobra.Command) {
 	_ = viper.BindPFlag("loglevel", cmd.PersistentFlags().Lookup("loglevel"))
 
 	cmd.PersistentFlags().BoolP("help", "h", false, "Give me a heading! Help for the specified command")
+
+	// Let config.NewConfig and subprocess launchers distinguish an explicit
+	// --loglevel flag from its default and config values.
+	configload.BindBaseFlags(cmd.PersistentFlags())
 }
 
 // SetRunFlags registers the execution-specific flags on the command that runs a

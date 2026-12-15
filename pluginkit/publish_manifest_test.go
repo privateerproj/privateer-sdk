@@ -78,6 +78,26 @@ func TestPublishManifest_DerivesEverythingFromFieldsAndCatalog(t *testing.T) {
 	}
 }
 
+// grc.store serves a catalog under slug(metadata.id), so a mixed-case id must
+// publish the slug: install fetches the evaluates coordinate and would otherwise
+// look for a catalog that does not exist.
+func TestPublishManifest_SlugsTheCatalogID(t *testing.T) {
+	orch := orchestratorWithCatalog("CCC.ObjStor.CN", "2026.04", "CCC.ObjStor.C01")
+	orch.Publisher = "acme"
+	setCatalogAuthor(orch, "CCC.ObjStor.CN", "finos-ccc")
+
+	m, err := orch.PublishManifest()
+	if err != nil {
+		t.Fatalf("PublishManifest: %v", err)
+	}
+	if len(m.Evaluates) != 1 {
+		t.Fatalf("expected 1 evaluates entry, got %d", len(m.Evaluates))
+	}
+	if got := m.Evaluates[0].Catalog; got != "finos-ccc/ccc.objstor.cn" {
+		t.Errorf("catalog = %q, want finos-ccc/ccc.objstor.cn (the grc.store slug)", got)
+	}
+}
+
 func TestPublishManifest_FailsClosed(t *testing.T) {
 	t.Run("no publisher", func(t *testing.T) {
 		orch := orchestratorWithCatalog("c", "1", "R1") // PluginName set, Publisher not
@@ -290,6 +310,80 @@ func TestPublishManifest_CatalogNamespaces(t *testing.T) {
 			t.Errorf("expected 'not a valid namespace' error, got: %v", err)
 		}
 	})
+
+	// The hub serves namespaces in slug form, so a raw author id or override
+	// like "FINOS" or "FINOS CCC" names a coordinate nothing can fetch.
+	t.Run("author id that is not a slug errors", func(t *testing.T) {
+		orch := orchestratorWithCatalog("some-catalog", "1.0", "REQ-1")
+		orch.Publisher = "acme"
+		setCatalogAuthor(orch, "some-catalog", "FINOS CCC")
+
+		_, err := orch.PublishManifest()
+		if err == nil {
+			t.Fatal("expected error for a non-slug author id, got nil")
+		}
+		if !strings.Contains(err.Error(), "not a grc.store slug") {
+			t.Errorf("expected a slug error, got: %v", err)
+		}
+	})
+
+	t.Run("invalid override that is not a slug errors", func(t *testing.T) {
+		orch := orchestratorWithCatalog("some-catalog", "1.0", "REQ-1")
+		orch.Publisher = "acme"
+		orch.CatalogNamespaces = map[string]string{"some-catalog": "FINOS"}
+
+		_, err := orch.PublishManifest()
+		if err == nil {
+			t.Fatal("expected error for non-slug override, got nil")
+		}
+		if !strings.Contains(err.Error(), "not a valid namespace") {
+			t.Errorf("expected 'not a valid namespace' error, got: %v", err)
+		}
+	})
+}
+
+// Two raw ids can slug to one hub coordinate even though AddReferenceCatalogs
+// dedupes only the exact id. Publishing both would emit duplicate evaluates
+// entries and mix one catalog's requirement ids into the other.
+func TestPublishManifest_RejectsCollidingCatalogCoordinates(t *testing.T) {
+	for _, pair := range [][2]string{{"a_b", "a-b"}, {"CCC.X", "ccc.x"}} {
+		t.Run(pair[0]+" and "+pair[1], func(t *testing.T) {
+			orch := orchestratorWithCatalog(pair[0], "1.0", "R1")
+			orch.Publisher = "acme"
+			setCatalogAuthor(orch, pair[0], "acme")
+			orch.referenceCatalogs[pair[1]] = &gemara.ControlCatalog{
+				Metadata: gemara.Metadata{Id: pair[1], Version: "1.0", Author: gemara.Actor{Id: "acme"}},
+				Controls: []gemara.Control{{Id: "R2", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "R2.T01"}}}},
+			}
+
+			_, err := orch.PublishManifest()
+			if err == nil {
+				t.Fatalf("expected an error for %q and %q resolving to one coordinate", pair[0], pair[1])
+			}
+			if !strings.Contains(err.Error(), "both resolve to") {
+				t.Errorf("expected a collision error, got: %v", err)
+			}
+		})
+	}
+
+	// Different namespaces are different coordinates, so there is no collision.
+	t.Run("distinct namespaces do not collide", func(t *testing.T) {
+		orch := orchestratorWithCatalog("a_b", "1.0", "R1")
+		orch.Publisher = "acme"
+		setCatalogAuthor(orch, "a_b", "one")
+		orch.referenceCatalogs["a-b"] = &gemara.ControlCatalog{
+			Metadata: gemara.Metadata{Id: "a-b", Version: "1.0", Author: gemara.Actor{Id: "two"}},
+			Controls: []gemara.Control{{Id: "R2", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "R2.T01"}}}},
+		}
+
+		m, err := orch.PublishManifest()
+		if err != nil {
+			t.Fatalf("PublishManifest: %v", err)
+		}
+		if len(m.Evaluates) != 2 {
+			t.Fatalf("expected 2 evaluates entries, got %d", len(m.Evaluates))
+		}
+	})
 }
 
 // TestAddEvaluationSuite_ImportedControlsStillEvaluated verifies that the
@@ -340,5 +434,172 @@ func TestDeclaredCatalogs(t *testing.T) {
 	}
 	if got := v.DeclaredCatalogs(); !slices.Equal(got, want) {
 		t.Fatalf("got %v, want %v in declaration order", got, want)
+	}
+}
+
+// TestImportedControlsReferenceTheirSourceCatalog checks that an evaluation log
+// names the catalog an imported control came from, and declares that catalog
+// with its version, instead of claiming the control for the importing catalog.
+func TestImportedControlsReferenceTheirSourceCatalog(t *testing.T) {
+	orch := orchestratorWithImportingCatalog()
+	orch.config = setBasicConfig()
+
+	steps := map[string][]gemara.AssessmentStep{
+		"P-1.T01": {step_Pass},
+		"I-1.T01": {step_Pass},
+	}
+	if err := orch.AddEvaluationSuite("primary", nil, steps); err != nil {
+		t.Fatalf("AddEvaluationSuite: %v", err)
+	}
+	suite := orch.possibleSuites[0]
+	orch.resolveImports(suite)
+
+	evalLog, err := suite.setupEvalLog(steps)
+	if err != nil {
+		t.Fatalf("setupEvalLog: %v", err)
+	}
+	want := map[string]string{"P-1": "primary", "I-1": "imported"}
+	for _, evaluation := range evalLog.Evaluations {
+		ref, ok := want[evaluation.Control.EntryId]
+		if !ok {
+			t.Errorf("unexpected control %q in the log", evaluation.Control.EntryId)
+			continue
+		}
+		if evaluation.Control.ReferenceId != ref {
+			t.Errorf("control %s: reference-id = %q, want %q", evaluation.Control.EntryId, evaluation.Control.ReferenceId, ref)
+		}
+		for _, assessment := range evaluation.AssessmentLogs {
+			if assessment.Requirement.ReferenceId != ref {
+				t.Errorf("requirement %s: reference-id = %q, want %q", assessment.Requirement.EntryId, assessment.Requirement.ReferenceId, ref)
+			}
+		}
+		delete(want, evaluation.Control.EntryId)
+	}
+	if len(want) != 0 {
+		t.Errorf("controls missing from the log: %v", want)
+	}
+
+	orch.stampEvaluationLog(suite)
+	wantRefs := []gemara.MappingReference{
+		{Id: "primary", Title: "primary", Version: "1.0"},
+		{Id: "imported", Title: "imported", Version: "2.0"},
+	}
+	if got := suite.EvaluationLog.Metadata.MappingReferences; !reflect.DeepEqual(got, wantRefs) {
+		t.Errorf("mapping-references = %+v, want %+v", got, wantRefs)
+	}
+}
+
+// TestImportedControls_OwnControlWins checks a control id the importing catalog
+// also defines: it is evaluated once, as the importing catalog's own control,
+// with that catalog's requirements and reference-id.
+func TestImportedControls_OwnControlWins(t *testing.T) {
+	primary := &gemara.ControlCatalog{
+		Metadata: gemara.Metadata{Id: "primary", Version: "1.0"},
+		Controls: []gemara.Control{{Id: "X-1", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "X-1.OWN"}}}},
+		Imports: []gemara.MultiEntryMapping{{
+			ReferenceId: "imported",
+			Entries:     []gemara.ArtifactMapping{{ReferenceId: "X-1"}, {ReferenceId: "I-1"}},
+		}},
+	}
+	imported := &gemara.ControlCatalog{
+		Metadata: gemara.Metadata{Id: "imported", Version: "2.0"},
+		Controls: []gemara.Control{
+			{Id: "X-1", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "X-1.IMPORTED"}}},
+			{Id: "I-1", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "I-1.T01"}}},
+		},
+	}
+	orch := &EvaluationOrchestrator{referenceCatalogs: map[string]*gemara.ControlCatalog{"primary": primary, "imported": imported}}
+	orch.config = setBasicConfig()
+	steps := map[string][]gemara.AssessmentStep{"X-1.OWN": {step_Pass}, "X-1.IMPORTED": {step_Pass}, "I-1.T01": {step_Pass}}
+	if err := orch.AddEvaluationSuite("primary", nil, steps); err != nil {
+		t.Fatalf("AddEvaluationSuite: %v", err)
+	}
+	suite := orch.possibleSuites[0]
+	orch.resolveImports(suite)
+
+	evalLog, err := suite.setupEvalLog(steps)
+	if err != nil {
+		t.Fatalf("setupEvalLog: %v", err)
+	}
+	var x1 []*gemara.ControlEvaluation
+	for _, evaluation := range evalLog.Evaluations {
+		if evaluation.Control.EntryId == "X-1" {
+			x1 = append(x1, evaluation)
+		}
+	}
+	if len(x1) != 1 {
+		t.Fatalf("X-1 evaluated %d times, want once", len(x1))
+	}
+	if x1[0].Control.ReferenceId != "primary" {
+		t.Errorf("X-1 reference-id = %q, want primary", x1[0].Control.ReferenceId)
+	}
+	if len(x1[0].AssessmentLogs) != 1 || x1[0].AssessmentLogs[0].Requirement.EntryId != "X-1.OWN" {
+		t.Errorf("X-1 should carry only its own requirement, got %+v", x1[0].AssessmentLogs)
+	}
+}
+
+// TestGetImportedControls_FirstImportWins checks that a control id imported
+// from two catalogs is taken once, from the first import, and that its
+// recorded source matches the copy that is kept.
+func TestGetImportedControls_FirstImportWins(t *testing.T) {
+	primary := &gemara.ControlCatalog{
+		Metadata: gemara.Metadata{Id: "primary"},
+		Imports: []gemara.MultiEntryMapping{
+			{ReferenceId: "first", Entries: []gemara.ArtifactMapping{{ReferenceId: "D-1"}}},
+			{ReferenceId: "second", Entries: []gemara.ArtifactMapping{{ReferenceId: "D-1"}}},
+		},
+	}
+	first := &gemara.ControlCatalog{Metadata: gemara.Metadata{Id: "first"}, Controls: []gemara.Control{{Id: "D-1", Title: "from first"}}}
+	second := &gemara.ControlCatalog{Metadata: gemara.Metadata{Id: "second"}, Controls: []gemara.Control{{Id: "D-1", Title: "from second"}}}
+
+	got := getImportedControls(primary, map[string]*gemara.ControlCatalog{"first": first, "second": second})
+
+	if len(got.controls) != 1 || got.controls[0].Title != "from first" {
+		t.Errorf("controls = %+v, want only the copy from first", got.controls)
+	}
+	if got.from["D-1"] != "first" {
+		t.Errorf("D-1 source = %q, want first", got.from["D-1"])
+	}
+	if _, ok := got.catalogs["second"]; ok {
+		t.Errorf("second contributed no control, so it should not be a mapping-reference")
+	}
+	if !reflect.DeepEqual(got.duplicates, []string{"D-1"}) {
+		t.Errorf("duplicates = %v, want [D-1]", got.duplicates)
+	}
+}
+
+// TestImportedGrcStoreCatalog_VersionFromCoordinate checks that the version
+// fallback from #489 also covers an imported grc.store catalog whose metadata
+// has no version: it is stored under its coordinate, and the reference takes
+// the version from there while keeping the id the log entries use.
+func TestImportedGrcStoreCatalog_VersionFromCoordinate(t *testing.T) {
+	primary := &gemara.ControlCatalog{
+		Metadata: gemara.Metadata{Id: "primary", Version: "1.0"},
+		Controls: []gemara.Control{{Id: "P-1", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "P-1.T01"}}}},
+		Imports:  []gemara.MultiEntryMapping{{ReferenceId: "imported", Entries: []gemara.ArtifactMapping{{ReferenceId: "I-1"}}}},
+	}
+	imported := &gemara.ControlCatalog{
+		Metadata: gemara.Metadata{Id: "imported"},
+		Controls: []gemara.Control{{Id: "I-1", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "I-1.T01"}}}},
+	}
+	orch := &EvaluationOrchestrator{referenceCatalogs: map[string]*gemara.ControlCatalog{
+		"primary":              primary,
+		"acme/imported@v2.1.0": imported,
+	}}
+	orch.config = setBasicConfig()
+	steps := map[string][]gemara.AssessmentStep{"P-1.T01": {step_Pass}, "I-1.T01": {step_Pass}}
+	if err := orch.AddEvaluationSuite("primary", nil, steps); err != nil {
+		t.Fatalf("AddEvaluationSuite: %v", err)
+	}
+	suite := orch.possibleSuites[0]
+	orch.resolveImports(suite)
+	orch.stampEvaluationLog(suite)
+
+	want := []gemara.MappingReference{
+		{Id: "primary", Title: "primary", Version: "1.0"},
+		{Id: "imported", Title: "imported", Version: "v2.1.0"},
+	}
+	if got := suite.EvaluationLog.Metadata.MappingReferences; !reflect.DeepEqual(got, want) {
+		t.Errorf("mapping-references = %+v, want %+v", got, want)
 	}
 }
