@@ -291,7 +291,14 @@ func (p *PluginPkg) verifyBeforeExec() error {
 }
 
 func (p *PluginPkg) queueCmd() {
+	p.Command = p.pluginCommand()
+}
+
+// pluginCommand builds the command that runs the plugin for its target,
+// with subcommand args, if any, before the flags every plugin accepts.
+func (p *PluginPkg) pluginCommand(subcommand ...string) *exec.Cmd {
 	cmd := exec.Command(p.Path)
+	cmd.Args = append(cmd.Args, subcommand...)
 	cmd.Args = append(cmd.Args,
 		fmt.Sprintf("--config=%s", viper.GetString("config")),
 		fmt.Sprintf("--service=%s", p.ServiceTarget),
@@ -318,7 +325,7 @@ func (p *PluginPkg) queueCmd() {
 			cmd.Env = append(cmd.Env, "PVTR_LOGLEVEL="+lvl)
 		}
 	}
-	p.Command = cmd
+	return cmd
 }
 
 // closeClient logs the plugin result and kills the process.

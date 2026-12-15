@@ -2,6 +2,7 @@ package command
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"text/tabwriter"
 
@@ -33,6 +34,8 @@ func NewPluginCommands(pluginName, buildVersion, buildGitCommitHash, buildTime s
 	runCmd.AddCommand(debugCommand())
 
 	runCmd.AddCommand(publishManifestCommand())
+
+	runCmd.AddCommand(planCommand())
 
 	runCmd.AddCommand(
 		versionCommand(buildVersion, buildGitCommitHash, buildTime))
@@ -80,6 +83,57 @@ func debugCommand() *cobra.Command {
 // orchestrator, which the plugin author populated at construction time — so it
 // works without config or mobilization, the same way `version` does. `pvtr
 // publish` execs this on the built binary and parses stdout.
+// PlanCommand is the name of the plugin subcommand that prints a plan of the
+// run instead of running it.
+const PlanCommand = "plan"
+
+// errRunWouldStop is returned by the plan subcommand when the run it plans
+// would stop before evaluating anything. The plan has said why, so the
+// command prints nothing more.
+var errRunWouldStop = errors.New("the run would stop before evaluating anything")
+
+func planCommand() *cobra.Command {
+	var jsonOut bool
+	cmd := &cobra.Command{
+		Use:   PlanCommand,
+		Short: "Print what a run would evaluate for the target, without running it.",
+		Long: "Work out what a run would do for the configured target and print it: the " +
+			"catalogs it would evaluate, and for each requirement whether its steps would run " +
+			"or, if not, the result it would get and why (not applicable, no steps, or an " +
+			"invalid catalog entry), plus the requested catalogs it would skip. It reads the " +
+			"same config as a run, but runs no loader, no step and no change, and writes no " +
+			"results or log file. Exits with an error when the run would stop before " +
+			"evaluating anything, such as for an applicability no requirement uses.",
+		Args:          cobra.NoArgs,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if ActiveEvaluationOrchestrator == nil {
+				return fmt.Errorf("no active evaluation orchestrator")
+			}
+			// A plan writes nothing: without this, setting up the config
+			// creates the target's log file in the write directory.
+			viper.Set("write", false)
+			plan, planErr := ActiveEvaluationOrchestrator.Plan()
+			var err error
+			if jsonOut {
+				err = pluginkit.WritePlanJSON(cmd.OutOrStdout(), plan)
+			} else {
+				err = pluginkit.WritePlanText(cmd.OutOrStdout(), plan)
+			}
+			if err != nil {
+				return fmt.Errorf("writing the plan: %w", err)
+			}
+			if planErr != nil {
+				return errRunWouldStop
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print the plan as JSON")
+	return cmd
+}
+
 func publishManifestCommand() *cobra.Command {
 	var catalogsOnly bool
 	cmd := &cobra.Command{

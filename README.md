@@ -44,6 +44,8 @@ Plugin binaries created with `command.NewPluginCommands` provide a `version` com
 
 The SDK's `pvtr search` command exits 0 when a search completes, even if no plugins match. Hub, manifest, output write and output flush failures exit 3. Unreadable configuration and invalid flags exit 4. If the search itself fails, the command still attempts to flush and preserves the search error if flushing also fails.
 
+To check what a run would evaluate for a target without running it, every plugin has a `plan` subcommand; see [Planning a run](docs/plan.md).
+
 ## API Reference
 
 - **[pkg.go.dev Documentation](https://pkg.go.dev/github.com/privateerproj/privateer-sdk)** - Complete API reference
