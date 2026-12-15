@@ -1,11 +1,13 @@
 package catalog
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -34,36 +36,84 @@ func TestWriteCatalogPin_NeverReplaces(t *testing.T) {
 	}
 }
 
-// Many first installs at once: one signer is pinned, and only installs from it
-// succeed.
+// servedBy returns each signer's own catalog, so what was cached shows who
+// cached it.
+type servedBy struct {
+	signer  string
+	fetches int
+}
+
+func (s *servedBy) Fetch(context.Context, pluginkit.CatalogCoordinate) (*verify.VerifiedCatalog, error) {
+	s.fetches++
+	return &verify.VerifiedCatalog{YAML: []byte("title: " + s.signer + "\n"), SignerIdentity: s.signer}, nil
+}
+
+// Many first installs at once: one signer is pinned, the cached catalog is that
+// signer's, and every other install that fetched is refused.
 func TestInstall_ConcurrentFirstInstallsAgreeOnOnePin(t *testing.T) {
 	for range 20 {
 		dir := t.TempDir()
 		const installs = 8
 		var wg sync.WaitGroup
+		start := make(chan struct{})
+		sources := make([]*servedBy, installs)
 		results := make([]error, installs)
 		for i := range installs {
+			sources[i] = &servedBy{signer: fmt.Sprintf("signer-%d", i)}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				results[i] = install(dir, &signedSource{signer: fmt.Sprintf("signer-%d", i)})
+				<-start
+				results[i] = install(dir, sources[i])
 			}()
 		}
+		close(start)
 		wg.Wait()
 
 		pin, err := readCatalogPin(pluginkit.CatalogPinPath(dir, pinOrderCatalog))
 		if err != nil {
 			t.Fatalf("reading the pin: %v", err)
 		}
+		cached, err := os.ReadFile(pluginkit.CatalogCachePath(dir, pinOrderCatalog))
+		if err != nil || string(cached) != "title: "+pin+"\n" {
+			t.Fatalf("cached %q (%v), but %s is pinned", cached, err, pin)
+		}
 		for i, err := range results {
-			winner := pin == fmt.Sprintf("signer-%d", i)
 			switch {
-			case winner && err != nil:
-				t.Errorf("the pinned signer's install failed: %v", err)
-			// A late install finds the catalog cached and has nothing to do.
-			case !winner && err != nil && !errors.Is(err, verify.ErrIdentityMismatch):
-				t.Errorf("signer-%d: err = %v, want a mismatch", i, err)
+			case sources[i].signer == pin:
+				if err != nil {
+					t.Errorf("the pinned signer's install failed: %v", err)
+				}
+			// An install that found the catalog cached fetched nothing.
+			case sources[i].fetches == 0:
+				if err != nil {
+					t.Errorf("%s had nothing to do but failed: %v", sources[i].signer, err)
+				}
+			case !errors.Is(err, verify.ErrIdentityMismatch):
+				t.Errorf("%s: err = %v, want a mismatch", sources[i].signer, err)
 			}
 		}
+	}
+}
+
+// A pin path that is taken but reads as nothing, such as a link to nowhere,
+// must not leave a catalog cached without a pin.
+func TestInstall_APinThatCannotBeReadCachesNothing(t *testing.T) {
+	dir := t.TempDir()
+	pinPath := pluginkit.CatalogPinPath(dir, pinOrderCatalog)
+	if err := os.MkdirAll(filepath.Dir(pinPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "nowhere"), pinPath); err != nil {
+		t.Skipf("symlinks are not available: %v", err)
+	}
+
+	err := install(dir, &servedBy{signer: "publisher"})
+
+	if err == nil || !strings.Contains(err.Error(), "exists but cannot be read") {
+		t.Errorf("err = %v, want a refusal", err)
+	}
+	if _, err := os.Stat(pluginkit.CatalogCachePath(dir, pinOrderCatalog)); !os.IsNotExist(err) {
+		t.Errorf("a catalog was cached without a pin: %v", err)
 	}
 }

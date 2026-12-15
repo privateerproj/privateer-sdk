@@ -220,6 +220,11 @@ func Install(ctx context.Context, w io.Writer, src Source, binariesDir string, c
 				if localPin, err = readCatalogPin(pinPath); err != nil {
 					return nil, err
 				}
+				// Taken, yet nothing to read: a link to nowhere, or a pin
+				// deleted just now. Nothing was checked, so cache nothing.
+				if localPin == "" {
+					return nil, fmt.Errorf("catalog signer pin %s exists but cannot be read; retry the install, and if it keeps failing delete it", pinPath)
+				}
 			case err != nil:
 				return nil, fmt.Errorf("saving catalog signer pin for %s: %w", c, err)
 			}
@@ -250,7 +255,7 @@ func readCatalogPin(path string) (string, error) {
 	}
 	pin := strings.TrimSpace(string(data))
 	if pin == "" {
-		return "", fmt.Errorf("catalog signer pin %s is empty; delete it and reinstall to pin again", path)
+		return "", fmt.Errorf("catalog signer pin %s is empty; another install may be writing it, so retry first, and if it stays empty delete it and reinstall to pin again", path)
 	}
 	return pin, nil
 }
@@ -291,5 +296,9 @@ func writeCatalogPin(path, identity string) error {
 		return err
 	}
 	_, err = file.Write(data)
-	return errors.Join(err, file.Close())
+	if err := errors.Join(err, file.Close()); err != nil {
+		// An empty or partial pin must not outlive the failed write.
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
 }
