@@ -217,6 +217,9 @@ func benchmarkClientConfig(pluginCmd *exec.Cmd, logger hclog.Logger) *hcplugin.C
 		// appending PVTR_* overrides; skip go-plugin's second os.Environ()
 		// append so exported host env vars cannot overwrite them.
 		SkipHostEnv: true,
+		// Managed, like the run client, so hcplugin.CleanupClients can stop
+		// the plugin when the harness is interrupted.
+		Managed: true,
 	}
 }
 

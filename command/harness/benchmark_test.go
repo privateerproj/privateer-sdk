@@ -452,4 +452,12 @@ func TestBenchmarkPluginCmd_LogLevelForwarding(t *testing.T) {
 			t.Error("expected SkipHostEnv=true so go-plugin does not re-append os.Environ() over PVTR_* overrides")
 		}
 	})
+
+	t.Run("benchmark client can be stopped with CleanupClients", func(t *testing.T) {
+		cmd := benchmarkPluginCmd("/bin/true", "svc", "/tmp/out", false)
+		cfg := benchmarkClientConfig(cmd, hclog.NewNullLogger())
+		if !cfg.Managed {
+			t.Error("expected Managed=true so an interrupted harness can kill the plugin with hcplugin.CleanupClients")
+		}
+	})
 }

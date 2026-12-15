@@ -483,6 +483,18 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 		}
 	}
 
+	// An interrupt stops the run after the control in progress: the suite
+	// reverts its changes and no later suite starts. Watch from before the
+	// payload loads, so an interrupt during a slow load starts no suite.
+	watch := watchInterrupt(v.config.Logger)
+	defer watch.stop()
+	// An interrupt that came before the watch, while the plugin waited for
+	// its run or set it up, means nothing runs and nothing loads.
+	if watch.requested() {
+		v.config.Logger.Error("interrupted before the run started: evaluating nothing")
+		return evaluationInterrupted("mob65")
+	}
+
 	err := v.loadPayload(planned)
 	if err != nil {
 		return BAD_LOADER(v.PluginName, err, "mob30")
@@ -510,8 +522,13 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 
 	// corrupted halts the run: once a revert fails, no later suite may touch
 	// the target.
-	var corrupted error
+	var corrupted, interrupted error
 	for _, suite := range planned {
+		if watch.requested() {
+			interrupted = evaluationInterrupted("mob70")
+			break
+		}
+		suite.stopRequested = watch.requested
 		if v.changeManager != nil {
 			suite.AddChangeManager(v.changeManager)
 		}
@@ -534,20 +551,25 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 			v.config.Logger.Error("skipping the remaining catalogs", "after", suite.CatalogId)
 			break
 		}
+		if watch.requested() {
+			interrupted = evaluationInterrupted("mob70")
+			break
+		}
 	}
 
 	v.config.Logger.Trace("Mobilization complete")
 
 	if !v.config.Write {
 		// Do not write results if the user has blocked it
-		return errors.Join(corrupted, v.finalizeBenchmark(benchmarkStart))
+		return errors.Join(corrupted, interrupted, v.finalizeBenchmark(benchmarkStart))
 	}
+	// An interrupted run still writes what it evaluated.
 	err = v.WriteResults()
 	benchErr := v.finalizeBenchmark(benchmarkStart) // before exiting, append benchmark results if present
 	if err != nil {
-		return errors.Join(corrupted, err)
+		return errors.Join(corrupted, interrupted, err)
 	}
-	return errors.Join(corrupted, benchErr)
+	return errors.Join(corrupted, interrupted, benchErr)
 }
 
 // planSuites resolves policy.catalogs to the suites this run evaluates, in
