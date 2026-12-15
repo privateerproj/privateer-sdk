@@ -143,11 +143,24 @@ is preserved via `Unwrap`, so `errors.Is` / `errors.As` still reach it.
 | `rate_limited` | Provider asked us to back off. | Retry with backoff. |
 | `timeout` | Request exceeded `Timeout` or the context was cancelled. | Retry or raise `Timeout`. |
 | `invalid_request` | Provider rejected the request body or parameters (400, 422). | Fix the request. |
-| `invalid_response` | Provider returned data we could not parse (malformed JSON, missing choices). | Usually a provider hiccup; retry. |
+| `invalid_response` | Provider returned data we could not parse (malformed JSON, missing choices), or more than 8 MiB. | Usually a provider hiccup; retry. |
 | `unsupported_config` | Caller-side config problem (e.g. schema supplied without a `Name`). | Fix the `Config`/`Schema`. |
 | `provider_error` | Catch-all for upstream failures not in a more specific kind (5xx, unknown 4xx). | Retry or escalate. |
 
 <!-- markdownlint-enable MD013 -->
+
+### What the message holds
+
+`Message` is for people, and it may carry text from outside: the endpoint can be
+a custom `BaseURL` (a gateway or a local server), and a failing gateway answers
+with a whole HTML page. Adapters therefore pass whatever the endpoint said through
+`provider.ErrorText`, so a `Message` taken from a response is one line of at most
+512 bytes, ending in `…` when it was cut, with control characters, terminal escape
+sequences included, replaced by spaces. Branch on `Kind` and `StatusCode`, not on
+the wording.
+
+A response is read up to `provider.MaxResponseBytes` (8 MiB). A longer one is an
+`invalid_response` error, not a truncated answer.
 
 ## Adding a provider
 
@@ -156,4 +169,6 @@ Create a new subpackage next to `ai/openai` (e.g. `ai/mycloud`) that implements
 `Provider` constant, and offers a `NewClient(provider.Config)` constructor. Then
 register that constructor in the `clientFactories` map in the root `ai` package.
 No calling code changes. Adapters should reject malformed requests before any
-network call (see the OpenAI adapter's `validateRequest` for the pattern).
+network call (see the OpenAI adapter's `validateRequest` for the pattern), and
+should pass any text taken from a response through `provider.ErrorText` before
+it goes into an error message.
