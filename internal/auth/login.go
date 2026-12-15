@@ -78,9 +78,9 @@ func Logout(issuer string) error {
 }
 
 // LogoutAll forgets the stored credentials for every issuer by removing pvtr's
-// credential file, and returns its path. A missing file is not an error. It is
-// for a logout that cannot learn the hub's issuer: the tokens must not stay on
-// disk just because the hub is unreachable.
+// credential file, and returns its path. A missing file is not an error. It
+// backs `pvtr logout --all`, which needs no hub, so the tokens can be dropped
+// while the hub is unreachable or advertises no issuer.
 func LogoutAll() (string, error) {
 	store, err := clientauth.NewDefaultStore(pvtrApp)
 	if err != nil {

@@ -56,11 +56,11 @@ func logoutHub(t *testing.T, issuer string) {
 	viper.Set("hub-url", srv.URL)
 }
 
-func runLogoutCmd(t *testing.T) (string, error) {
+func runLogoutCmd(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 	w := &infoBufWriter{}
 	cmd := GetLogoutCmd(func() Writer { return w })
-	cmd.SetArgs(nil)
+	cmd.SetArgs(args)
 	cmd.SetContext(context.Background())
 	err := cmd.Execute()
 	if !w.flushed {
@@ -89,7 +89,10 @@ func TestLogout_ForgetsOnlyTheHubIssuer(t *testing.T) {
 	}
 }
 
-func TestLogout_ForgetsEverythingWhenTheIssuerIsUnknown(t *testing.T) {
+// Without --all, a hub that is unreachable or advertises no issuer must not
+// cost the user their other issuers' credentials: logout fails, removes
+// nothing, and points at --all.
+func TestLogout_KeepsCredentialsWhenTheIssuerIsUnknown(t *testing.T) {
 	unreachable := httptest.NewServer(http.NotFoundHandler())
 	unreachableURL := unreachable.URL
 	unreachable.Close()
@@ -105,7 +108,7 @@ func TestLogout_ForgetsEverythingWhenTheIssuerIsUnknown(t *testing.T) {
 				t.Cleanup(viper.Reset)
 				viper.Set("hub-url", unreachableURL)
 			},
-			reason: "hub discovery failed",
+			reason: "hub discovery",
 		},
 		{
 			name:   "hub advertises no issuer",
@@ -115,30 +118,61 @@ func TestLogout_ForgetsEverythingWhenTheIssuerIsUnknown(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := seedCredentials(t, logoutHubIssuer, logoutOtherIssuer)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
 			tc.hub(t)
 
 			out, err := runLogoutCmd(t)
-			if err != nil {
-				t.Fatalf("logout: %v", err)
+			if err == nil {
+				t.Fatalf("expected logout to fail, got output %q", out)
 			}
-			if _, err := os.Stat(path); !os.IsNotExist(err) {
-				t.Errorf("expected the credential store to be removed, stat = %v", err)
-			}
-			for _, want := range []string{tc.reason, "every stored pvtr credential was removed", path, "Logged out."} {
-				if !strings.Contains(out, want) {
-					t.Errorf("output missing %q:\n%s", want, out)
+			for _, want := range []string{tc.reason, "pvtr logout --all"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error missing %q: %v", want, err)
 				}
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("expected the credential store to be left alone: %v", err)
+			}
+			if string(after) != string(before) {
+				t.Errorf("credential store changed:\n%s", after)
 			}
 		})
 	}
 }
 
-func TestLogout_NothingStoredWhenTheIssuerIsUnknown(t *testing.T) {
-	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	logoutHub(t, "")
+func TestLogout_AllForgetsEverythingWithoutTheHub(t *testing.T) {
+	path := seedCredentials(t, logoutHubIssuer, logoutOtherIssuer)
+	t.Cleanup(viper.Reset)
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("logout --all contacted the hub: %s %s", r.Method, r.URL.Path)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(hub.Close)
+	viper.Set("hub-url", hub.URL)
 
-	out, err := runLogoutCmd(t)
+	out, err := runLogoutCmd(t, "--all")
+	if err != nil {
+		t.Fatalf("logout --all: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("expected the credential store to be removed, stat = %v", err)
+	}
+	for _, want := range []string{"Forgot every stored pvtr credential", path, "Logged out."} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestLogout_AllWithNothingStored(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+
+	out, err := runLogoutCmd(t, "--all")
 	if err != nil || !strings.Contains(out, "Logged out.") {
-		t.Errorf("logout with no stored credentials: out=%q err=%v", out, err)
+		t.Errorf("logout --all with no stored credentials: out=%q err=%v", out, err)
 	}
 }
