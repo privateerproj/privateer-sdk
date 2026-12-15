@@ -16,6 +16,7 @@ import (
 
 	"github.com/spf13/viper"
 
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 	"github.com/privateerproj/privateer-sdk/internal/oci"
 )
@@ -470,5 +471,191 @@ func TestIsSemver(t *testing.T) {
 		if got := isSemver(v); got != want {
 			t.Errorf("isSemver(%q) = %v, want %v", v, got, want)
 		}
+	}
+}
+
+func TestEntryToCheck(t *testing.T) {
+	if got := entryToCheck(nil, "acme/x"); got != nil {
+		t.Errorf("nil manifest: got %+v, want nil", got)
+	}
+	if got := entryToCheck(&manifest.Manifest{}, "acme/x"); got != nil {
+		t.Errorf("empty manifest: got %+v, want nil", got)
+	}
+
+	m := &manifest.Manifest{Plugins: map[string]manifest.Plugin{}}
+	if got := entryToCheck(m, "acme/missing"); got != nil {
+		t.Errorf("missing plugin: got %+v, want nil", got)
+	}
+
+	ghOnly := &manifest.Manifest{}
+	ghOnly.Add(manifest.Plugin{Name: "acme/gh", Version: "1.0.0", BinaryPath: "gh1"})
+	ghOnly.Add(manifest.Plugin{Name: "acme/gh", Version: "1.1.0", BinaryPath: "gh2"})
+	if got := entryToCheck(ghOnly, "acme/gh"); got == nil || got.Version != "1.1.0" || got.Coordinate != "" {
+		t.Errorf("github-only: got %+v, want 1.1.0", got)
+	}
+
+	localOnly := &manifest.Manifest{}
+	localOnly.Add(manifest.Plugin{Name: "local/mine", Version: "local", BinaryPath: "local/mine"})
+	if got := entryToCheck(localOnly, "local/mine"); got == nil || got.Version != "local" {
+		t.Errorf("local-only: got %+v, want local", got)
+	}
+
+	mixed := &manifest.Manifest{}
+	mixed.Add(pinned("acme/scanner", "1.0.0"))
+	mixed.Add(pinned("acme/scanner", "1.2.0"))
+	mixed.Add(manifest.Plugin{Name: "acme/scanner", Version: "2.0.0", BinaryPath: "released/scanner"})
+	mixed.Add(manifest.Plugin{Name: "acme/scanner", Version: "0.5.0", BinaryPath: "legacy/scanner"})
+	if got := entryToCheck(mixed, "acme/scanner"); got == nil || got.Version != "1.2.0" || got.Coordinate != "acme/scanner" {
+		t.Errorf("mixed: got %+v, want newest grc.store 1.2.0", got)
+	}
+}
+
+func TestOutdated_PrefersGRCStoreOverGitHubReleases(t *testing.T) {
+	t.Run("mixed grc.store 1.0.0 and GitHub Releases 1.1.0 checks 1.0.0 against hub 1.2.0", func(t *testing.T) {
+		setupOutdatedManifest(t, []manifest.Plugin{
+			pinned("acme/scanner", "1.0.0"),
+			{Name: "acme/scanner", Version: "1.1.0", BinaryPath: filepath.Join("released", "scanner")},
+		})
+		hub := &stubHub{details: map[string]*oci.PluginDetail{
+			"acme/scanner": hubRecord("acme/scanner", hubPin, "1.2.0", "1.0.0"),
+		}}
+
+		report, err := runOutdated(t, hub, OutdatedOptions{ExitCode: true})
+		if !errors.Is(err, ErrUpdatesAvailable) {
+			t.Fatalf("expected ErrUpdatesAvailable, got %v", err)
+		}
+		if len(report) != 1 {
+			t.Fatalf("got %d entries, want 1", len(report))
+		}
+		if got := report[0]; got.Status != StatusUpdateAvailable || got.Installed != "1.0.0" || got.Latest != "1.2.0" {
+			t.Errorf("JSON report = %+v, want status=%q installed=1.0.0 latest=1.2.0", got, StatusUpdateAvailable)
+		}
+
+		var buf bytes.Buffer
+		tw := tabwriter.NewWriter(&buf, 1, 1, 2, ' ', 0)
+		if err := outdated(context.Background(), tw, hub, OutdatedOptions{}); err != nil {
+			t.Fatalf("text outdated: %v", err)
+		}
+		_ = tw.Flush()
+		out := buf.String()
+		for _, want := range []string{"1.0.0", "1.2.0", "update available", "Update acme/scanner with: pvtr install acme/scanner@1.2.0"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("expected %q in text table:\n%s", want, out)
+			}
+		}
+	})
+
+	t.Run("mixed grc.store 1.0.0 and GitHub Releases 1.1.0 reports up-to-date when hub latest is 1.0.0", func(t *testing.T) {
+		setupOutdatedManifest(t, []manifest.Plugin{
+			pinned("acme/scanner", "1.0.0"),
+			{Name: "acme/scanner", Version: "1.1.0", BinaryPath: filepath.Join("released", "scanner")},
+		})
+		hub := &stubHub{details: map[string]*oci.PluginDetail{
+			"acme/scanner": hubRecord("acme/scanner", hubPin, "1.0.0"),
+		}}
+
+		report, err := runOutdated(t, hub, OutdatedOptions{ExitCode: true})
+		if err != nil {
+			t.Fatalf("outdated: %v", err)
+		}
+		if len(report) != 1 || report[0].Status != StatusUpToDate || report[0].Installed != "1.0.0" || report[0].Latest != "1.0.0" {
+			t.Errorf("got %+v, want status=%q installed=1.0.0 latest=1.0.0", report, StatusUpToDate)
+		}
+	})
+
+	t.Run("multiple grc.store versions plus newer GitHub Releases selects newest grc.store version", func(t *testing.T) {
+		setupOutdatedManifest(t, []manifest.Plugin{
+			pinned("acme/scanner", "1.0.0"),
+			pinned("acme/scanner", "1.2.0"),
+			{Name: "acme/scanner", Version: "2.0.0", BinaryPath: filepath.Join("released", "scanner")},
+		})
+		hub := &stubHub{details: map[string]*oci.PluginDetail{
+			"acme/scanner": hubRecord("acme/scanner", hubPin, "1.3.0", "1.2.0", "1.0.0"),
+		}}
+
+		report, err := runOutdated(t, hub, OutdatedOptions{})
+		if err != nil {
+			t.Fatalf("outdated: %v", err)
+		}
+		if len(report) != 1 || report[0].Installed != "1.2.0" || report[0].Latest != "1.3.0" || report[0].Status != StatusUpdateAvailable {
+			t.Errorf("got %+v, want installed=1.2.0 latest=1.3.0 status=%q", report, StatusUpdateAvailable)
+		}
+	})
+}
+
+func TestOutdated_RefusesWhenConfigDidNotLoad(t *testing.T) {
+	t.Cleanup(func() {
+		configload.Record(nil)
+		viper.Reset()
+	})
+	binDir := setupOutdatedManifest(t, []manifest.Plugin{pinned("acme/scanner", "1.0.0")})
+	manifestPath := filepath.Join(binDir, "plugins.json")
+	beforeManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	t.Setenv("PVTR_HUB_URL", srv.URL)
+
+	cfgPath := filepath.Join(t.TempDir(), "broken.yml")
+	viper.SetConfigFile(cfgPath)
+	loadErr := errors.New("yaml: line 2: did not find expected node content")
+	configload.Record(loadErr)
+
+	for _, tc := range []struct {
+		name string
+		run  func(w *bytes.Buffer) error
+	}{
+		{
+			name: "outdated text",
+			run: func(w *bytes.Buffer) error {
+				return outdated(context.Background(), w, &stubHub{}, OutdatedOptions{})
+			},
+		},
+		{
+			name: "outdated json exit-code",
+			run: func(w *bytes.Buffer) error {
+				return outdated(context.Background(), w, &stubHub{}, OutdatedOptions{JSON: true, ExitCode: true})
+			},
+		},
+		{
+			name: "exported Outdated",
+			run: func(w *bytes.Buffer) error {
+				return Outdated(context.Background(), w, OutdatedOptions{ExitCode: true})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			err := tc.run(&out)
+			if !errors.Is(err, ErrConfigUnreadable) {
+				t.Fatalf("got %v, want ErrConfigUnreadable", err)
+			}
+			if !errors.Is(err, loadErr) {
+				t.Errorf("got %v, want underlying load error %v", err, loadErr)
+			}
+			if !strings.Contains(err.Error(), cfgPath) {
+				t.Errorf("err = %q, want config path %s", err, cfgPath)
+			}
+			if out.Len() != 0 {
+				t.Errorf("unexpected output on failed config: %q", out.String())
+			}
+		})
+	}
+	if hits != 0 {
+		t.Errorf("exported Outdated contacted hub (%d hits)", hits)
+	}
+	afterManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeManifest, afterManifest) {
+		t.Error("outdated modified plugins.json when refusing unreadable config")
 	}
 }

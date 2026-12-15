@@ -173,18 +173,24 @@ func publishManifestCommand() *cobra.Command {
 func versionCommand(
 	buildVersion, buildGitCommitHash, buildTime string) *cobra.Command {
 	versionCmd := &cobra.Command{
-		Use:   "version",
-		Short: "Display version details.",
-		Run: func(cmd *cobra.Command, args []string) {
+		Use:          "version",
+		Short:        "Display version details.",
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
 			writer := tabwriter.NewWriter(cmd.OutOrStdout(), 1, 1, 1, ' ', 0)
 			if viper.GetBool("verbose") {
-				_, _ = fmt.Fprintf(writer, "Version:\t%s\n", buildVersion)
-				_, _ = fmt.Fprintf(writer, "Commit:\t%s\n", buildGitCommitHash)
-				_, _ = fmt.Fprintf(writer, "Build Time:\t%s\n", buildTime)
-				_ = writer.Flush()
-			} else {
-				_, _ = fmt.Fprintln(cmd.OutOrStdout(), buildVersion)
+				if _, err := fmt.Fprintf(writer, "Version:\t%s\nCommit:\t%s\nBuild Time:\t%s\n", buildVersion, buildGitCommitHash, buildTime); err != nil {
+					return fmt.Errorf("writing version output: %w", err)
+				}
+				if err := writer.Flush(); err != nil {
+					return fmt.Errorf("writing version output: %w", err)
+				}
+				return nil
 			}
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), buildVersion); err != nil {
+				return fmt.Errorf("writing version output: %w", err)
+			}
+			return nil
 		},
 	}
 	versionCmd.Flags().BoolP("verbose", "v", false, "Display full version details including commit and build time")

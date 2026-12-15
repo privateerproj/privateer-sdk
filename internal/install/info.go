@@ -113,6 +113,9 @@ func info(ctx context.Context, w io.Writer, hub pluginDetailSource, hubURL, arg 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := EnsureConfigLoaded(); err != nil {
+		return err
+	}
 	namespace, pluginID, version, err := parseCoordinate(arg)
 	if err != nil {
 		return invalidArgument{err}
