@@ -13,7 +13,7 @@ import (
 	"github.com/spf13/viper"
 )
 
-func TestCopyNonTemplateFile(t *testing.T) {
+func TestRenderStaticScaffoldFile(t *testing.T) {
 	tests := []struct {
 		name            string
 		inputContent    string
@@ -59,9 +59,12 @@ func TestCopyNonTemplateFile(t *testing.T) {
 				Organization: tc.organization,
 			}
 
-			err := copyNonTemplateFile(data, srcPath, "testfile.yaml", outDir)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
+			file := scaffoldFile{source: srcPath, name: "testfile.yaml"}
+			if err := renderScaffoldFile(&file, data); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeScaffold(outDir, []scaffoldFile{file}); err != nil {
+				t.Fatal(err)
 			}
 
 			got, err := os.ReadFile(filepath.Join(outDir, "testfile.yaml"))
@@ -76,7 +79,7 @@ func TestCopyNonTemplateFile(t *testing.T) {
 	}
 }
 
-func TestCopyNonTemplateFilePreservesMode(t *testing.T) {
+func TestStaticScaffoldFilePreservesMode(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("file permission bits (0755) are not modeled on Windows")
 	}
@@ -89,9 +92,12 @@ func TestCopyNonTemplateFilePreservesMode(t *testing.T) {
 	}
 
 	data := CatalogData{ServiceName: "svc", Organization: "org"}
-	err := copyNonTemplateFile(data, srcPath, "script.sh", outDir)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	file := scaffoldFile{source: srcPath, name: "script.sh"}
+	if err := renderScaffoldFile(&file, data); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeScaffold(outDir, []scaffoldFile{file}); err != nil {
+		t.Fatal(err)
 	}
 
 	fi, err := os.Stat(filepath.Join(outDir, "script.sh"))
@@ -104,11 +110,10 @@ func TestCopyNonTemplateFilePreservesMode(t *testing.T) {
 	}
 }
 
-func TestCopyNonTemplateFileMissingSource(t *testing.T) {
-	outDir := t.TempDir()
-
+func TestRenderStaticScaffoldFileMissingSource(t *testing.T) {
 	data := CatalogData{ServiceName: "svc", Organization: "org"}
-	err := copyNonTemplateFile(data, "/nonexistent/file.yaml", "file.yaml", outDir)
+	file := scaffoldFile{source: filepath.Join(t.TempDir(), "missing.yaml"), name: "file.yaml"}
+	err := renderScaffoldFile(&file, data)
 	if err == nil {
 		t.Fatal("expected error for missing source file, got nil")
 	}
