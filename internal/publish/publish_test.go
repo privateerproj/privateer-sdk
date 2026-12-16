@@ -372,3 +372,104 @@ func mockHub(t *testing.T, tokenActions []string, pushHit *bool) *httptest.Serve
 	srv = httptest.NewServer(mux)
 	return srv
 }
+
+// addBinary adds one more built binary to a dist written by writeMinimalDist.
+func addBinary(t *testing.T, dist, dir, name, goos, goarch, entrypoint string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dist, dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hc := shared.GetHandshakeConfig()
+	if err := os.WriteFile(filepath.Join(dist, dir, name), []byte("ELF"+hc.MagicCookieKey+hc.MagicCookieValue+name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dist, "artifacts.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var arts []map[string]any
+	if err := json.Unmarshal(data, &arts); err != nil {
+		t.Fatal(err)
+	}
+	arts = append(arts, map[string]any{
+		"name": name, "path": "dist/" + dir + "/" + name,
+		"goos": goos, "goarch": goarch, "type": "Binary",
+		"extra": map[string]any{"Binary": entrypoint},
+	})
+	out, _ := json.Marshal(arts)
+	if err := os.WriteFile(path, out, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Two builds for one platform leave an index with two children for it. The
+// publisher hears about it before anything is pushed.
+func TestPublish_TwoBinariesForOnePlatformFailsBeforePush(t *testing.T) {
+	dist := writeMinimalDist(t)
+	addBinary(t, dist, "helper_linux_amd64_v1", "helper", "linux", "amd64", "hello")
+
+	err := Publish(context.Background(), io.Discard, Params{DistDir: dist, resolveManifest: stubManifest(acmeHelloManifest())})
+	if err == nil || !strings.Contains(err.Error(), "two binaries for linux/amd64") {
+		t.Fatalf("got %v, want the duplicate platform reported", err)
+	}
+	if !strings.Contains(err.Error(), "assembling index") {
+		t.Errorf("error %q does not say it came from assembling the index", err)
+	}
+}
+
+// The hub rejects children that disagree on the entrypoint, after the push.
+func TestPublish_DisagreeingEntrypointsFailBeforePush(t *testing.T) {
+	dist := writeMinimalDist(t)
+	addBinary(t, dist, "p_windows_amd64_v1", "hello.exe", "windows", "amd64", "hello-win")
+
+	err := Publish(context.Background(), io.Discard, Params{DistDir: dist, resolveManifest: stubManifest(acmeHelloManifest())})
+	if err == nil || !strings.Contains(err.Error(), "different entrypoints") {
+		t.Fatalf("got %v, want the entrypoint disagreement reported", err)
+	}
+}
+
+// oversizedEvaluates is a manifest whose config blob is over the hub's 4 MiB
+// cap: an evaluates list far larger than any catalog.
+func oversizedEvaluates() pluginkit.PublishManifest {
+	ids := make([]string, 450_000)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("R%07d", i)
+	}
+	m := acmeHelloManifest()
+	m.Evaluates[0].RequirementIDs = ids
+	return m
+}
+
+// No PVTR_HUB_URL is set, so reaching discovery would be a network error;
+// asserting the limit message proves the check ran first.
+func TestPublish_PluginOverTheHubsLimitsFailsBeforeDiscovery(t *testing.T) {
+	err := Publish(context.Background(), io.Discard, Params{DistDir: writeMinimalDist(t), resolveManifest: stubManifest(oversizedEvaluates())})
+	if err == nil {
+		t.Fatal("expected a config blob over the hub's cap to be refused")
+	}
+	for _, want := range []string{"plugin is not publishable", "plugin config blob", "at most 4194304 bytes"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+}
+
+// --registry is the anonymous smoke path: it never syncs, so the hub's limits
+// do not apply, and the push is what fails here, not the limit check.
+func TestPublish_RegistryOverrideSkipsTheHubLimits(t *testing.T) {
+	err := Publish(context.Background(), io.Discard, Params{
+		DistDir:         writeMinimalDist(t),
+		Registry:        "http://127.0.0.1:1",
+		resolveManifest: stubManifest(oversizedEvaluates()),
+	})
+	if err == nil {
+		t.Fatal("expected the push to a closed port to fail")
+	}
+	if strings.Contains(err.Error(), "not publishable") {
+		t.Errorf("error %q applied the hub's limits to a --registry push", err)
+	}
+	if !strings.Contains(err.Error(), "pushing index") {
+		t.Errorf("error %q is not the push failure", err)
+	}
+}

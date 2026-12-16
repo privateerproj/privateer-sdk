@@ -173,6 +173,16 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 	}
 	_, _ = fmt.Fprintf(w, "Assembled index %s (%d child manifests)\n", idx.IndexDigest(), len(idx.Manifests))
 
+	// The hub's size and count caps, and the installer's cap on a binary, are
+	// known before anything leaves this machine. Checked here, a plugin over one
+	// fails with its numbers rather than after the push, and leaves nothing in
+	// the registry. --registry is exempt like the rest of the hub contract.
+	if p.Registry == "" {
+		if err := idx.CheckIngestLimits(oci.HubIngestLimits()); err != nil {
+			return fmt.Errorf("plugin is not publishable: %w", err)
+		}
+	}
+
 	// 6. --registry override: push to a non-hub host (a local zot / GHCR) for
 	//    testing. That path is anonymous and skips auth + sync — it's the escape
 	//    hatch, not the real publish.
