@@ -89,8 +89,9 @@ func normalizeVersion(v string) string {
 
 // ValidateCoordinate reports whether arg is a plugin coordinate the installer
 // accepts: "<namespace>/<plugin_id>", optionally with "@<version>", where the
-// namespace and plugin id are valid name segments and the namespace is not
-// reserved. It is the check `pvtr install` and the autoinstall preflight run
+// namespace and plugin id are valid name segments, the namespace is not
+// reserved, and a version, when given, is not empty and starts with a letter or
+// digit and holds only letters, digits and . _ + - (up to 128 characters). It is the check `pvtr install` and the autoinstall preflight run
 // before they contact grc.store, so an argument it rejects is refused without
 // a network call. The preflight only applies it to plugins missing from
 // plugins.json, so an installed local/ plugin still runs. It makes none itself, and does not check that the plugin
