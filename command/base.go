@@ -35,6 +35,13 @@ func SetBase(cmd *cobra.Command) {
 	configload.BindBaseFlags(cmd.PersistentFlags())
 }
 
+// Warnings printed when a run is given a flag that has no effect. pflag
+// prints them as "Flag --<name> has been deprecated, <message>".
+const (
+	deprecatedTestSuitesMsg = "it has no effect, so -t does not choose a target; to run one target, use --target"
+	deprecatedSilentMsg     = "it has no effect; use --loglevel to change how much is logged"
+)
+
 // SetRunFlags registers the execution-specific flags on the command that runs a
 // plugin (the pvtr `run` command, or a plugin binary's root). These are kept off
 // the shared root so their shorthands cannot collide with other subcommands.
@@ -45,7 +52,7 @@ func SetRunFlags(cmd *cobra.Command) {
 	cmd.PersistentFlags().StringP("service", "s", "", "Named service to execute from the config (alias for --target)")
 	_ = viper.BindPFlag("service", cmd.PersistentFlags().Lookup("service"))
 
-	// No shorthand: -t belongs to --test-suites.
+	// No shorthand: -t belongs to the deprecated --test-suites below.
 	cmd.PersistentFlags().String("target", "", "Named target to execute from the config")
 	_ = viper.BindPFlag("target", cmd.PersistentFlags().Lookup("target"))
 
@@ -53,11 +60,19 @@ func SetRunFlags(cmd *cobra.Command) {
 	// above env and config values; viper can't compare across the two keys.
 	config.BindTargetFlags(cmd.PersistentFlags())
 
+	// --test-suites and --silent are still accepted, so existing scripts keep
+	// working, but nothing reads them: the run harness does not pass them to
+	// plugins, and plugins do not read them. Marking them deprecated hides them
+	// from help and prints a warning when one is used, so a run such as
+	// `-t my-target`, which used to run every target without a word, says what
+	// to use instead.
 	cmd.PersistentFlags().StringP("test-suites", "t", "default", "Named set of test sets to execute from the plugin")
 	_ = viper.BindPFlag("test-suites", cmd.PersistentFlags().Lookup("test-suites"))
+	_ = cmd.PersistentFlags().MarkDeprecated("test-suites", deprecatedTestSuitesMsg)
 
 	cmd.PersistentFlags().BoolP("silent", "", false, "Only show essential log information")
 	_ = viper.BindPFlag("silent", cmd.PersistentFlags().Lookup("silent"))
+	_ = cmd.PersistentFlags().MarkDeprecated("silent", deprecatedSilentMsg)
 
 	cmd.PersistentFlags().BoolP("write", "", true, "Keep all of the detailed result outputs in a file. Disabling does not disable log files")
 	_ = viper.BindPFlag("write", cmd.PersistentFlags().Lookup("write"))

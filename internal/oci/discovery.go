@@ -123,6 +123,12 @@ func (e *httpStatusError) Error() string {
 	return fmt.Sprintf("%s %s returned status %d", method, e.endpoint, e.status)
 }
 
+// maxHubJSONBytes caps the body getJSON reads from a 200 response. The
+// documents are a plugin or catalog record or the plugin directory, kilobytes
+// to a few megabytes at most, and the hub URL is configurable, so an endpoint
+// that never stops would otherwise be buffered until the request timeout.
+const maxHubJSONBytes int64 = 8 << 20 // 8 MiB
+
 // getJSON performs an anonymous GET against the hub and decodes a 200 response
 // body into out. Every hub call from this package is an anonymous GET (Browse,
 // GetPluginDetails). A non-200 yields an *httpStatusError so a caller can
@@ -143,7 +149,16 @@ func (c *Client) getJSON(ctx context.Context, path string, out any) error {
 		return &httpStatusError{method: http.MethodGet, endpoint: endpoint, status: resp.StatusCode, body: string(bytes.TrimSpace(detail))}
 	}
 	if out != nil {
-		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		// One byte past the limit shows the body was longer, instead of cutting
+		// it short and reporting the JSON error that causes.
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxHubJSONBytes+1))
+		if err != nil {
+			return fmt.Errorf("reading response from %s: %w", endpoint, err)
+		}
+		if int64(len(body)) > maxHubJSONBytes {
+			return fmt.Errorf("response from %s is larger than the %d byte limit", endpoint, maxHubJSONBytes)
+		}
+		if err := json.Unmarshal(body, out); err != nil {
 			return fmt.Errorf("decoding response from %s: %w", endpoint, err)
 		}
 	}

@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"github.com/privateerproj/privateer-sdk/internal/install"
 	"github.com/privateerproj/privateer-sdk/internal/publish"
 	"github.com/spf13/cobra"
 )
@@ -48,6 +49,10 @@ func publishCmd(writerFn func() Writer) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			w := writerFn()
 			defer func() { _ = w.Flush() }()
+			// An unreadable config would silently fall back to the public hub.
+			if err := install.EnsureConfigLoaded(); err != nil {
+				return err
+			}
 			return publish.Publish(cmd.Context(), w, publish.Params{
 				DistDir:  distDir,
 				Registry: registry,
