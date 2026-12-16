@@ -30,8 +30,14 @@ func loginCmd(writerFn func() Writer) *cobra.Command {
 	return loginCmd
 }
 
-func runLogin(ctx context.Context, writer Writer) error {
-	defer func() { _ = writer.Flush() }()
+func flushAuthOutput(writer Writer, retErr *error) {
+	if flushErr := writer.Flush(); flushErr != nil && *retErr == nil {
+		*retErr = &ExitCodeError{Code: InternalError, Err: fmt.Errorf("flushing output: %w", flushErr)}
+	}
+}
+
+func runLogin(ctx context.Context, writer Writer) (retErr error) {
+	defer flushAuthOutput(writer, &retErr)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -50,7 +56,9 @@ func runLogin(ctx context.Context, writer Writer) error {
 	if err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(writer, "Logged in to %s.\n", issuer)
+	if _, err := fmt.Fprintf(writer, "Logged in to %s.\n", issuer); err != nil {
+		return &ExitCodeError{Code: InternalError, Err: fmt.Errorf("writing output: %w", err)}
+	}
 	return nil
 }
 
@@ -86,8 +94,8 @@ func logoutCmd(writerFn func() Writer) *cobra.Command {
 // logoutAllHint is how a logout that cannot learn the issuer points at --all.
 const logoutAllHint = "run `pvtr logout --all` to forget every stored credential without contacting the hub"
 
-func runLogout(ctx context.Context, writer Writer) error {
-	defer func() { _ = writer.Flush() }()
+func runLogout(ctx context.Context, writer Writer) (retErr error) {
+	defer flushAuthOutput(writer, &retErr)
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -109,17 +117,21 @@ func runLogout(ctx context.Context, writer Writer) error {
 	if err := auth.Logout(disco.OIDCIssuer); err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintln(writer, "Logged out.")
+	if _, err := fmt.Fprintln(writer, "Logged out."); err != nil {
+		return &ExitCodeError{Code: InternalError, Err: fmt.Errorf("writing output: %w", err)}
+	}
 	return nil
 }
 
 // runLogoutAll forgets every stored pvtr credential without contacting the hub.
-func runLogoutAll(writer Writer) error {
-	defer func() { _ = writer.Flush() }()
+func runLogoutAll(writer Writer) (retErr error) {
+	defer flushAuthOutput(writer, &retErr)
 	path, err := auth.LogoutAll()
 	if err != nil {
 		return err
 	}
-	_, _ = fmt.Fprintf(writer, "Forgot every stored pvtr credential (%s).\nLogged out.\n", path)
+	if _, err := fmt.Fprintf(writer, "Forgot every stored pvtr credential (%s).\nLogged out.\n", path); err != nil {
+		return &ExitCodeError{Code: InternalError, Err: fmt.Errorf("writing output: %w", err)}
+	}
 	return nil
 }
