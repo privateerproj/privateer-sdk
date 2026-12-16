@@ -32,6 +32,23 @@ func TestParseCoordinate(t *testing.T) {
 		{"reserved namespace catalogs", "catalogs/pvtr-github-repo", "", "", true},
 		// A case-insensitive filesystem (the macOS default) maps Local/ onto local/.
 		{"reserved namespace any case", "Local/pvtr-github-repo", "", "", true},
+		// An "@" with no version is a pin that was not finished, not "latest".
+		{"@ with no version", "ossf/pvtr-github-repo@", "", "", true},
+		{"@ with only space", "ossf/pvtr-github-repo@  ", "", "", true},
+		// A version is checked before the hub is asked for it.
+		{"second @", "ossf/pvtr-github-repo@1.0.0@2", "", "", true},
+		{"path in version", "ossf/pvtr-github-repo@1.0/../x", "", "", true},
+		{"slash in version", "ossf/pvtr-github-repo@a/b", "", "", true},
+		{"dot dot version", "ossf/pvtr-github-repo@..", "", "", true},
+		{"leading dot version", "ossf/pvtr-github-repo@.1", "", "", true},
+		{"space inside version", "ossf/pvtr-github-repo@1.0 beta", "", "", true},
+		{"newline in version", "ossf/pvtr-github-repo@1.0\n2", "", "", true},
+		{"version too long", "ossf/pvtr-github-repo@" + fmt.Sprintf("%0129d", 1), "", "", true},
+		{"semver build metadata", "ossf/pvtr-github-repo@1.4.0+build.7", "ossf/pvtr-github-repo", "1.4.0+build.7", false},
+		{"prerelease", "ossf/pvtr-github-repo@1.4.0-rc.1", "ossf/pvtr-github-repo", "1.4.0-rc.1", false},
+		{"calendar version", "ossf/pvtr-github-repo@2026.12", "ossf/pvtr-github-repo", "2026.12", false},
+		{"version of exactly the limit", "ossf/pvtr-github-repo@" + fmt.Sprintf("%0128d", 1), "ossf/pvtr-github-repo", fmt.Sprintf("%0128d", 1), false},
+		{"v alone is a version", "ossf/pvtr-github-repo@v", "ossf/pvtr-github-repo", "v", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -89,4 +106,39 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func TestParseCoordinate_EmptyPinMessageSaysWhatToDo(t *testing.T) {
+	_, _, _, err := parseCoordinate("ossf/pvtr-github-repo@")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	for _, want := range []string{`"ossf/pvtr-github-repo@"`, "no version after it", "<namespace>/<plugin_id>@<version>", "leave the @ off"} {
+		if !contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+}
+
+// ValidateCoordinate promises the argument is refused without a network call,
+// so `install ns/id@` must fail here and not reach the hub.
+func TestValidateCoordinate_EmptyPin(t *testing.T) {
+	if err := ValidateCoordinate("ossf/pvtr-github-repo@"); err == nil {
+		t.Error("ValidateCoordinate accepted an @ with no version")
+	}
+	if err := ValidateCoordinate("ossf/pvtr-github-repo"); err != nil {
+		t.Errorf("ValidateCoordinate rejected a plain coordinate: %v", err)
+	}
+}
+
+func TestParseCoordinate_InvalidVersionMessageSaysWhatIsAllowed(t *testing.T) {
+	_, _, _, err := parseCoordinate("ossf/pvtr-github-repo@1.0/../x")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	for _, want := range []string{`invalid version "1.0/../x"`, `"ossf/pvtr-github-repo@1.0/../x"`, "letters, digits and . _ + -"} {
+		if !contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
 }
