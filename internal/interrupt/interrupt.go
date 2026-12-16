@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 var (
@@ -23,8 +24,20 @@ var (
 	goneOnce sync.Once
 	// notify subscribes a channel to interrupts. A test replaces it to
 	// deliver an interrupt without signalling its own process.
-	notify = func(ch chan<- os.Signal) { signal.Notify(ch, os.Interrupt) }
+	notify = func(ch chan<- os.Signal) { signal.Notify(ch, Signals()...) }
 )
+
+// Signals are the signals that count as an interrupt. A terminal that closes
+// sends SIGHUP to the plugin as well as to the harness, because go-plugin starts
+// the plugin in the harness's process group, and the default is to end the
+// process at once, with its changes in place. A SIGHUP the process was started
+// to ignore, as nohup does, stays ignored.
+func Signals() []os.Signal {
+	if signal.Ignored(syscall.SIGHUP) {
+		return []os.Signal{os.Interrupt}
+	}
+	return []os.Signal{os.Interrupt, syscall.SIGHUP}
+}
 
 // Listen starts recording interrupts, once per process. It stays subscribed:
 // it is for a served plugin, which go-plugin keeps from ending on an

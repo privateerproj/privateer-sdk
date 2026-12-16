@@ -14,7 +14,7 @@ import (
 // interrupts. They are variables so a test can deliver an interrupt without
 // signalling its own process.
 var (
-	notifyInterrupt = func(ch chan<- os.Signal) { signal.Notify(ch, os.Interrupt) }
+	notifyInterrupt = func(ch chan<- os.Signal) { signal.Notify(ch, interrupt.Signals()...) }
 	stopInterrupt   = func(ch chan<- os.Signal) { signal.Stop(ch) }
 	// interruptedBefore reports an interrupt a served plugin received before
 	// Mobilize started watching: see shared.Serve.

@@ -74,6 +74,12 @@ const (
 
 func TestMain(m *testing.M) {
 	if mode := os.Getenv(pluginProcessEnv); mode != "" {
+		if mode == sayProcess {
+			if _, err := fmt.Println("subprocess output"); err != nil {
+				os.Exit(1)
+			}
+			os.Exit(0)
+		}
 		if mode == harnessProcess || mode == idleHarnessProcess {
 			os.Exit(runHarnessProcess(mode))
 		}
@@ -252,6 +258,11 @@ func fileChange() *pluginkit.ChangeManager {
 		}
 		return nil, os.WriteFile(path, nil, 0o600)
 	}, func(any) error {
+		if os.Getenv(revertSubprocessEnv) != "" {
+			if err := runSubprocesses(); err != nil {
+				return err
+			}
+		}
 		return os.Remove(path)
 	})
 	processChanges = &pluginkit.ChangeManager{}

@@ -2,6 +2,7 @@ package shared
 
 import (
 	"errors"
+	"io"
 	"os"
 	"testing"
 	"time"
@@ -64,22 +65,68 @@ func TestHostBound_IdleExitsAndRefusesARun(t *testing.T) {
 	}
 }
 
-// A run in progress is interrupted but not cut off, a write that blocked on the
-// harness returns, and the process exits only once the run has stopped.
-func TestHostBound_RunningStopsFirst(t *testing.T) {
-	unread, output, err := os.Pipe()
+// serveTo makes the process's stdout and stderr a pipe, as go-plugin does, and
+// returns the end a harness reads.
+func serveTo(t *testing.T) (harness *os.File) {
+	t.Helper()
+	read, write, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = unread.Close() })
 	stdout, stderr := os.Stdout, os.Stderr
-	os.Stdout, os.Stderr = output, output
-	t.Cleanup(func() { os.Stdout, os.Stderr = stdout, stderr })
+	os.Stdout, os.Stderr = write, write
+	t.Cleanup(func() {
+		os.Stdout, os.Stderr = stdout, stderr
+		_, _ = read.Close(), write.Close()
+	})
+	return read
+}
 
+// Everything a run writes has reached the harness's pipe when Start returns,
+// and the process has its own stdout back.
+func TestHostBound_PassesOutputOn(t *testing.T) {
+	harness := serveTo(t)
+	served := os.Stdout
+	h, _ := newHostBound(t, func() (int, error) {
+		_, err := os.Stdout.WriteString("last line")
+		return TestPass, err
+	})
+	if code, err := h.Start(); code != TestPass || err != nil {
+		t.Fatalf("Start = %d, %v", code, err)
+	}
+	if os.Stdout != served {
+		t.Error("stdout was not restored after the run")
+	}
+	_ = served.Close()
+	if got, err := io.ReadAll(harness); string(got) != "last line" {
+		t.Errorf("the harness got %q (%v)", got, err)
+	}
+}
+
+// A subprocess that keeps the run's output open does not hold up the result.
+func TestOutputRelay_FinishDoesNotWaitForASubprocess(t *testing.T) {
+	_, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay := &outputRelay{run: write, done: make(chan struct{})} // done never closes
+	start := time.Now()
+	relay.finish()
+	if took := time.Since(start); took > 5*flushWait {
+		t.Errorf("finish took %s", took)
+	}
+}
+
+// A run in progress is interrupted but not cut off, a write that blocked on the
+// harness goes through, even on a descriptor in blocking mode, and the process
+// exits only once the run has stopped.
+func TestHostBound_RunningStopsFirst(t *testing.T) {
+	serveTo(t) // nothing reads it
 	writing, unblocked, finish := make(chan struct{}), make(chan error, 1), make(chan struct{})
 	h, exits := newHostBound(t, func() (int, error) {
+		_ = os.Stderr.Fd() // as handing it to a subprocess does
 		close(writing)
-		_, err := output.Write(make([]byte, 4<<20)) // more than a pipe holds
+		_, err := os.Stderr.Write(make([]byte, 4<<20)) // more than the pipes hold
 		unblocked <- err
 		<-finish
 		return TestPass, nil
@@ -99,8 +146,8 @@ func TestHostBound_RunningStopsFirst(t *testing.T) {
 	}
 	select {
 	case err := <-unblocked:
-		if err == nil {
-			t.Error("a write nobody can read succeeded")
+		if err != nil {
+			t.Errorf("the run's output is no longer writable: %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("the plugin is still blocked writing to a harness that is gone")

@@ -1,10 +1,12 @@
 package command
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,6 +33,12 @@ const (
 	// idleHarnessProcess starts that plugin and connects to it, but never
 	// asks it to run.
 	idleHarnessProcess = "idle-harness"
+
+	// sayProcess is a subprocess of a plugin. It writes a line to its stdout.
+	sayProcess = "say"
+	// revertSubprocessEnv makes the revert run subprocesses, and fail when one
+	// does.
+	revertSubprocessEnv = "SDK_TEST_PLUGIN_REVERT_SUBPROCESS"
 
 	// harnessSpecEnv names a file holding the harnessSpec.
 	harnessSpecEnv = "SDK_TEST_HARNESS_SPEC"
@@ -135,11 +143,36 @@ func outliveHarness(writeTo string) error {
 	case "harness":
 		// More than any pipe between the plugin and the harness holds.
 		_, _ = fmt.Fprint(os.Stderr, strings.Repeat("progress\n", 1<<19))
+	case "harness after a subprocess":
+		// Handing os.Stderr to a subprocess calls Fd on it, which puts it in
+		// blocking mode for good.
+		if err := runSubprocesses(); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprint(os.Stderr, strings.Repeat("progress\n", 1<<19))
 	case "process":
 		_, _ = fmt.Fprintln(processStderr, "progress")
 	}
 	for deadline := time.Now().Add(noticeWithin); !interrupt.Received() && time.Now().Before(deadline); {
 		time.Sleep(5 * time.Millisecond)
+	}
+	return nil
+}
+
+// runSubprocesses runs sayProcess with the plugin's own stdout, and then with a
+// writer that wraps it, as a plugin that also keeps the output does.
+func runSubprocesses() error {
+	var kept bytes.Buffer
+	for _, out := range []io.Writer{os.Stdout, io.MultiWriter(os.Stdout, &kept)} {
+		cmd := exec.Command(os.Args[0])
+		cmd.Env = append(os.Environ(), pluginProcessEnv+"="+sayProcess)
+		cmd.Stdout, cmd.Stderr = out, os.Stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("subprocess: %w", err)
+		}
+	}
+	if !strings.Contains(kept.String(), "subprocess output") {
+		return fmt.Errorf("subprocess output was lost: %q", kept.String())
 	}
 	return nil
 }
@@ -150,6 +183,11 @@ func secondControlStep(any) (gemara.Result, string, gemara.ConfidenceLevel) {
 	}
 	return gemara.Passed, "second control ran", gemara.High
 }
+
+// ownProcessGroup makes a command start its own process group, as a shell does
+// for a job, so a test can signal a harness and its plugin together. It is nil
+// where there are none.
+var ownProcessGroup func(*exec.Cmd)
 
 // harnessRun is a harness process and the plugin process it started.
 type harnessRun struct {
@@ -184,6 +222,9 @@ func startHarness(t *testing.T, r *processRun, mode string, env ...string) *harn
 		t.Fatal(err)
 	}
 	h.cmd.Stdout, h.cmd.Stderr = out, out
+	if ownProcessGroup != nil {
+		ownProcessGroup(h.cmd)
+	}
 	if err := h.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -243,49 +284,59 @@ func (h *harnessRun) killPlugin() {
 // it nor ends it before the revert.
 func TestRun_PluginProcessHarnessKilledRevertsChange(t *testing.T) {
 	for name, writeTo := range map[string]string{
-		"quiet plugin":                           "",
-		"plugin fills the pipe to the harness":   "harness",
-		"plugin writes to its own closed stderr": "process",
+		"quiet plugin":                                  "",
+		"plugin fills the pipe to the harness":          "harness",
+		"plugin fills the pipe it gave to a subprocess": "harness after a subprocess",
+		"plugin writes to its own closed stderr":        "process",
 	} {
 		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			file := func(name string) string { return filepath.Join(dir, name) }
-			r := newProcessRun(t, processTarget{name: "svc", mode: processPlugin, catalog: twoControlCatalog,
-				vars: map[string]any{"outcome": "change-then-lose-harness", "write_to": writeTo},
-				env: []string{"PVTR_INVASIVE=true", changeFileEnv + "=" + file("change"), rawBusyEnv + "=" + file("busy"),
-					harnessGoneEnv + "=" + file("gone"), secondControlEnv + "=" + file("second")}})
-			h := startHarness(t, r, harnessProcess)
-			waitFor(t, file("busy"), "the step applying its change", &h.log)
-
-			h.kill()
-			if _, err := os.Stat(file("change")); err != nil {
-				t.Fatalf("the change was not on the target when the harness died: %v", err)
-			}
-			if err := os.WriteFile(file("gone"), nil, 0o600); err != nil {
-				t.Fatal(err)
-			}
-
-			if !h.pluginExited(2 * noticeWithin) {
-				t.Error("the plugin process is still running after its harness died")
-			}
-			if _, err := os.Stat(file("change")); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("the change is still on the target after the plugin stopped (stat: %v)", err)
-			}
-			if _, err := os.Stat(file("second")); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("the plugin started another control with its harness dead (stat: %v)", err)
-			}
-			log, err := os.ReadFile(filepath.Join(r.results, "svc", "svc.log"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(string(log), "harness that started this plugin has exited") {
+			log := endHarnessDuringChange(t, writeTo, (*harnessRun).kill)
+			if !strings.Contains(log, "harness that started this plugin has exited") {
 				t.Errorf("the plugin's log does not say why it stopped:\n%s", log)
-			}
-			if got := suiteResult(t, r, "svc"); got != "Unknown" {
-				t.Errorf("suite result = %q, want Unknown for a run that was cut short", got)
 			}
 		})
 	}
+}
+
+// endHarnessDuringChange runs a plugin of two controls, ends its harness with
+// end while the first has a change applied, and checks that the plugin stopped
+// cleanly. It returns the plugin's log.
+func endHarnessDuringChange(t *testing.T, writeTo string, end func(*harnessRun)) string {
+	t.Helper()
+	dir := t.TempDir()
+	file := func(name string) string { return filepath.Join(dir, name) }
+	r := newProcessRun(t, processTarget{name: "svc", mode: processPlugin, catalog: twoControlCatalog,
+		vars: map[string]any{"outcome": "change-then-lose-harness", "write_to": writeTo},
+		env: []string{"PVTR_INVASIVE=true", changeFileEnv + "=" + file("change"), rawBusyEnv + "=" + file("busy"),
+			harnessGoneEnv + "=" + file("gone"), revertSubprocessEnv + "=1", secondControlEnv + "=" + file("second")}})
+	h := startHarness(t, r, harnessProcess)
+	waitFor(t, file("busy"), "the step applying its change", &h.log)
+
+	end(h)
+	if _, err := os.Stat(file("change")); err != nil {
+		t.Fatalf("the change was not on the target when the harness died: %v", err)
+	}
+	if err := os.WriteFile(file("gone"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if !h.pluginExited(2 * noticeWithin) {
+		t.Error("the plugin process is still running after its harness died")
+	}
+	if _, err := os.Stat(file("change")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the change is still on the target after the plugin stopped (stat: %v)", err)
+	}
+	if _, err := os.Stat(file("second")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the plugin started another control with its harness dead (stat: %v)", err)
+	}
+	log, err := os.ReadFile(filepath.Join(r.results, "svc", "svc.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := suiteResult(t, r, "svc"); got != "Unknown" {
+		t.Errorf("suite result = %q, want Unknown for a run that was cut short; log:\n%s", got, log)
+	}
+	return string(log)
 }
 
 // suiteResult reads the result of the one suite in the target's results.
