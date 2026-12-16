@@ -3,6 +3,7 @@ package publish
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -120,5 +121,46 @@ func TestPublish_RegistryOverrideReportsAFailedPush(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "Pushed acme/hello") {
 		t.Errorf("reported a push that failed:\n%s", out.String())
+	}
+}
+
+type failNthWriter struct {
+	failAt int
+	writes int
+	err    error
+}
+
+func (w *failNthWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes == w.failAt {
+		return 0, w.err
+	}
+	return len(p), nil
+}
+
+func TestPublish_WriteErrorsPropagated(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	for _, tc := range []struct {
+		name         string
+		failAtWrite  int
+		expectNoPush bool
+	}{
+		{"loaded banner fails before push", 1, true},
+		{"assembled banner fails before push", 2, true},
+		{"pushing banner fails", 3, true},
+		{"pushed summary fails after push", 4, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := ocitest.New(t)
+			w := &failNthWriter{failAt: tc.failAtWrite, err: writeErr}
+
+			err := publishTo(t, r, w)
+			if !errors.Is(err, writeErr) {
+				t.Fatalf("error = %v, want %v", err, writeErr)
+			}
+			if tc.expectNoPush && len(r.Requests()) != 0 {
+				t.Errorf("expected no registry requests after earlier write failed, got %v", r.Requests())
+			}
+		})
 	}
 }

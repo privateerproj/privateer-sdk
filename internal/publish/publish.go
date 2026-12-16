@@ -43,6 +43,16 @@ type Params struct {
 	catalogs catalog.Source
 }
 
+// ErrOutput marks a failure to write user-facing publish progress or results.
+var ErrOutput = errors.New("writing output")
+
+func writeLine(w io.Writer, format string, args ...any) error {
+	if _, err := fmt.Fprintf(w, format, args...); err != nil {
+		return fmt.Errorf("%w: %w", ErrOutput, err)
+	}
+	return nil
+}
+
 // Publish runs the complete producer flow. The plugin coordinate and the
 // control-catalog linkage it evaluates are read from the built plugin itself
 // (its publish-manifest subcommand), so the data lives in the plugin's source
@@ -51,6 +61,9 @@ type Params struct {
 func Publish(ctx context.Context, w io.Writer, p Params) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if w == nil {
+		w = io.Discard
 	}
 
 	// 1. Load the GoReleaser build (darwin universal re-expanded to amd64+arm64).
@@ -85,7 +98,9 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 	if coordinate == "" {
 		return fmt.Errorf("the plugin declared no publish coordinate — the author must set orchestrator.Publisher (coordinate = <publisher>/<plugin-name>)")
 	}
-	_, _ = fmt.Fprintf(w, "Loaded %s version %s (%d platforms)\n", coordinate, version, len(bins))
+	if err := writeLine(w, "Loaded %s version %s (%d platforms)\n", coordinate, version, len(bins)); err != nil {
+		return err
+	}
 
 	// Convert the plugin-declared evaluates (the public pluginkit type) into the
 	// shared protocol type at this boundary. Keeping pluginkit.EvaluatesDeclaration
@@ -171,7 +186,9 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 	if err != nil {
 		return fmt.Errorf("assembling index: %w", err)
 	}
-	_, _ = fmt.Fprintf(w, "Assembled index %s (%d child manifests)\n", idx.IndexDigest(), len(idx.Manifests))
+	if err := writeLine(w, "Assembled index %s (%d child manifests)\n", idx.IndexDigest(), len(idx.Manifests)); err != nil {
+		return err
+	}
 
 	// The hub's size and count caps, and the installer's cap on a binary, are
 	// known before anything leaves this machine. Checked here, a plugin over one
@@ -187,13 +204,14 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 	//    testing. That path is anonymous and skips auth + sync — it's the escape
 	//    hatch, not the real publish.
 	if p.Registry != "" {
-		_, _ = fmt.Fprintf(w, "Pushing to %s (--registry override; anonymous, no sync)\n", overrideHost)
+		if err := writeLine(w, "Pushing to %s (--registry override; anonymous, no sync)\n", overrideHost); err != nil {
+			return err
+		}
 		digest, perr := oci.Push(ctx, idx, oci.PushOptions{RegistryHost: overrideHost, PlainHTTP: overridePlainHTTP})
 		if perr != nil {
 			return fmt.Errorf("pushing index: %w", perr)
 		}
-		_, _ = fmt.Fprintf(w, "Pushed %s:%s\nIndex digest: %s\n", coordinate, version, digest)
-		return nil
+		return writeLine(w, "Pushed %s:%s\nIndex digest: %s\n", coordinate, version, digest)
 	}
 
 	// 7. Real publish: discover the hub's registry + OIDC coordinates, get an
@@ -241,19 +259,22 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 		RegistryToken: regToken.Token,
 	}
 
-	_, _ = fmt.Fprintf(w, "Pushing to %s (hub %s)\n", host, hubURL)
+	if err := writeLine(w, "Pushing to %s (hub %s)\n", host, hubURL); err != nil {
+		return err
+	}
 	digest, err := oci.Push(ctx, idx, pushOpts)
 	if err != nil {
 		return fmt.Errorf("pushing index: %w", err)
 	}
-	_, _ = fmt.Fprintf(w, "Pushed %s:%s (index %s)\n", coordinate, version, digest)
+	if err := writeLine(w, "Pushed %s:%s (index %s)\n", coordinate, version, digest); err != nil {
+		return err
+	}
 
 	// --no-sync is a push-only smoke mode: skip signing AND sync, so it needs no
 	//  signing identity. (A signed index that isn't synced is useless; signing is
 	//  bundled with the sync that ingests it.)
 	if p.NoSync {
-		_, _ = fmt.Fprintf(w, "Pushed only (--no-sync): skipped signing + sync.\n")
-		return nil
+		return writeLine(w, "Pushed only (--no-sync): skipped signing + sync.\n")
 	}
 
 	// 8. Sign the index against PUBLIC-GOOD Fulcio and attach the bundle as the
@@ -265,12 +286,16 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 	if err != nil {
 		return fmt.Errorf("acquiring signing identity (public-good Fulcio; distinct from `pvtr login`): %w", err)
 	}
-	_, _ = fmt.Fprintf(w, "Signing %s:%s (keyless, public-good Sigstore)...\n", coordinate, version)
+	if err := writeLine(w, "Signing %s:%s (keyless, public-good Sigstore)...\n", coordinate, version); err != nil {
+		return err
+	}
 	if err := oci.SignAndAttach(ctx, idx, pushOpts, signTok); err != nil {
 		return fmt.Errorf("signing index: %w", err)
 	}
 
-	_, _ = fmt.Fprintf(w, "Syncing %s:%s to the hub...\n", coordinate, version)
+	if err := writeLine(w, "Syncing %s:%s to the hub...\n", coordinate, version); err != nil {
+		return err
+	}
 	if err := client.SyncPlugin(ctx, ns, pid, version); err != nil {
 		// A bearer that was good at the mint can expire during a large push, so
 		// the 401 gets the same login hint the mint gives.
@@ -281,6 +306,5 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 		// (plugin_signer_mismatch, registry_diverged, …) — pass them verbatim.
 		return fmt.Errorf("hub sync: %w", err)
 	}
-	_, _ = fmt.Fprintf(w, "Published %s:%s\n", coordinate, version)
-	return nil
+	return writeLine(w, "Published %s:%s\n", coordinate, version)
 }
