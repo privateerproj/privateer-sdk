@@ -3,23 +3,29 @@ package harness
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/spf13/viper"
+
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 )
 
 // uninstallBufWriter is a minimal Writer capturing output and recording Flush.
 type uninstallBufWriter struct {
 	bytes.Buffer
-	flushed bool
+	flushed  bool
+	flushes  int
+	flushErr error
 }
 
 func (b *uninstallBufWriter) Flush() error {
 	b.flushed = true
-	return nil
+	b.flushes++
+	return b.flushErr
 }
 
 // installedPlugin sets up a binaries dir holding acme/scanner@1.0.0.
@@ -116,5 +122,90 @@ func TestUninstallCmd_Args(t *testing.T) {
 	}
 	if _, err := runUninstallCmd(t, "acme/missing"); err == nil || !strings.Contains(err.Error(), "not installed") {
 		t.Errorf("expected a not-installed error, got %v", err)
+	}
+}
+
+// A successful removal or dry run is not complete until its report is flushed.
+func TestUninstallCmd_FlushResult(t *testing.T) {
+	flushErr := errors.New("output unavailable")
+	for _, tc := range []struct {
+		name     string
+		dryRun   bool
+		flushErr error
+	}{
+		{"remove", false, nil},
+		{"remove flush fails", false, flushErr},
+		{"dry run", true, nil},
+		{"dry run flush fails", true, flushErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Reset()
+			configload.Record(nil)
+			t.Cleanup(func() { configload.Record(nil) })
+			binary := installedPlugin(t)
+			manifestPath := filepath.Join(viper.GetString("binaries-path"), "plugins.json")
+			before, err := os.ReadFile(manifestPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := &uninstallBufWriter{flushErr: tc.flushErr}
+			cmd := GetUninstallCmd(func() Writer { return w })
+			args := []string{"acme/scanner"}
+			wantOutput := "Removed acme/scanner 1.0.0"
+			if tc.dryRun {
+				args = append(args, "--dry-run")
+				wantOutput = "Would remove acme/scanner 1.0.0"
+			}
+			cmd.SetArgs(args)
+			cmd.SetOut(&bytes.Buffer{})
+			cmd.SetErr(&bytes.Buffer{})
+			err = cmd.Execute()
+			if !errors.Is(err, tc.flushErr) {
+				t.Errorf("error = %v, want %v", err, tc.flushErr)
+			}
+			if tc.flushErr != nil && ExitCode(err) != InternalError {
+				t.Errorf("exit = %d, want %d", ExitCode(err), InternalError)
+			}
+			if w.flushes != 1 || !strings.Contains(w.String(), wantOutput) {
+				t.Errorf("flushes = %d, output = %q; want one flush of %q", w.flushes, w.String(), wantOutput)
+			}
+			_, statErr := os.Stat(binary)
+			if tc.dryRun {
+				after, readErr := os.ReadFile(manifestPath)
+				if statErr != nil || readErr != nil || !bytes.Equal(before, after) {
+					t.Errorf("dry run changed the store: binary error = %v, manifest error = %v", statErr, readErr)
+				}
+			} else if !os.IsNotExist(statErr) {
+				t.Errorf("removal did not complete: stat error = %v", statErr)
+			}
+		})
+	}
+}
+
+func TestUninstallCmd_PreservesErrorWhenFlushFails(t *testing.T) {
+	viper.Reset()
+	binary := installedPlugin(t)
+	loadErr := errors.New("config could not be parsed")
+	configload.Record(loadErr)
+	t.Cleanup(func() { configload.Record(nil) })
+	flushErr := errors.New("output unavailable")
+	w := &uninstallBufWriter{flushErr: flushErr}
+	cmd := GetUninstallCmd(func() Writer { return w })
+	cmd.SetArgs([]string{"acme/scanner"})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+
+	err := cmd.Execute()
+	if !errors.Is(err, loadErr) || errors.Is(err, flushErr) {
+		t.Errorf("error = %v, want the original config error", err)
+	}
+	if ExitCode(err) != 1 {
+		t.Errorf("exit = %d, want the existing uninstall error exit 1", ExitCode(err))
+	}
+	if w.flushes != 1 {
+		t.Errorf("flushes = %d, want 1 even after an uninstall error", w.flushes)
+	}
+	if _, err := os.Stat(binary); err != nil {
+		t.Errorf("failed uninstall changed the binary: %v", err)
 	}
 }

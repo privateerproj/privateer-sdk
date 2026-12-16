@@ -1,7 +1,9 @@
 package harness
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/spf13/viper"
+
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 )
 
 const (
@@ -67,6 +71,51 @@ func runLogoutCmd(t *testing.T, args ...string) (string, error) {
 		t.Error("logout did not flush its writer")
 	}
 	return w.String(), err
+}
+
+// A config that failed to load would fall back to the public hub, so login
+// refuses it instead of starting a device grant against the wrong hub.
+func TestLogin_RefusesAConfigThatDidNotLoad(t *testing.T) {
+	t.Cleanup(viper.Reset)
+	t.Cleanup(func() { configload.Record(nil) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("hub must not be contacted for an unreadable config")
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	viper.Set("hub-url", srv.URL)
+	loadErr := errors.New("parse error")
+	configload.Record(loadErr)
+
+	err := runLogin(context.Background(), &infoBufWriter{})
+	if !errors.Is(err, loadErr) {
+		t.Fatalf("expected the config load error, got: %v", err)
+	}
+}
+
+// A config that failed to load would fall back to the public hub, so logout
+// must not remove the public issuer's credentials when the real hub is unknown.
+func TestLogout_RefusesAConfigThatDidNotLoad(t *testing.T) {
+	path := seedCredentials(t, logoutHubIssuer)
+	logoutHub(t, logoutHubIssuer)
+	t.Cleanup(func() { configload.Record(nil) })
+	loadErr := errors.New("parse error")
+	configload.Record(loadErr)
+
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runLogoutCmd(t); !errors.Is(err, loadErr) {
+		t.Fatalf("expected the config load error, got: %v", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Error("logout changed the credential store despite the unreadable config")
+	}
 }
 
 func TestLogout_ForgetsOnlyTheHubIssuer(t *testing.T) {

@@ -226,6 +226,51 @@ func TestInstallStoreBinary_DropsOtherNameForSameLocalFile(t *testing.T) {
 	}
 }
 
+// Local plugin names differing only in case are one file on a case-insensitive
+// filesystem (macOS default, Windows): the second install must drop the first
+// entry, or its digest is stale and uninstalling either name deletes the file
+// the other still points at. On a case-sensitive filesystem they are two files
+// and both entries must stay.
+func TestInstallStoreBinary_OneEntryPerLocalFile(t *testing.T) {
+	binDir := setupInstalled(t, nil)
+
+	entries := []manifest.Plugin{
+		{Name: "local/Foo", Version: "local", BinaryPath: filepath.Join("local", "Foo")},
+		{Name: "local/foo", Version: "local", BinaryPath: filepath.Join("local", "foo")},
+	}
+	for i := range entries {
+		data := []byte("binary " + entries[i].Name)
+		entries[i].BinaryDigest = manifest.DigestBytes(data)
+		if err := installStoreBinary(t.Context(), binDir, entries[i], data); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	m, err := manifest.Load(binDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Whichever names the filesystem kept, no two entries may name one file:
+	// only one of them can have the right digest.
+	installed := make([]manifest.Plugin, 0, len(m.Plugins))
+	for _, p := range m.Plugins {
+		installed = append(installed, p)
+	}
+	for i := range installed {
+		for j := i + 1; j < len(installed); j++ {
+			a, errA := os.Stat(filepath.Join(binDir, installed[i].BinaryPath))
+			b, errB := os.Stat(filepath.Join(binDir, installed[j].BinaryPath))
+			if errA == nil && errB == nil && os.SameFile(a, b) {
+				t.Errorf("%s and %s both name one file", installed[i].Name, installed[j].Name)
+			}
+		}
+	}
+	if m.Find("local/foo") == nil {
+		t.Errorf("the last install is not in the manifest: %v", m.Plugins)
+	}
+}
+
 func TestLocalFileName(t *testing.T) {
 	for _, tt := range []struct{ goos, name, want string }{
 		{"windows", "my-plugin", "my-plugin.exe"},

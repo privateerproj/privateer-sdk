@@ -127,8 +127,9 @@ Resolution rules:
 - A non-empty `targets:` map replaces `services:` entirely; the two maps are
   never merged. An empty or absent `targets:` falls back to `services:`.
 
-Prefer `targets:` and `--target` in new configs; `--target` has no shorthand
-because `-t` belongs to `--test-suites`.
+Prefer `targets:` and `--target` in new configs. `--target` has no shorthand:
+`-t` is the shorthand of the deprecated `--test-suites`, which has no effect,
+so `-t my-target` prints a warning and does not choose a target.
 
 ### Targeted runs
 

@@ -234,6 +234,24 @@ func TestLoadGoReleaserBuild_MetadataVersion(t *testing.T) {
 	}
 }
 
+// writeDistFixtures copies the artifacts.json and metadata.json fixtures into
+// distDir, which LoadGoReleaserBuild reads from there directly.
+func writeDistFixtures(t *testing.T, distDir string) {
+	t.Helper()
+	for _, f := range []struct{ src, dst string }{
+		{"goreleaser-artifacts.json", "artifacts.json"},
+		{"goreleaser-metadata.json", "metadata.json"},
+	} {
+		data, err := os.ReadFile(filepath.Join("testdata", f.src))
+		if err != nil {
+			t.Fatalf("reading %s fixture: %v", f.src, err)
+		}
+		if err := os.WriteFile(filepath.Join(distDir, f.dst), data, 0o644); err != nil {
+			t.Fatalf("writing %s: %v", f.dst, err)
+		}
+	}
+}
+
 // TestLoadGoReleaserBuild_MovedDistDir exercises the "moved dist" resolution
 // path (candidate 2 in resolveBinaryPath): the dist directory is named
 // "downloaded" instead of "dist", and the artifacts.json paths still begin
@@ -243,23 +261,7 @@ func TestLoadGoReleaserBuild_MovedDistDir(t *testing.T) {
 	arts := loadFixtureArtifacts(t)
 	// Build a moved dist layout: <tmpdir>/downloaded/<id>/<bin>
 	distDir := makeMovedDistTree(t, arts, "downloaded")
-
-	// Provide artifacts.json and metadata.json inside the moved dist directory
-	// (LoadGoReleaserBuild reads them from distDir directly).
-	artifactsData, err := os.ReadFile(filepath.Join("testdata", "goreleaser-artifacts.json"))
-	if err != nil {
-		t.Fatalf("reading artifacts fixture: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(distDir, "artifacts.json"), artifactsData, 0o644); err != nil {
-		t.Fatalf("writing artifacts.json: %v", err)
-	}
-	metaData, err := os.ReadFile(filepath.Join("testdata", "goreleaser-metadata.json"))
-	if err != nil {
-		t.Fatalf("reading metadata fixture: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(distDir, "metadata.json"), metaData, 0o644); err != nil {
-		t.Fatalf("writing metadata.json: %v", err)
-	}
+	writeDistFixtures(t, distDir)
 
 	version, bins, err := LoadGoReleaserBuild(distDir)
 	if err != nil {
@@ -293,6 +295,39 @@ func TestLoadGoReleaserBuild_MovedDistDir(t *testing.T) {
 		} else if !strings.HasPrefix(path, distDir) {
 			// All resolved paths must live inside the moved dist directory.
 			t.Errorf("moved dist: path for %s not under distDir %q: %q", p, distDir, path)
+		}
+	}
+}
+
+// A downloaded dist directory next to a stale sibling ./dist tree must win:
+// the caller named it, and silently publishing the sibling would sign binaries
+// from a different build.
+func TestLoadGoReleaserBuild_PrefersGivenDistOverStaleSibling(t *testing.T) {
+	arts := loadFixtureArtifacts(t)
+	distDir := makeMovedDistTree(t, arts, "downloaded")
+	// Leave the stale tree GoReleaser wrote at <root>/dist, which candidate 1
+	// (distDir's parent + the recorded path) resolves to.
+	for _, a := range arts {
+		if a.Type != artifactTypeBinary {
+			continue
+		}
+		stale := filepath.Join(filepath.Dir(distDir), filepath.FromSlash(a.Path))
+		if err := os.MkdirAll(filepath.Dir(stale), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(stale), err)
+		}
+		if err := os.WriteFile(stale, []byte("stale"), 0o755); err != nil {
+			t.Fatalf("write stale stub %s: %v", stale, err)
+		}
+	}
+	writeDistFixtures(t, distDir)
+
+	_, bins, err := LoadGoReleaserBuild(distDir)
+	if err != nil {
+		t.Fatalf("LoadGoReleaserBuild: %v", err)
+	}
+	for _, b := range bins {
+		if !strings.HasPrefix(b.Path, distDir) {
+			t.Errorf("resolved %s to %q, outside the given dist dir %q: the stale sibling won", b.OS+"/"+b.Arch, b.Path, distDir)
 		}
 	}
 }

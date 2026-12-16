@@ -6,6 +6,7 @@ import (
 
 	"github.com/gemaraproj/grc-store-clientkit/hub"
 	"github.com/privateerproj/privateer-sdk/internal/auth"
+	"github.com/privateerproj/privateer-sdk/internal/install"
 	"github.com/privateerproj/privateer-sdk/internal/oci"
 	"github.com/spf13/cobra"
 )
@@ -33,6 +34,10 @@ func runLogin(ctx context.Context, writer Writer) error {
 	defer func() { _ = writer.Flush() }()
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	// An unreadable config would silently fall back to the public hub.
+	if err := install.EnsureConfigLoaded(); err != nil {
+		return err
 	}
 	disco, err := hub.Discover(ctx, oci.HubURL())
 	if err != nil {
@@ -85,6 +90,11 @@ func runLogout(ctx context.Context, writer Writer) error {
 	defer func() { _ = writer.Flush() }()
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	// An unreadable config would silently fall back to the public hub, so
+	// the issuer looked up would be the wrong one.
+	if err := install.EnsureConfigLoaded(); err != nil {
+		return err
 	}
 	// The store holds tokens for every issuer, so only the hub's own entry is
 	// removed. If the issuer cannot be learned, fail and remove nothing: a
