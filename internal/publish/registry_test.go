@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -162,5 +164,95 @@ func TestPublish_WriteErrorsPropagated(t *testing.T) {
 				t.Errorf("expected no registry requests after earlier write failed, got %v", r.Requests())
 			}
 		})
+	}
+}
+
+func newMockPublishHub(t *testing.T, reg *ocitest.Registry, syncStatus int, synced *bool) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	var hubSrv *httptest.Server
+	mux.HandleFunc("/.well-known/grc-store-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"registry_url":%q,"hub_url":%q,"api_version":"v1","oidc_issuer":"https://issuer","oidc_cli_client_id":"grcli"}`, reg.URL(), hubSrv.URL)
+	})
+	mux.HandleFunc("/v2/token", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"token":%q}`, jwtWithAccess(helloRepository, []string{"pull", "push"}))
+	})
+	mux.HandleFunc("/v1/plugins/acme/hello/sync", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			*synced = true
+		}
+		w.WriteHeader(syncStatus)
+	})
+	hubSrv = httptest.NewServer(mux)
+	t.Cleanup(hubSrv.Close)
+	return hubSrv
+}
+
+func TestPublish_BrokenOutputAfterPushStillSignsAndSyncs(t *testing.T) {
+	firstErr := errors.New("broken pipe")
+	for _, tc := range []struct {
+		name        string
+		failAtWrite int // 4=Pushed, 5=Signing, 6=Syncing, 7=Published
+	}{
+		{"pushed summary fails after push", 4},
+		{"signing progress fails", 5},
+		{"syncing progress fails", 6},
+		{"published summary fails", 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			reg := ocitest.New(t)
+			synced := false
+			hubSrv := newMockPublishHub(t, reg, http.StatusOK, &synced)
+			t.Setenv("PVTR_HUB_URL", hubSrv.URL)
+			t.Setenv("PVTR_TOKEN", "stub-upstream-bearer")
+
+			signed := false
+			w := &failNthWriter{failAt: tc.failAtWrite, err: firstErr}
+			err := Publish(context.Background(), w, Params{
+				DistDir:         writeMinimalDist(t),
+				resolveManifest: stubManifest(acmeHelloManifest()),
+				signingIdentity: func(context.Context, io.Writer) (string, error) { return "sig-tok", nil },
+				signIndex: func(context.Context, *oci.AssembledIndex, oci.PushOptions, string) error {
+					signed = true
+					return nil
+				},
+			})
+			if !errors.Is(err, firstErr) || !errors.Is(err, ErrOutput) {
+				t.Fatalf("error = %v, want ErrOutput wrapping %v", err, firstErr)
+			}
+			if !signed {
+				t.Error("expected signing to run even after an output write failed")
+			}
+			if !synced {
+				t.Error("expected hub sync to run even after an output write failed")
+			}
+		})
+	}
+}
+
+func TestPublish_SyncErrorBeatsPriorOutputError(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	reg := ocitest.New(t)
+	synced := false
+	hubSrv := newMockPublishHub(t, reg, http.StatusInternalServerError, &synced)
+	t.Setenv("PVTR_HUB_URL", hubSrv.URL)
+	t.Setenv("PVTR_TOKEN", "stub-upstream-bearer")
+
+	writeErr := errors.New("broken pipe")
+	w := &failNthWriter{failAt: 4, err: writeErr}
+	err := Publish(context.Background(), w, Params{
+		DistDir:         writeMinimalDist(t),
+		resolveManifest: stubManifest(acmeHelloManifest()),
+		signingIdentity: func(context.Context, io.Writer) (string, error) { return "sig-tok", nil },
+		signIndex:       func(context.Context, *oci.AssembledIndex, oci.PushOptions, string) error { return nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "hub sync") || errors.Is(err, writeErr) {
+		t.Fatalf("error = %v, want hub sync error without writeErr masking it", err)
+	}
+	if !synced {
+		t.Error("expected hub sync to be attempted even when post-push write failed")
 	}
 }
