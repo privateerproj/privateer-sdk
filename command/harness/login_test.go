@@ -225,3 +225,63 @@ func TestLogout_AllWithNothingStored(t *testing.T) {
 		t.Errorf("logout --all with no stored credentials: out=%q err=%v", out, err)
 	}
 }
+
+func TestLogoutCmd_OutputAndFlushErrors(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	flushErr := errors.New("output unavailable")
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		writeErr error
+		flushErr error
+		wantErr  error
+	}{
+		{"logout write fails", nil, writeErr, nil, writeErr},
+		{"logout flush fails", nil, nil, flushErr, flushErr},
+		{"logout --all write fails", []string{"--all"}, writeErr, nil, writeErr},
+		{"logout --all flush fails", []string{"--all"}, nil, flushErr, flushErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seedCredentials(t, logoutHubIssuer)
+			logoutHub(t, logoutHubIssuer)
+			w := &verifyBufWriter{writeErr: tc.writeErr, flushErr: tc.flushErr}
+			cmd := GetLogoutCmd(func() Writer { return w })
+			cmd.SetArgs(tc.args)
+			cmd.SetOut(&bytes.Buffer{})
+			cmd.SetErr(&bytes.Buffer{})
+
+			err := cmd.Execute()
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tc.wantErr)
+			}
+			if ExitCode(err) != InternalError {
+				t.Errorf("exit = %d, want %d (InternalError)", ExitCode(err), InternalError)
+			}
+			if w.flushes != 1 {
+				t.Errorf("flushes = %d, want 1", w.flushes)
+			}
+		})
+	}
+}
+
+func TestLogoutCmd_PreservesErrorWhenFlushFails(t *testing.T) {
+	seedCredentials(t, logoutHubIssuer)
+	logoutHub(t, logoutHubIssuer)
+	t.Cleanup(func() { configload.Record(nil) })
+	loadErr := errors.New("parse error")
+	configload.Record(loadErr)
+
+	flushErr := errors.New("output unavailable")
+	w := &verifyBufWriter{flushErr: flushErr}
+	cmd := GetLogoutCmd(func() Writer { return w })
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+
+	err := cmd.Execute()
+	if !errors.Is(err, loadErr) || errors.Is(err, flushErr) {
+		t.Fatalf("error = %v, want original loadErr without flushErr", err)
+	}
+	if w.flushes != 1 {
+		t.Errorf("flushes = %d, want 1", w.flushes)
+	}
+}
