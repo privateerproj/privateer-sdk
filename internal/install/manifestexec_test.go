@@ -316,3 +316,17 @@ func TestTailWriter(t *testing.T) {
 		t.Errorf("detail() of nothing = %q, want empty", got)
 	}
 }
+
+// A plugin that prints a little past the size limit and exits at once, with a
+// helper still holding its output, reports that it printed too much. It must
+// not be taken for a plugin that exited cleanly and left its helper behind,
+// whose cut-off output would then fail as bad JSON.
+func TestRunPublishManifest_OverTheLimitIsNotMistakenForAHelperLeftBehind(t *testing.T) {
+	shortenManifestBounds(t, 10*time.Second, 100*time.Millisecond)
+	plugin := stubPlugin(t, "sleep 3 &\nhead -c 4194404 /dev/zero | tr '\\0' x\nexit 0\n")
+
+	_, err := RunPublishManifest(context.Background(), plugin)
+	if !errors.Is(err, errManifestTooLarge) {
+		t.Fatalf("got %v, want errManifestTooLarge", err)
+	}
+}

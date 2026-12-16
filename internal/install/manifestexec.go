@@ -122,13 +122,17 @@ func runManifest(ctx context.Context, hostBinaryPath string, flags ...string) (p
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.WaitDelay = manifestWaitDelay
+	runErr := cmd.Run()
+	// The size limit is checked first, whatever Run said. It stopped reading
+	// stdout, so what is in the buffer is cut short, and no exit status, not
+	// even a clean one, makes it a manifest.
+	if stdout.over {
+		return zero, fmt.Errorf("%s %s: %w (%d bytes)", filepath.Base(hostBinaryPath), pluginkit.PublishManifestCommand, errManifestTooLarge, maxManifestOutput)
+	}
 	// A plugin that exits 0 but leaves a helper holding its output makes Run
 	// report ErrWaitDelay once the delay passes. Everything it printed before
 	// exiting is already in stdout, so that is not a failure.
-	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
-		if stdout.over {
-			return zero, fmt.Errorf("%s %s: %w (%d bytes)", filepath.Base(hostBinaryPath), pluginkit.PublishManifestCommand, errManifestTooLarge, maxManifestOutput)
-		}
+	if err := runErr; err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		// A plugin stopped by the context reports "signal: killed", which says
 		// nothing about why. Name the timeout, or the caller's cancellation,
 		// and keep the context error so callers can tell them apart.
