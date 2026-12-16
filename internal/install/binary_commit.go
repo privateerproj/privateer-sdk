@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 	"github.com/privateerproj/privateer-sdk/utils"
@@ -25,10 +26,11 @@ func installStoreBinary(ctx context.Context, store string, entry manifest.Plugin
 	}
 	return manifest.WithWriteLock(ctx, store, func(m *manifest.Manifest) error {
 		if entry.Coordinate == "" {
-			// Local plugins named foo and foo.exe can resolve to the same
-			// destination on Windows. Only the new record has its digest.
+			// Local plugins can resolve to the same destination: foo and
+			// foo.exe on Windows, and names differing only in case on any
+			// case-insensitive filesystem. Only the new record has its digest.
 			for _, installed := range m.Plugins {
-				if installed.BinaryPath == entry.BinaryPath {
+				if sameBinaryPath(store, installed.BinaryPath, entry.BinaryPath) {
 					m.RemoveVersion(installed.Name, installed.Version)
 				}
 			}
@@ -41,6 +43,30 @@ func installStoreBinary(ctx context.Context, store string, entry manifest.Plugin
 			return nil
 		})
 	})
+}
+
+// sameBinaryPath reports whether two manifest binary paths name one file in
+// store. Equal paths always do. Paths differing only in case do when the
+// filesystem is case-insensitive (macOS default, Windows), so "local/Foo" and
+// "local/foo" are one entry there and two distinct files on Linux; comparing
+// the files themselves tells the two apart. Other spellings (a hard link, a
+// symlink) are left alone: uninstalling one name does not remove the other.
+func sameBinaryPath(store, a, b string) bool {
+	if a == b {
+		return true
+	}
+	if !strings.EqualFold(a, b) {
+		return false
+	}
+	aInfo, err := os.Stat(filepath.Join(store, a))
+	if err != nil {
+		return false
+	}
+	bInfo, err := os.Stat(filepath.Join(store, b))
+	if err != nil {
+		return false
+	}
+	return os.SameFile(aInfo, bInfo)
 }
 
 // commitBinary restores the original file if the manifest save fails after a
