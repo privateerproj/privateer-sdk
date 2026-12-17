@@ -494,7 +494,7 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	}
 
 	if len(v.config.Policy.ControlCatalogs) == 0 {
-		return BAD_CONFIG(v.config.Error, "mob20")
+		return BAD_CONFIG(errors.New("no control catalogs configured"), "mob20")
 	}
 
 	if err := v.loadDeclaredCatalogs(); err != nil {

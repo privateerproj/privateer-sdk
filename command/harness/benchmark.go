@@ -21,6 +21,7 @@ import (
 
 	"github.com/privateerproj/privateer-sdk/command"
 	"github.com/privateerproj/privateer-sdk/internal/configload"
+	"github.com/privateerproj/privateer-sdk/internal/install"
 	"github.com/privateerproj/privateer-sdk/pluginkit"
 	"github.com/privateerproj/privateer-sdk/shared"
 )
@@ -59,6 +60,12 @@ func benchmarkCmd(writerFn func() Writer) *cobra.Command {
 		// runtime failures shouldn't reprint usage text
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// An unreadable config would read as require-signed-plugins off
+			// and as a target with no vars, so refuse before resolving or
+			// exec'ing the binary, as run and the other commands do.
+			if err := install.EnsureConfigLoaded(); err != nil {
+				return err
+			}
 			if target != "" {
 				service = target
 			}

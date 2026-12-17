@@ -14,17 +14,20 @@ import (
 // interrupts. They are variables so a test can deliver an interrupt without
 // signalling its own process.
 var (
-	notifyInterrupt = func(ch chan<- os.Signal) { signal.Notify(ch, os.Interrupt) }
+	notifyInterrupt = func(ch chan<- os.Signal) { signal.Notify(ch, interrupt.Signals()...) }
 	stopInterrupt   = func(ch chan<- os.Signal) { signal.Stop(ch) }
 	// interruptedBefore reports an interrupt a served plugin received before
 	// Mobilize started watching: see shared.Serve.
 	interruptedBefore = interrupt.Received
+	// harnessGone is closed when the harness that started the plugin exits.
+	harnessGone = interrupt.Gone
 )
 
 // interruptWatch records whether the plugin was interrupted during Mobilize.
 // A harness that is cancelled sends its running plugins an interrupt, and a
 // terminal Ctrl-C reaches them too. go-plugin's server ignores interrupts, so
-// without this watch the plugin would never notice either.
+// without this watch the plugin would never notice either. A harness that dies
+// sends nothing, so the plugin notices that itself and it counts the same.
 type interruptWatch struct {
 	interrupted atomic.Bool
 	ch          chan os.Signal
@@ -45,6 +48,9 @@ func watchInterrupt(logger hclog.Logger) *interruptWatch {
 			w.interrupted.Store(true)
 			logger.Error("interrupted: finishing the current control, then reverting changes and skipping the rest")
 			stopInterrupt(w.ch)
+		case <-harnessGone():
+			w.interrupted.Store(true)
+			logger.Error("the harness that started this plugin has exited: finishing the current control, then reverting changes and skipping the rest")
 		case <-w.done:
 		}
 	}()
