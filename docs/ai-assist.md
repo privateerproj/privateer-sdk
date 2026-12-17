@@ -192,9 +192,9 @@ the assessment message and the long one lives only in the evidence:
 
 - `Message` is the step's message: use `response.Summary()`, which renders it
   as `[AI-Assisted] <message>` (e.g. `[AI-Assisted] No evidence found for when
-  tests are run.`). The SDK enforces the single-line shape and the 160-char cap
-  after parsing, so the message always looks like every other assessment
-  message.
+  tests are run.`). The SDK enforces the single-line shape and caps the final
+  prefixed message at 160 characters, including `[AI-Assisted] `. A long
+  message is shortened further so the prefix fits.
 - `Explanation` and `Citations` are the verbose record. They are already inside
   the returned `Evidence` payload — do not restate them in the message. Plugins
   that want a longer or shorter explanation set `Question.MaxExplanationChars`.

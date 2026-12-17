@@ -185,6 +185,32 @@ func TestResponseSummary(t *testing.T) {
 	}
 }
 
+func TestResponseSummary_MessageBudget(t *testing.T) {
+	const maxSummaryRunes = 160
+	prefix := "[AI-Assisted] "
+	prefixRunes := len([]rune(prefix))
+	for _, messageRunes := range []int{maxSummaryRunes - prefixRunes, maxSummaryRunes - prefixRunes + 1, maxSummaryRunes} {
+		t.Run(fmt.Sprintf("%d message runes", messageRunes), func(t *testing.T) {
+			message := strings.Repeat("é", messageRunes)
+			response := Response{Message: message}
+			got := response.Summary()
+			if !strings.HasPrefix(got, prefix) {
+				t.Errorf("Summary() = %q, want prefix %q", got, prefix)
+			}
+			if gotRunes := len([]rune(got)); gotRunes > maxSummaryRunes {
+				t.Errorf("Summary() has %d runes, want at most %d", gotRunes, maxSummaryRunes)
+			}
+			want := prefix + message
+			if messageRunes > maxSummaryRunes-prefixRunes {
+				want = prefix + strings.Repeat("é", maxSummaryRunes-prefixRunes-1) + "…"
+			}
+			if got != want {
+				t.Errorf("Summary() = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 // TestAssist_EnforcesTextBudgets covers the strict-shape mechanism: the char
 // budgets are requested via the schema but guaranteed in code, so a model that
 // ignores them still cannot produce a multi-line or oversized Message, and the
@@ -213,6 +239,9 @@ func TestAssist_EnforcesTextBudgets(t *testing.T) {
 	}
 	if got := len([]rune(response.Message)); got > 160 {
 		t.Errorf("message length = %d runes, want <= 160", got)
+	}
+	if got := len([]rune(response.Summary())); got > 160 {
+		t.Errorf("summary length = %d runes, want <= 160", got)
 	}
 	if got := len([]rune(response.Explanation)); got > 100 {
 		t.Errorf("explanation length = %d runes, want <= 100", got)
