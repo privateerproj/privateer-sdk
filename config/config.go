@@ -117,11 +117,7 @@ func NewConfig(requiredVars []string) Config {
 		writeDir = defaultWritePath()
 	}
 
-	topInvasive := viper.GetBool("invasive") // make sure we're actually using this to block changes
-	invasive := viper.GetBool(fmt.Sprintf("%s.%s.invasive", svcKey, serviceName))
-	if !invasive && topInvasive {
-		invasive = topInvasive
-	}
+	invasive := resolveInvasive(svcKey, serviceName)
 
 	topCatalogs := viper.GetStringSlice("policy.catalogs")
 	catalogs := viper.GetStringSlice(fmt.Sprintf("%s.%s.policy.catalogs", svcKey, serviceName))
@@ -234,6 +230,22 @@ func resolveLogLevel(svcKey, serviceName string) string {
 		return lvl
 	}
 	return "Error"
+}
+
+// resolveInvasive resolves invasive following documented precedence:
+// PVTR_INVASIVE env var > target-level config > top-level config > false.
+func resolveInvasive(svcKey, serviceName string) bool {
+	if raw := strings.TrimSpace(os.Getenv("PVTR_INVASIVE")); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		return err == nil && v
+	}
+	if serviceName != "" {
+		key := fmt.Sprintf("%s.%s.invasive", svcKey, serviceName)
+		if viper.IsSet(key) {
+			return viper.GetBool(key)
+		}
+	}
+	return viper.GetBool("invasive")
 }
 
 // undefinedTargetHint explains a policy error that is really a wrong target
