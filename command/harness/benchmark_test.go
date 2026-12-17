@@ -393,6 +393,36 @@ func TestBenchmarkCmd_RequireSignedRefusesUninstalledBinary(t *testing.T) {
 	}
 }
 
+// A config that failed to load leaves require-signed-plugins reading false, so
+// benchmark must refuse it instead of exec'ing a binary the policy would block.
+func TestBenchmarkCmd_RefusesAConfigThatDidNotLoad(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	t.Cleanup(func() { configload.Record(nil) })
+	viper.Set("binaries-path", t.TempDir())
+	loadErr := errors.New("parse error")
+	configload.Record(loadErr)
+
+	marker := filepath.Join(t.TempDir(), "ran")
+	bin := filepath.Join(t.TempDir(), "fresh-build")
+	script := "#!/bin/sh\ntouch " + marker + "\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := GetBenchmarkCmd(func() Writer { return &benchBufWriter{} })
+	cmd.SetArgs([]string{bin, "--target", "tgt1"})
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+	err := cmd.Execute()
+	if !errors.Is(err, loadErr) {
+		t.Fatalf("expected the config load error, got: %v", err)
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Error("benchmark executed the binary despite the unreadable config")
+	}
+}
+
 func TestBenchmarkPluginCmd_LogLevelForwarding(t *testing.T) {
 	t.Run("omits --loglevel arg and env override when not explicitly set", func(t *testing.T) {
 		viper.Reset()

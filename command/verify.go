@@ -124,10 +124,12 @@ func VerifyInstalledPlugins(w io.Writer, opts VerifyOptions) error {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(results); err != nil {
-			return fmt.Errorf("writing JSON: %w", err)
+			return &ExitCodeError{Code: InternalError, Err: fmt.Errorf("writing JSON: %w", err)}
 		}
 	} else {
-		writeVerifyTable(w, results, binDir, requireSigned)
+		if err := writeVerifyTable(w, results, binDir, requireSigned); err != nil {
+			return &ExitCodeError{Code: InternalError, Err: fmt.Errorf("writing verify output: %w", err)}
+		}
 	}
 
 	var failed []string
@@ -312,18 +314,22 @@ func digestInRoot(root *os.Root, binDir, rel string) (string, error) {
 // writeVerifyTable prints the results as tab-separated columns (the harness
 // writer aligns them), a note for each result that needs attention, and a
 // summary line.
-func writeVerifyTable(w io.Writer, results []VerifyResult, binDir string, requireSigned bool) {
+func writeVerifyTable(w io.Writer, results []VerifyResult, binDir string, requireSigned bool) error {
 	if len(results) == 0 {
-		_, _ = fmt.Fprintf(w, "No plugins are installed in %s.\n", binDir)
-		return
+		_, err := fmt.Fprintf(w, "No plugins are installed in %s.\n", binDir)
+		return err
 	}
-	_, _ = fmt.Fprintln(w, "PLUGIN\tVERSION\tSIGNED\tSTATUS")
+	if _, err := fmt.Fprintln(w, "PLUGIN\tVERSION\tSIGNED\tSTATUS"); err != nil {
+		return err
+	}
 	for _, r := range results {
 		signed := "no"
 		if r.Signed {
 			signed = "yes"
 		}
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Name, r.Version, signed, r.Status)
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Name, r.Version, signed, r.Status); err != nil {
+			return err
+		}
 	}
 
 	var notes []string
@@ -335,9 +341,13 @@ func writeVerifyTable(w io.Writer, results []VerifyResult, binDir string, requir
 		}
 	}
 	if len(notes) > 0 {
-		_, _ = fmt.Fprintln(w)
+		if _, err := fmt.Fprintln(w); err != nil {
+			return err
+		}
 		for _, n := range notes {
-			_, _ = fmt.Fprintln(w, n)
+			if _, err := fmt.Fprintln(w, n); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -355,6 +365,9 @@ func writeVerifyTable(w io.Writer, results []VerifyResult, binDir string, requir
 	if !requireSigned {
 		summary += " Unsigned plugins are allowed; set require-signed-plugins to refuse them."
 	}
-	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, summary)
+	if _, err := fmt.Fprintln(w); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintln(w, summary)
+	return err
 }

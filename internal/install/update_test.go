@@ -556,6 +556,39 @@ func TestUpdate_PruneFailureIsReported(t *testing.T) {
 	}
 }
 
+func TestUpdate_PruneReportsDeleteFailureAfterManifestCommit(t *testing.T) {
+	const name = "acme/scanner"
+	blocked := grcEntry(name, "1.0.0")
+	removable := grcEntry(name, "1.1.0")
+	binDir, hub, inst := updateFixture(t, blocked, removable)
+	hub.details[name] = hubRecord(name, testPin, "1.2.0", "1.1.0", "1.0.0")
+	blockedPath := filepath.Join(binDir, blocked.BinaryPath)
+	if err := os.Remove(blockedPath); err != nil {
+		t.Fatal(err)
+	}
+	leftover := filepath.Join(blockedPath, "keep")
+	writeTestFile(t, leftover, "keep")
+
+	results, err := runUpdateJSON(t, hub, inst, UpdateOptions{Prune: true})
+	if !errors.Is(err, ErrUpdateFailed) {
+		t.Fatalf("update error = %v, want ErrUpdateFailed", err)
+	}
+	got := results[0]
+	if got.Status != UpdateStatusUpdated || strings.Join(got.Pruned, ",") != "1.1.0" {
+		t.Errorf("unexpected update result: %+v", got)
+	}
+	if len(got.PruneErrors) != 1 || !strings.HasPrefix(got.PruneErrors[0], "1.0.0: deleting "+blockedPath) {
+		t.Errorf("prune errors = %v, want a delete failure for %s", got.PruneErrors, blockedPath)
+	}
+	if keys := strings.Join(installedKeys(t, binDir), ","); keys != name+"@1.2.0" {
+		t.Errorf("installed = %q, want only %s@1.2.0", keys, name)
+	}
+	assertBinaryContents(t, leftover, "keep")
+	if _, err := os.Stat(filepath.Join(binDir, removable.BinaryPath)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("pruning did not continue with %s: %v", removable.Version, err)
+	}
+}
+
 // An install that returns nil but does not record the new version under the
 // plugin's name fails the update, and nothing is pruned: prune would
 // otherwise remove every old version, and the signer pin with them.

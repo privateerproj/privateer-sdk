@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 )
@@ -60,7 +61,8 @@ func prune(ctx context.Context, binDir string, snapshot *manifest.Manifest, resu
 		err = manifest.WithWriteLock(ctx, binDir, check)
 	}
 	if err != nil {
-		result.PruneErrors = append(result.PruneErrors, err.Error())
+		versions := strings.Join(versionsOf(candidates), ", ")
+		result.PruneErrors = append(result.PruneErrors, fmt.Sprintf("%s: %v", versions, err))
 	}
 }
 
