@@ -130,6 +130,7 @@ func TestCheckHubURL(t *testing.T) {
 		{"https://hub.grc.store?x=1", "query or fragment"},
 		{"https://hub.grc.store#top", "query or fragment"},
 		{"https://hub grc.store", "is not a URL"},
+		{"https://hub.grc.store?x=1", "for https://hub.grc.store must not"},
 	} {
 		err := CheckHubURL(tc.url)
 		switch {
@@ -155,11 +156,37 @@ func TestClient_BadHubURLIsNamedBeforeAnyRequest(t *testing.T) {
 	_, errCatalog := c.GetCatalogDetails(ctx, "ns", "id")
 	_, _, errRegistry := c.Registry(ctx)
 	for name, err := range map[string]error{"Browse": errBrowse, "GetPluginDetails": errPlugin, "GetCatalogDetails": errCatalog, "Registry": errRegistry} {
-		if err == nil || !strings.Contains(err.Error(), `hub-url "hub.grc.store" must start with http:// or https://`) {
+		if err == nil || !strings.Contains(err.Error(), "hub-url must start with http:// or https://") {
 			t.Errorf("%s: got %v, want the hub-url named", name, err)
 		}
 		if err != nil && strings.Contains(err.Error(), "unsupported protocol scheme") {
 			t.Errorf("%s: %q still shows the transport error", name, err)
+		}
+	}
+}
+
+// The hub URL can hold a credential, so a refusal must name the setting and the
+// problem without quoting the value, including through url.Parse's own error.
+func TestCheckHubURL_NeverEchoesCredentials(t *testing.T) {
+	for _, raw := range []string{
+		"user:s3cret@hub.example.com",
+		"https://user:s3cret@hub.example.com?token=s3cret",
+		"https://user:s3cret@hub.example.com#s3cret",
+		"https://user:s3cret@",
+		"https://user:s3cret@hub.example.com:bad",
+		"https://user:s3cret@hub exam.ple",
+		"ftp://user:s3cret@hub.example.com",
+	} {
+		err := CheckHubURL(raw)
+		if err == nil {
+			t.Errorf("CheckHubURL(%q) = nil, want a refusal", raw)
+			continue
+		}
+		if strings.Contains(err.Error(), "s3cret") || strings.Contains(err.Error(), "user") {
+			t.Errorf("CheckHubURL(%q) = %q, which echoes the credential", raw, err)
+		}
+		if !strings.HasPrefix(err.Error(), "hub-url") {
+			t.Errorf("CheckHubURL(%q) = %q, want it to name the hub-url setting", raw, err)
 		}
 	}
 }
