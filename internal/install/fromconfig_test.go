@@ -273,8 +273,12 @@ func TestFromConfig_FailureStopsStartingTheRest(t *testing.T) {
 
 	// The failing install is one of the four holding a slot, so the other
 	// three are what it waits for.
+	// Only p01 to p03 count down. Were a fifth install ever started it must not
+	// call Done again, which would panic on a negative counter and take the
+	// whole test binary down instead of failing this test.
+	holders := map[string]bool{"acme/p01": true, "acme/p02": true, "acme/p03": true}
 	var others sync.WaitGroup
-	others.Add(maxConcurrentInstalls - 1)
+	others.Add(len(holders))
 	stub := useStubInstaller(t, func(ctx context.Context, _ io.Writer, arg string) error {
 		if arg == "acme/p00" {
 			// Fail only once the other slots are taken, so the failure arrives
@@ -282,7 +286,9 @@ func TestFromConfig_FailureStopsStartingTheRest(t *testing.T) {
 			others.Wait()
 			return boom
 		}
-		others.Done()
+		if holders[arg] {
+			others.Done()
+		}
 		<-ctx.Done()
 		return ctx.Err()
 	})
@@ -321,16 +327,21 @@ func TestFromConfig_NeverRunsMoreThanTheLimitAtOnce(t *testing.T) {
 	}
 }
 
-// A cancelled caller starts nothing.
+// A cancelled caller starts nothing, and is told so: returning nil would let
+// the autoinstall preflight carry on as if every plugin had been installed.
 func TestFromConfig_CancelledContextStartsNothing(t *testing.T) {
 	configureServicesWithPlugins(t, 5)
 	stub := useStubInstaller(t, func(ctx context.Context, _ io.Writer, _ string) error { return ctx.Err() })
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	// g.Wait has nothing to report when nothing started; the caller's own
-	// context is how the cancellation is seen, as in every other install path.
-	_ = FromConfig(ctx, io.Discard, "")
+	err := FromConfig(ctx, io.Discard, "")
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("FromConfig() = %v, want an error wrapping context.Canceled", err)
+	}
+	if err != nil && !strings.Contains(err.Error(), "5 of 5 plugins were not started") {
+		t.Errorf("error %q does not say how many plugins were left", err)
+	}
 	if got := stub.calls(); len(got) != 0 {
 		t.Errorf("%d installs were started on a cancelled context: %v", len(got), got)
 	}

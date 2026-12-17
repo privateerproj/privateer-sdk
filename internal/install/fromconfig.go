@@ -63,7 +63,8 @@ var installFromStore = FromStore
 // plugin field itself is refused. Missing plugins are resolved against
 // grc.store and installed concurrently, bounded by maxConcurrentInstalls. The
 // first failure cancels the remaining installs and is returned wrapped with its
-// coordinate.
+// coordinate. If ctx ends before every install has started, the plugins left
+// unstarted are reported with the context's error rather than as success.
 //
 // It is a no-op (returns nil) when no services are configured or every requested
 // plugin is already installed. Per-plugin progress is buffered and flushed to w
@@ -95,33 +96,50 @@ func FromConfig(ctx context.Context, w io.Writer, target string) error {
 	bufs := make([]bytes.Buffer, len(args))
 	var flushMu sync.Mutex
 
-	g, ctx := errgroup.WithContext(ctx)
-	// The slots are held here, not by g.SetLimit: g.Go starts its function the
-	// moment a slot frees, and a slot frees only after a failed install has
-	// cancelled ctx. An install started then could only fail, after reaching for
-	// the hub. Taking the slot first lets the context be checked once it is held.
+	// A failed install cancels runCtx itself, before its slot is released. With
+	// errgroup.WithContext the cancel only happens after the function returns,
+	// and by then the slot is free: the loop could take it, see a live context
+	// and start one more install that could only fail. The slots are held here
+	// rather than by g.SetLimit for the same reason, so the context can be
+	// checked once a slot is held.
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var g errgroup.Group
 	slots := make(chan struct{}, maxConcurrentInstalls)
+	started := 0
 	for i, arg := range args {
 		select {
 		case slots <- struct{}{}:
-		case <-ctx.Done():
+		case <-runCtx.Done():
 		}
-		if ctx.Err() != nil {
-			break // leave the rest unstarted; the failure is what Wait returns
+		if runCtx.Err() != nil {
+			break // leave the rest unstarted; Wait or the cause reports why
 		}
+		started++
 		g.Go(func() error {
 			defer func() { <-slots }()
-			err := installFromStore(ctx, &bufs[i], arg)
+			err := installFromStore(runCtx, &bufs[i], arg)
 			flushMu.Lock()
 			_, _ = io.Copy(w, &bufs[i])
 			flushMu.Unlock()
 			if err != nil {
-				return fmt.Errorf("installing %s: %w", arg, err)
+				err = fmt.Errorf("installing %s: %w", arg, err)
+				cancel(err) // before the deferred release above
+				return err
 			}
 			return nil
 		})
 	}
-	return g.Wait()
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	if started < len(args) {
+		// Nothing failed, so the caller's own context ended the run. Say so,
+		// rather than return nil as if every plugin had been installed.
+		return fmt.Errorf("installing from config: %d of %d plugins were not started: %w",
+			len(args)-started, len(args), context.Cause(runCtx))
+	}
+	return nil
 }
 
 // missingFromConfig resolves the active config's services to the deduped list of
