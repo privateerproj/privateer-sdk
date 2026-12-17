@@ -954,7 +954,7 @@ func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result [
 	// results before the new ones exist: truncating in place leaves an empty or
 	// partial file if the run is killed or the disk fills mid-write, and a
 	// reader (CI, pvtr's summary) can see it. Write a temporary file and rename it.
-	if err := utils.WriteFileAtomic(filepath, result, 0o640); err != nil {
+	if err := utils.ReplaceFileAtomic(filepath, result, 0o640); err != nil {
 		v.config.Logger.Error("Error writing results", "filepath", filepath)
 		return err
 	}

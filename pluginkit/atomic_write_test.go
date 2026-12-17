@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -174,5 +175,37 @@ func TestFinalizeBenchmark_ReaderNeverSeesAPartialReport(t *testing.T) {
 	wg.Wait()
 	if n := partial.Load(); n > 0 {
 		t.Fatalf("a reader saw %d empty, missing or cut-off reads of the benchmark report", n)
+	}
+}
+
+// Replacing the results of an earlier run keeps the mode of that file, so a
+// tighter one someone set is not loosened.
+func TestWriteResultsToFile_KeepsTheModeOfEarlierResults(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("permission bits are not meaningful on Windows")
+	}
+	dir := t.TempDir()
+	o := resultsOrchestrator(dir)
+	target := filepath.Join(dir, "svc", "svc.yaml")
+	if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := o.writeResultsToFile("svc", []byte("new"), "yaml"); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %v, want the 0600 the earlier results had", info.Mode().Perm())
 	}
 }

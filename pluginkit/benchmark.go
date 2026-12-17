@@ -172,7 +172,7 @@ func (v *EvaluationOrchestrator) finalizeBenchmark(start time.Time) error {
 	if err := os.MkdirAll(dir, utils.DirPermissions); err != nil {
 		return BENCHMARK_WRITE_FAILED(fmt.Errorf("creating %s: %w", dir, err), "fb20")
 	}
-	if err := utils.WriteFileAtomic(filepath, data, 0o640); err != nil {
+	if err := utils.ReplaceFileAtomic(filepath, data, 0o640); err != nil {
 		return BENCHMARK_WRITE_FAILED(fmt.Errorf("writing %s: %w", filepath, err), "fb30")
 	}
 	return nil

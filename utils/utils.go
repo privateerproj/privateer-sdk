@@ -4,11 +4,14 @@ package utils
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -155,13 +158,41 @@ func StringSliceContains(arr []string, val string) bool {
 // is removed on rename failure. This is the right tool for any file that must
 // be exec-safe or digest-stable (plugin binaries, manifests).
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
+	return writeFileAtomic(path, data, perm, true)
+}
+
+// ReplaceFileAtomic replaces path with data the way WriteFileAtomic does, but
+// leaves the file's mode where a plain write would: a file that already exists
+// keeps its mode, so a tighter one someone set is not loosened, and a new file
+// gets perm less the process umask, as os.OpenFile would give it. Use it for
+// files that are not executables or digest-stable, such as a run's results.
+// Replacing a file swaps its inode, so an ACL or owner set on the earlier file
+// is not carried over; only the permission bits are.
+func ReplaceFileAtomic(path string, data []byte, perm os.FileMode) error {
+	return writeFileAtomic(path, data, perm, false)
+}
+
+// writeFileAtomic is the shared body. With exact, the file gets perm whatever
+// the umask; without, it keeps an existing file's mode and otherwise gets perm
+// under the umask.
+func writeFileAtomic(path string, data []byte, perm os.FileMode, exact bool) error {
 	dir, base := filepath.Split(path)
 	if dir == "" {
 		dir = "."
 	}
 	// A randomized temp name (not a fixed "path.tmp") avoids both reusing a
 	// stale temp file's permissions and racing a concurrent writer.
-	f, err := os.CreateTemp(dir, base+".tmp-*")
+	var f *os.File
+	var err error
+	setMode := exact
+	if exact {
+		f, err = os.CreateTemp(dir, base+".tmp-*")
+	} else if info, statErr := os.Stat(path); statErr == nil {
+		f, err = os.CreateTemp(dir, base+".tmp-*")
+		perm, setMode = info.Mode().Perm(), true
+	} else {
+		f, err = createTempMode(dir, base+".tmp-", perm)
+	}
 	if err != nil {
 		return fmt.Errorf("creating temp file in %s: %w", dir, err)
 	}
@@ -170,11 +201,13 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 		_ = f.Close()
 		_ = os.Remove(tmp)
 	}
-	// CreateTemp makes the file 0600; set the caller's perm explicitly (chmod is
-	// not subject to umask) so an exec bit survives the rename.
-	if err := f.Chmod(perm); err != nil {
-		cleanup()
-		return fmt.Errorf("setting permissions on %s: %w", tmp, err)
+	// CreateTemp makes the file 0600; set the mode explicitly (chmod is not
+	// subject to umask) so an exec bit survives the rename.
+	if setMode {
+		if err := f.Chmod(perm); err != nil {
+			cleanup()
+			return fmt.Errorf("setting permissions on %s: %w", tmp, err)
+		}
 	}
 	if _, err := f.Write(data); err != nil {
 		cleanup()
@@ -189,4 +222,18 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return fmt.Errorf("renaming %s to %s: %w", tmp, path, err)
 	}
 	return nil
+}
+
+// createTempMode creates a new file in dir with a name that starts with prefix
+// and a random suffix, with mode perm less the umask, like os.OpenFile.
+// os.CreateTemp cannot do this: it always uses 0600.
+func createTempMode(dir, prefix string, perm os.FileMode) (*os.File, error) {
+	for range 100 {
+		name := filepath.Join(dir, prefix+strconv.FormatUint(rand.Uint64(), 36))
+		f, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
+		if !errors.Is(err, os.ErrExist) {
+			return f, err
+		}
+	}
+	return nil, fmt.Errorf("no unused temporary name in %s", dir)
 }
