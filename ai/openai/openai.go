@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/privateerproj/privateer-sdk/ai/provider"
+	"github.com/privateerproj/privateer-sdk/internal/aitext"
 )
 
 const (
@@ -155,10 +156,10 @@ func (c *Client) Analyze(ctx context.Context, prompt, content string, schema *pr
 	}
 
 	if httpResp.StatusCode != http.StatusOK {
-		message := provider.ErrorText(string(respBody))
+		message := aitext.ErrorText(string(respBody))
 		var failure chatCompletionsResponse
-		if err := json.Unmarshal(respBody, &failure); err == nil && failure.Error != nil && provider.ErrorText(failure.Error.Message) != "" {
-			message = provider.ErrorText(failure.Error.Message)
+		if err := json.Unmarshal(respBody, &failure); err == nil && failure.Error != nil && aitext.ErrorText(failure.Error.Message) != "" {
+			message = aitext.ErrorText(failure.Error.Message)
 		}
 		if message == "" {
 			message = fmt.Sprintf("openai returned status %d", httpResp.StatusCode)
@@ -176,7 +177,7 @@ func (c *Client) Analyze(ctx context.Context, prompt, content string, schema *pr
 
 	// A model can decline with HTTP 200; there is no usable answer in that
 	// case, and an empty one must not read as the model's verdict.
-	if refusal := strings.TrimSpace(parsed.Choices[0].Message.Refusal); refusal != "" {
+	if refusal := aitext.ErrorText(parsed.Choices[0].Message.Refusal); refusal != "" {
 		return nil, &provider.Error{Kind: provider.ErrorKindProviderError, Provider: Provider, Message: "openai declined the request: " + refusal}
 	}
 

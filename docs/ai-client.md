@@ -153,14 +153,14 @@ is preserved via `Unwrap`, so `errors.Is` / `errors.As` still reach it.
 
 `Message` is for people, and it may carry text from outside: the endpoint can be
 a custom `BaseURL` (a gateway or a local server), and a failing gateway answers
-with a whole HTML page. Adapters therefore pass whatever the endpoint said through
-`provider.ErrorText`, so a `Message` taken from a response is one line of at most
-512 bytes, ending in `…` when it was cut, with control characters, terminal escape
-sequences included, replaced by spaces. Branch on `Kind` and `StatusCode`, not on
-the wording.
+with a whole HTML page. Adapters therefore clean whatever the endpoint said,
+including a model's refusal, so a `Message` taken from a response is one line of at
+most 512 bytes, ending in `…` when it was cut, with control characters, terminal
+escape sequences included, replaced by spaces. Branch on `Kind` and `StatusCode`,
+not on the wording.
 
-A response is read up to `provider.MaxResponseBytes` (8 MiB). A longer one is an
-`invalid_response` error, not a truncated answer.
+A response is read up to 8 MiB. A longer one is an `invalid_response` error, not a
+truncated answer.
 
 ## Adding a provider
 
@@ -170,5 +170,6 @@ Create a new subpackage next to `ai/openai` (e.g. `ai/mycloud`) that implements
 register that constructor in the `clientFactories` map in the root `ai` package.
 No calling code changes. Adapters should reject malformed requests before any
 network call (see the OpenAI adapter's `validateRequest` for the pattern), and
-should pass any text taken from a response through `provider.ErrorText` before
-it goes into an error message.
+should clean any text taken from a response with `aitext.ErrorText` (in
+`internal/aitext`, which is shared by the adapters in this module and is not
+public API) before it goes into an error message.

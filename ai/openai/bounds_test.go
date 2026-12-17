@@ -3,6 +3,7 @@ package openai
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/privateerproj/privateer-sdk/ai/provider"
+	"github.com/privateerproj/privateer-sdk/internal/aitext"
 )
 
 func analyzeAgainst(t *testing.T, h http.HandlerFunc) (*provider.AnalyzeResponse, error) {
@@ -48,8 +50,8 @@ func TestAnalyze_GatewayPageBecomesOneBoundedLine(t *testing.T) {
 	if strings.ContainsAny(aiErr.Message, "\n\r\t") {
 		t.Errorf("message %q is not one line", aiErr.Message)
 	}
-	if len(aiErr.Message) > provider.MaxErrorTextBytes+len("…") {
-		t.Errorf("message is %d bytes, want at most %d", len(aiErr.Message), provider.MaxErrorTextBytes+len("…"))
+	if len(aiErr.Message) > aitext.MaxErrorTextBytes+len("…") {
+		t.Errorf("message is %d bytes, want at most %d", len(aiErr.Message), aitext.MaxErrorTextBytes+len("…"))
 	}
 }
 
@@ -82,8 +84,8 @@ func TestAnalyze_LongProviderMessageIsCut(t *testing.T) {
 	if aiErr.Kind != provider.ErrorKindInvalidRequest {
 		t.Errorf("kind = %s, want invalid_request", aiErr.Kind)
 	}
-	if len(aiErr.Message) > provider.MaxErrorTextBytes+len("…") || !strings.HasSuffix(aiErr.Message, "…") {
-		t.Errorf("message is %d bytes ending %q, want it cut at %d with an ellipsis", len(aiErr.Message), aiErr.Message[len(aiErr.Message)-4:], provider.MaxErrorTextBytes)
+	if len(aiErr.Message) > aitext.MaxErrorTextBytes+len("…") || !strings.HasSuffix(aiErr.Message, "…") {
+		t.Errorf("message is %d bytes ending %q, want it cut at %d with an ellipsis", len(aiErr.Message), aiErr.Message[len(aiErr.Message)-4:], aitext.MaxErrorTextBytes)
 	}
 }
 
@@ -115,5 +117,37 @@ func TestAnalyze_EndlessSuccessIsAnInvalidResponse(t *testing.T) {
 	}
 	if !strings.Contains(aiErr.Message, "byte limit") {
 		t.Errorf("message %q does not say the response was too large", aiErr.Message)
+	}
+}
+
+// A refusal arrives with HTTP 200, so its text is bounded by the response limit
+// and not by the error path above. It is still text from outside: it must be
+// one clean line like every other message taken from a response.
+func TestAnalyze_RefusalBecomesOneBoundedLine(t *testing.T) {
+	refusal := "I can't help\nwith that.\u001b[2J\u001b[31m\r\n\t" + strings.Repeat("because. ", 2000)
+	quoted, err := json.Marshal(refusal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"choices":[{"finish_reason":"stop","message":{"content":null,"refusal":` + string(quoted) + `}}]}`
+	response, err := analyzeAgainst(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(body))
+	})
+
+	if response != nil {
+		t.Errorf("response = %+v, want none", response)
+	}
+	aiErr := providerError(t, err)
+	if aiErr.Kind != provider.ErrorKindProviderError {
+		t.Errorf("kind = %s, want provider_error", aiErr.Kind)
+	}
+	if !strings.HasPrefix(aiErr.Message, "openai declined the request: I can't help with that.") {
+		t.Errorf("message %q lost the start of the refusal", aiErr.Message)
+	}
+	if strings.ContainsAny(aiErr.Message, "\n\r\t\x1b") {
+		t.Errorf("message %q is not one line free of control characters", aiErr.Message)
+	}
+	if max := len("openai declined the request: ") + aitext.MaxErrorTextBytes + len("…"); len(aiErr.Message) > max || !strings.HasSuffix(aiErr.Message, "…") {
+		t.Errorf("message is %d bytes ending %q, want it cut at %d with an ellipsis", len(aiErr.Message), aiErr.Message[len(aiErr.Message)-4:], max)
 	}
 }

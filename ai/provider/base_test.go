@@ -135,7 +135,7 @@ func doRequest(t *testing.T, base Base) ([]byte, *http.Response, error) {
 }
 
 func TestBaseDo_ReadsAResponseUpToTheLimit(t *testing.T) {
-	want := bytes.Repeat([]byte("a"), int(MaxResponseBytes))
+	want := bytes.Repeat([]byte("a"), int(maxResponseBytes))
 	base := serve(t, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(want) })
 
 	body, resp, err := doRequest(t, base)

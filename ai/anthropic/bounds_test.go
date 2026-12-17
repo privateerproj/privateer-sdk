@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/privateerproj/privateer-sdk/ai/provider"
+	"github.com/privateerproj/privateer-sdk/internal/aitext"
 )
 
 func analyzeAgainst(t *testing.T, h http.HandlerFunc) (*provider.AnalyzeResponse, error) {
@@ -48,8 +49,8 @@ func TestAnalyze_GatewayPageBecomesOneBoundedLine(t *testing.T) {
 	if strings.ContainsAny(aiErr.Message, "\n\r\t") {
 		t.Errorf("message %q is not one line", aiErr.Message)
 	}
-	if len(aiErr.Message) > provider.MaxErrorTextBytes+len("…") {
-		t.Errorf("message is %d bytes, want at most %d", len(aiErr.Message), provider.MaxErrorTextBytes+len("…"))
+	if len(aiErr.Message) > aitext.MaxErrorTextBytes+len("…") {
+		t.Errorf("message is %d bytes, want at most %d", len(aiErr.Message), aitext.MaxErrorTextBytes+len("…"))
 	}
 }
 
@@ -82,8 +83,8 @@ func TestAnalyze_LongProviderMessageIsCut(t *testing.T) {
 	if aiErr.Kind != provider.ErrorKindInvalidRequest {
 		t.Errorf("kind = %s, want invalid_request", aiErr.Kind)
 	}
-	if len(aiErr.Message) > provider.MaxErrorTextBytes+len("…") || !strings.HasSuffix(aiErr.Message, "…") {
-		t.Errorf("message is %d bytes ending %q, want it cut at %d with an ellipsis", len(aiErr.Message), aiErr.Message[len(aiErr.Message)-4:], provider.MaxErrorTextBytes)
+	if len(aiErr.Message) > aitext.MaxErrorTextBytes+len("…") || !strings.HasSuffix(aiErr.Message, "…") {
+		t.Errorf("message is %d bytes ending %q, want it cut at %d with an ellipsis", len(aiErr.Message), aiErr.Message[len(aiErr.Message)-4:], aitext.MaxErrorTextBytes)
 	}
 }
 
