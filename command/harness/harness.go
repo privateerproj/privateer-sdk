@@ -136,6 +136,12 @@ func GetUpdateCmd(writerFn func() Writer) *cobra.Command {
 	return updateCmd(writerFn)
 }
 
+// GetWaiverCmd returns the `pvtr waiver` command, which accepts known findings
+// until a date and checks a run's results against them.
+func GetWaiverCmd(writerFn func() Writer) *cobra.Command {
+	return waiverCmd(writerFn)
+}
+
 // GeneratePlugin forwards to command.GeneratePlugin.
 func GeneratePlugin(logger hclog.Logger) (exitCode int) {
 	return command.GeneratePlugin(logger) //nolint:staticcheck // intentional forwarding during migration
