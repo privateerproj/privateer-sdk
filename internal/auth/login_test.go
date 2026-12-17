@@ -274,3 +274,69 @@ func TestLogoutAll(t *testing.T) {
 		}
 	}
 }
+
+type failingPromptWriter struct {
+	writeErr error
+	flushErr error
+	flushes  int
+}
+
+func (w *failingPromptWriter) Write(p []byte) (int, error) {
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
+	return len(p), nil
+}
+
+func (w *failingPromptWriter) Flush() error {
+	w.flushes++
+	return w.flushErr
+}
+
+func TestLogin_FailsBeforePollingWhenPromptOutputFails(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	flushErr := errors.New("flush failed")
+
+	for _, tc := range []struct {
+		name     string
+		writeErr error
+		flushErr error
+		wantErr  error
+	}{
+		{"prompt write fails", writeErr, nil, writeErr},
+		{"prompt flush fails", nil, flushErr, flushErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			polled := false
+			var srv *httptest.Server
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/.well-known/openid-configuration":
+					_, _ = fmt.Fprintf(w, `{"issuer":%q,"device_authorization_endpoint":"%s/device","token_endpoint":"%s/token"}`, srv.URL, srv.URL, srv.URL)
+				case "/device":
+					_, _ = io.WriteString(w, `{"device_code":"dev","user_code":"ABCD-EFGH","verification_uri":"https://auth.example/verify","expires_in":60,"interval":1}`)
+				case "/token":
+					polled = true
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"error":"expired_token"}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+
+			pw := &failingPromptWriter{writeErr: tc.writeErr, flushErr: tc.flushErr}
+			_, err := Login(ctx, srv.URL, "pvtr-cli", pw)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Login error = %v, want %v", err, tc.wantErr)
+			}
+			if polled {
+				t.Error("Login polled token endpoint even though user never received prompt")
+			}
+		})
+	}
+}

@@ -1,6 +1,8 @@
 package harness
 
 import (
+	"fmt"
+
 	"github.com/spf13/cobra"
 
 	"github.com/privateerproj/privateer-sdk/command"
@@ -34,9 +36,12 @@ func verifyCmd(writerFn func() Writer) *cobra.Command {
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			w := writerFn()
-			defer func() { _ = w.Flush() }()
 			opts.Plugins = args
-			return command.VerifyInstalledPlugins(w, opts)
+			err := command.VerifyInstalledPlugins(w, opts)
+			if flushErr := w.Flush(); flushErr != nil && err == nil {
+				return &ExitCodeError{Code: InternalError, Err: fmt.Errorf("flushing output: %w", flushErr)}
+			}
+			return err
 		},
 	}
 	cmd.Flags().BoolVar(&opts.JSON, "json", false, "Print the results as JSON")
