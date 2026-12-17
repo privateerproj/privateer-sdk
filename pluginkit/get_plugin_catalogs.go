@@ -10,7 +10,9 @@ import (
 	"github.com/gemaraproj/go-gemara"
 	"github.com/goccy/go-yaml"
 	"github.com/goccy/go-yaml/ast"
+	"github.com/goccy/go-yaml/lexer"
 	"github.com/goccy/go-yaml/parser"
+	"github.com/goccy/go-yaml/token"
 )
 
 // TODO: When loading the catalogs, queue them all up
@@ -112,6 +114,52 @@ func ParseCatalog(data []byte) (catalog *gemara.ControlCatalog, err error) {
 // (a "billion laughs" document) cannot make the decoder allocate gigabytes.
 const maxAliasExpansion = 1 << 16
 
+// maxNesting bounds how deeply a catalog may nest YAML collections. The parser
+// builds the AST recursively and allocates quadratically in depth (30 KB of
+// nested brackets allocates ~365 MB), so without this a small catalog pulled
+// from a registry could get the process OOM-killed, which no recover can catch.
+// Real catalogs nest a handful of levels; this is far above that and far below
+// a depth that hurts.
+const maxNesting = 1000
+
+// checkNesting refuses a document that nests collections more than maxNesting
+// deep. It reads the token stream, which is linear in the input, so the check
+// itself costs nothing like the tree it prevents the parser from building.
+// Block nesting is tracked by the column of each sequence or mapping entry on
+// the current path, flow nesting by the open [ and {.
+func checkNesting(data []byte) error {
+	var blockCols []int
+	flowDepth := 0
+	for _, tok := range lexer.Tokenize(string(data)) {
+		switch tok.Type {
+		case token.DocumentHeaderType:
+			blockCols, flowDepth = nil, 0
+		case token.SequenceStartType, token.MappingStartType:
+			flowDepth++
+		case token.SequenceEndType, token.MappingEndType:
+			if flowDepth > 0 {
+				flowDepth--
+			}
+		case token.SequenceEntryType, token.MappingValueType:
+			if flowDepth > 0 {
+				continue // inside a flow collection, flowDepth already counts it
+			}
+			col := 1
+			if tok.Position != nil {
+				col = tok.Position.Column
+			}
+			for len(blockCols) > 0 && blockCols[len(blockCols)-1] >= col {
+				blockCols = blockCols[:len(blockCols)-1]
+			}
+			blockCols = append(blockCols, col)
+		}
+		if depth := len(blockCols) + flowDepth; depth > maxNesting {
+			return fmt.Errorf("malformed catalog YAML: nesting deeper than %d levels", maxNesting)
+		}
+	}
+	return nil
+}
+
 // checkAliases refuses the alias shapes the decoder cannot survive. goccy
 // resolves an alias to the last anchor of that name anywhere in the document,
 // not to the nearest one before it, so it first refuses documents where those
@@ -131,6 +179,12 @@ const maxAliasExpansion = 1 << 16
 // Names come from the catalog, so errors quote them to keep control bytes
 // inert. Documents that do not parse are left for yaml.Unmarshal to report.
 func checkAliases(data []byte) error {
+	// Before the parser runs: it builds the AST recursively and allocates
+	// memory quadratically in nesting depth, so a small deeply nested document
+	// can exhaust memory before the decoder ever sees it.
+	if err := checkNesting(data); err != nil {
+		return err
+	}
 	file, err := parser.ParseBytes(data, 0)
 	if err != nil {
 		return nil
