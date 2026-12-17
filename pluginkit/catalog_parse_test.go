@@ -44,6 +44,20 @@ func literalSeq(n int) string {
 	return strings.TrimSuffix(strings.Repeat("0,", n), ",")
 }
 
+// Nested anchors used to make checkAliases quadratic: it walked every anchor's
+// subtree, so n anchors cost O(n²). More anchors than maxAnchors is refused,
+// which keeps those walks bounded.
+func TestParseCatalogRefusesTooManyAnchors(t *testing.T) {
+	doc := "1"
+	for i := maxAnchors; i >= 0; i-- { // one more than the limit
+		doc = fmt.Sprintf("[&a%d %s]", i, doc)
+	}
+	_, err := ParseCatalog([]byte(doc))
+	if err == nil || !strings.Contains(err.Error(), "more than 256 anchors") {
+		t.Fatalf("ParseCatalog() error = %v, want the anchor limit error", err)
+	}
+}
+
 func TestParseCatalogRefusesMalformedAliases(t *testing.T) {
 	cases := []struct {
 		name    string
