@@ -44,6 +44,34 @@ func literalSeq(n int) string {
 	return strings.TrimSuffix(strings.Repeat("0,", n), ",")
 }
 
+// A document that nests collections deeper than maxNesting is refused from the
+// token stream, before the parser can allocate memory quadratically in depth.
+// At this depth each shape below allocated hundreds of MB before the fix.
+func TestParseCatalogRefusesDeepNesting(t *testing.T) {
+	n := maxNesting + 1
+	for _, tt := range []struct{ name, doc string }{
+		{name: "flow sequence", doc: strings.Repeat("[", n) + strings.Repeat("]", n)},
+		{name: "flow mapping", doc: strings.Repeat("{a: ", n) + "1" + strings.Repeat("}", n)},
+		{name: "block sequence", doc: strings.Repeat("- ", n) + "1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseCatalog([]byte(tt.doc))
+			if err == nil || !strings.Contains(err.Error(), "nesting deeper than") {
+				t.Fatalf("ParseCatalog() error = %v, want a nesting limit error", err)
+			}
+		})
+	}
+}
+
+// The limit must not refuse a document one level under it.
+func TestCheckNestingAcceptsDepthAtLimit(t *testing.T) {
+	n := maxNesting - 1
+	doc := strings.Repeat("[", n) + "1" + strings.Repeat("]", n)
+	if err := checkNesting([]byte(doc)); err != nil {
+		t.Fatalf("checkNesting() at the limit = %v, want no error", err)
+	}
+}
+
 func TestParseCatalogRefusesMalformedAliases(t *testing.T) {
 	cases := []struct {
 		name    string
