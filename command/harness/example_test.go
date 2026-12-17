@@ -2,6 +2,7 @@ package harness_test
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/spf13/viper"
 
@@ -39,6 +40,14 @@ func ExampleValidateCoordinate() {
 func ExampleHubURL() {
 	viper.Reset()
 	defer viper.Reset()
+
+	// viper.Reset does not touch the process environment, and HubURL reads
+	// PVTR_HUB_URL, so clear it here and put it back afterwards. Otherwise the
+	// first line below would print false on a machine that sets it.
+	if old, ok := os.LookupEnv("PVTR_HUB_URL"); ok {
+		_ = os.Unsetenv("PVTR_HUB_URL")
+		defer func() { _ = os.Setenv("PVTR_HUB_URL", old) }()
+	}
 	fmt.Println(harness.HubURL() == harness.DefaultHubURL)
 
 	viper.Set("hub-url", "http://localhost:8088/")
