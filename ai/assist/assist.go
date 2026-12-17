@@ -21,9 +21,10 @@ import (
 const EvidenceType gemara.EvidenceType = "ai-assessment"
 
 const (
-	// maxMessageChars is the SDK-owned budget for Response.Message. It is not
-	// configurable: the short message must stay shaped like every other
-	// assessment message regardless of which plugin asked the question.
+	// maxMessageChars is the SDK-owned budget for the rendered assessment
+	// message, including its prefix. It is not configurable: the short message
+	// must stay shaped like every other assessment message regardless of which
+	// plugin asked the question.
 	maxMessageChars = 160
 	// defaultMaxExplanationChars bounds Response.Explanation when the Question
 	// does not set its own budget.
@@ -187,7 +188,7 @@ func evidenceID(resp *provider.AnalyzeResponse, now time.Time) string {
 // prompt are already recorded in the Evidence; the message must not restate them.
 func (v Response) Summary() string {
 	if message := strings.TrimSpace(v.Message); message != "" {
-		return "[AI-Assisted] " + message
+		return truncate("[AI-Assisted] "+message, maxMessageChars)
 	}
 
 	result := strings.ToLower(strings.TrimSpace(v.Result))
