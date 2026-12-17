@@ -20,10 +20,11 @@ type hostBound struct {
 	// exit ends the process. It is a field so a test can observe it.
 	exit func(code int)
 
-	mu      sync.Mutex
-	gone    bool
-	running int
-	relays  []*outputRelay // of the run in progress
+	mu           sync.Mutex
+	gone         bool
+	running      int
+	relays       []*outputRelay // shared by active runs
+	restoreStdio func()         // ends the relays after the last active run
 }
 
 // Start runs the plugin. If the harness exits during the run, the process
@@ -35,15 +36,23 @@ func (h *hostBound) Start() (int, error) {
 		return Aborted, errHostGone
 	}
 	h.running++
-	restore := h.relayStdio()
+	if h.running == 1 {
+		h.restoreStdio = h.relayStdio()
+	}
 	h.mu.Unlock()
 
 	code, err := h.impl.Start()
-	restore()
 
 	h.mu.Lock()
 	h.running--
 	done := h.gone && h.running == 0
+	if h.running == 0 && h.restoreStdio != nil {
+		// Keep the shared relays until every overlapping Start has returned.
+		// Restore while holding mu so hostGone and a new Start cannot observe
+		// half-cleaned relay state.
+		h.restoreStdio()
+		h.restoreStdio = nil
+	}
 	h.mu.Unlock()
 	if done {
 		h.exit(Aborted)
@@ -52,14 +61,11 @@ func (h *hostBound) Start() (int, error) {
 }
 
 // relayStdio puts a relay in front of the process's stdout and stderr for the
-// run that is starting, and returns a function that ends it. go-plugin has
+// first active run, and returns a function that ends them. go-plugin has
 // replaced both with pipes to the harness by the time it serves a call. h.mu
-// must be held. A run that starts while another is in progress shares its
-// relays.
+// must be held. Overlapping runs share these relays; the caller runs the
+// cleanup only after the last active run returns, also with h.mu held.
 func (h *hostBound) relayStdio() (restore func()) {
-	if h.running > 1 {
-		return func() {}
-	}
 	var undo []func()
 	for _, stream := range []**os.File{&os.Stdout, &os.Stderr} {
 		harness := *stream
@@ -75,9 +81,7 @@ func (h *hostBound) relayStdio() (restore func()) {
 		})
 	}
 	return func() {
-		h.mu.Lock()
 		h.relays = nil
-		h.mu.Unlock()
 		for _, f := range undo {
 			f()
 		}
@@ -90,17 +94,15 @@ func (h *hostBound) relayStdio() (restore func()) {
 func (h *hostBound) hostGone() {
 	h.mu.Lock()
 	h.gone = true
-	running := h.running > 0
-	relays := h.relays
-	h.mu.Unlock()
-
-	if !running {
+	if h.running == 0 {
+		h.mu.Unlock()
 		h.exit(Aborted)
 		return
 	}
 	// Nothing reads the plugin's output now. The log file still gets every line.
-	for _, r := range relays {
+	for _, r := range h.relays {
 		r.discard()
 	}
+	h.mu.Unlock()
 	interrupt.HarnessGone()
 }
