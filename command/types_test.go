@@ -1,6 +1,7 @@
 package command
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -75,6 +76,25 @@ func TestNewPluginPkg_RejectsVersionPinInName(t *testing.T) {
 	want := `plugin "acme/scanner@1.2.0": put the version in version: 1.2.0`
 	if pkg.Error == nil || pkg.Error.Error() != want {
 		t.Errorf("Error = %v, want %q", pkg.Error, want)
+	}
+}
+
+// A plugins.json that cannot be read is a manifest error, not a missing
+// plugin: the run has to report the manifest, since reinstalling cannot fix it.
+func TestNewPluginPkg_UnreadableManifest(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "plugins.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	viper.Set("binaries-path", dir)
+	t.Cleanup(func() { viper.Set("binaries-path", "") })
+
+	pkg := NewPluginPkg("acme/scanner", "", "svc-a")
+	if !pkg.manifestError {
+		t.Error("a manifest load failure must be marked as a manifest error")
+	}
+	if pkg.Error == nil || !strings.Contains(pkg.Error.Error(), "loading plugin manifest") {
+		t.Errorf("Error = %v, want the manifest load error", pkg.Error)
 	}
 }
 
