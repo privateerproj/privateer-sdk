@@ -604,3 +604,35 @@ func TestVerifyBinaryDigest_MismatchCarriesDigests(t *testing.T) {
 		t.Errorf("message changed:\n got %s\nwant %s", err, want)
 	}
 }
+
+type failingVerifyWriter struct {
+	err error
+}
+
+func (w failingVerifyWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func TestVerifyInstalledPlugins_WriteErrorsReturnInternalError(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	for _, tc := range []struct {
+		name     string
+		plugins  []verifyPlugin
+		jsonMode bool
+	}{
+		{"empty store table", nil, false},
+		{"verified plugin table", []verifyPlugin{{name: "acme/scanner", version: "1.0.0", content: []byte("ok"), signed: true}}, false},
+		{"verified plugin json", []verifyPlugin{{name: "acme/scanner", version: "1.0.0", content: []byte("ok"), signed: true}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupVerifyDir(t, tc.plugins...)
+			err := VerifyInstalledPlugins(failingVerifyWriter{err: writeErr}, VerifyOptions{JSON: tc.jsonMode})
+			if !errors.Is(err, writeErr) {
+				t.Fatalf("error = %v, want %v", err, writeErr)
+			}
+			if ExitCode(err) != InternalError {
+				t.Errorf("exit = %d, want %d (InternalError)", ExitCode(err), InternalError)
+			}
+		})
+	}
+}

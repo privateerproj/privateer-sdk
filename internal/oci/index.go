@@ -120,6 +120,12 @@ func AssembleIndex(p AssembleParams) (*AssembledIndex, error) {
 	if len(p.Binaries) == 0 {
 		return nil, fmt.Errorf("no binaries to assemble")
 	}
+	if err := checkPlatforms(p.Binaries); err != nil {
+		return nil, err
+	}
+	if err := checkEntrypoints(p.Binaries); err != nil {
+		return nil, err
+	}
 
 	// Canonicalize `evaluates` ONCE so every child carries a byte-identical,
 	// deterministically-ordered list. The hub compares evaluates across children
@@ -198,6 +204,76 @@ func AssembleIndex(p AssembleParams) (*AssembledIndex, error) {
 	}
 	out.Index = newBlob(ocispec.MediaTypeImageIndex, indexData)
 	return out, nil
+}
+
+// checkPlatforms refuses a build whose binaries do not map one-to-one onto
+// platforms. An index has one child per platform, and the installer takes the
+// first child that matches the host, so a second binary for the same platform
+// would be published but never chosen, or chosen by order alone. GoReleaser
+// produces this when two builds target one platform (a plugin and a helper in
+// one project), when a build lists several levels of one architecture
+// (goamd64, goarm, go386), and when a darwin universal binary is made without
+// replacing the thin builds it is made from.
+func checkPlatforms(bins []PlatformBinary) error {
+	first := make(map[string]string, len(bins))
+	for _, b := range bins {
+		if b.OS == "" || b.Arch == "" {
+			return fmt.Errorf("binary %s has no platform (os %q, arch %q)", b.Path, b.OS, b.Arch)
+		}
+		platform := b.OS + "/" + b.Arch
+		prev, dup := first[platform]
+		if !dup {
+			first[platform] = b.Path
+			continue
+		}
+		if b.OS == "darwin" && (isUniversal(bins, prev) || isUniversal(bins, b.Path)) {
+			return fmt.Errorf("%s is built twice: once as its own binary and once inside the universal binary (%s and %s); set universal_binaries: replace: true so GoReleaser drops the thin darwin builds and keeps the universal one", platform, prev, b.Path)
+		}
+		return fmt.Errorf("two binaries for %s (%s and %s): a plugin has one binary per platform; limit the GoReleaser builds so each platform is built once, with builds ids if two builds share a platform, or a single level of goamd64, goarm or go386 (for example goarm: [7])", platform, prev, b.Path)
+	}
+	return nil
+}
+
+// isUniversal reports whether path is a darwin universal binary: one file that
+// stands for both darwin architectures, which is how LoadGoReleaserBuild
+// expands one.
+func isUniversal(bins []PlatformBinary, path string) bool {
+	var amd64, arm64 bool
+	for _, b := range bins {
+		if b.OS != "darwin" || b.Path != path {
+			continue
+		}
+		amd64 = amd64 || b.Arch == "amd64"
+		arm64 = arm64 || b.Arch == "arm64"
+	}
+	return amd64 && arm64
+}
+
+// checkEntrypoints requires every platform's binary to be installed under one
+// name. The config blob's entrypoint describes the plugin as a whole, so the
+// protocol requires it to agree across children, and the hub rejects an index
+// whose children name different ones, after the index has been pushed and
+// signed. A build that names its binaries per platform, or mixes two builds,
+// is caught here instead, before anything is pushed. A binary with no
+// entrypoint is left to ValidateForPublish, which words that error for the
+// publisher.
+func checkEntrypoints(bins []PlatformBinary) error {
+	var first *PlatformBinary
+	for i := range bins {
+		b := &bins[i]
+		if b.Entrypoint == "" {
+			continue
+		}
+		if first == nil {
+			first = b
+			continue
+		}
+		if b.Entrypoint != first.Entrypoint {
+			return fmt.Errorf("the platforms name different entrypoints: %s/%s is %q but %s/%s is %q; a plugin is installed under one name, so every platform must build the same binary name",
+				first.OS, first.Arch, first.Entrypoint, b.OS, b.Arch, b.Entrypoint)
+		}
+	}
+	return nil
 }
 
 // canonicalEvaluates returns a deterministically-ordered deep copy of the

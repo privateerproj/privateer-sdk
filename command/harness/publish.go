@@ -1,6 +1,10 @@
 package harness
 
 import (
+	"errors"
+	"fmt"
+
+	"github.com/privateerproj/privateer-sdk/internal/install"
 	"github.com/privateerproj/privateer-sdk/internal/publish"
 	"github.com/spf13/cobra"
 )
@@ -45,14 +49,28 @@ func publishCmd(writerFn func() Writer) *cobra.Command {
 			"PVTR_TOKEN to a GitHub-Actions OIDC token (trusted publishing). Use --registry " +
 			"to push to a different host (e.g. a local zot or GHCR) for testing — that path " +
 			"is anonymous and skips sync.",
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) (retErr error) {
 			w := writerFn()
-			defer func() { _ = w.Flush() }()
-			return publish.Publish(cmd.Context(), w, publish.Params{
+			defer func() {
+				if flushErr := w.Flush(); flushErr != nil && retErr == nil {
+					retErr = &ExitCodeError{Code: InternalError, Err: fmt.Errorf("flushing output: %w", flushErr)}
+				}
+			}()
+			// An unreadable config would silently fall back to the public hub.
+			if err := install.EnsureConfigLoaded(); err != nil {
+				return err
+			}
+			if err := publish.Publish(cmd.Context(), w, publish.Params{
 				DistDir:  distDir,
 				Registry: registry,
 				NoSync:   noSync,
-			})
+			}); err != nil {
+				if errors.Is(err, publish.ErrOutput) {
+					return &ExitCodeError{Code: InternalError, Err: err}
+				}
+				return err
+			}
+			return nil
 		},
 	}
 	publishCmd.Flags().StringVar(&distDir, "dist", "dist", "GoReleaser dist directory (contains artifacts.json + metadata.json)")

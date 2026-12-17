@@ -56,6 +56,8 @@ The SDK's `pvtr install` command exits 3 when installation succeeds but flushing
 
 `pvtr update` exits 3 when its text or JSON report cannot be written or flushed. A report error retains any update error and its exit status.
 
+`pvtr uninstall` (including `--dry-run`) exits 3 when the operation succeeds but flushing its output fails. An earlier uninstall error keeps its original error and exit status. A flush failure does not undo a completed removal.
+
 `pvtr update --prune` rechecks the installed release and the versions it plans to remove after downloading the update. It keeps any old entry replaced by another install and reports an incomplete prune. If the new release was removed before pruning, the old versions stay installed.
 
 Prune errors list the old versions involved. If a binary cannot be deleted after the manifest has been saved, the old version stays unregistered and the command reports the leftover path.
