@@ -1,0 +1,34 @@
+metadata:
+  id: application
+  version: "1.0"
+  author: {id: test, name: Fixture, type: Software}
+title: Application controls
+controls:
+  - id: APP-A
+    title: Access
+    objective: Evaluate access controls.
+    assessment-requirements:
+      - id: APP-A.1
+        text: Verify the default access policy.
+        applicability: [baseline]
+      - id: APP-A.2
+        text: Verify the service access policy.
+        recommendation: Require a reviewed access policy.
+        applicability: [baseline]
+      - id: APP-A.3
+        text: Verify the extended access policy.
+        applicability: [extended]
+  - id: APP-B
+    title: Build
+    objective: Evaluate the build.
+    assessment-requirements:
+      - id: APP-B.1
+        text: Verify the build can be reproduced.
+        applicability: [baseline]
+  - id: APP-C
+    title: Configuration
+    objective: Evaluate the configuration.
+    assessment-requirements:
+      - id: APP-C.1
+        text: Verify the configuration inventory.
+        applicability: [baseline]
