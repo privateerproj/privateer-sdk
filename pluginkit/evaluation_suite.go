@@ -45,6 +45,10 @@ type EvaluationSuite struct {
 
 	evalNotApplicable int // evaluations the configured applicability left out
 
+	// applicability is the configured applicability with group titles resolved
+	// to group ids for this suite's catalogs; nil until checkApplicability sets it.
+	applicability []string
+
 	stopRequested func() bool // reports an interrupt; Evaluate then stops before the next control
 
 	durationNs  int64        // benchmark mode only
@@ -124,7 +128,7 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 			e.config.Logger.Error("interrupted: this catalog's remaining controls are Not Run, so its result is Unknown or worse", "catalog", e.CatalogId)
 			break
 		}
-		evaluation.Evaluate(e.payload, e.config.Policy.Applicability)
+		evaluation.Evaluate(e.payload, e.policyApplicability())
 		// gemara cannot fail a requirement whose catalog entry is malformed: it
 		// marks one with no applicability NotApplicable and one with no objective
 		// Unknown or NotApplicable. Fail them here, then recompute the control so
