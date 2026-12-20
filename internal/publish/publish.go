@@ -1,6 +1,7 @@
 // Package publish is the grc.store producer path: assemble a multi-platform OCI
-// plugin index from a GoReleaser dist directory, push it to the hub's registry,
-// keyless-sign it, and /sync so the hub ingests and verifies it. The command
+// plugin index from a GoReleaser dist directory, push it to the plugin's
+// staging repository on the hub's registry, keyless-sign it there, and /sync so
+// the hub verifies it and promotes it into the served repository. The command
 // package owns the `pvtr publish` CLI wiring and calls Publish; the logic and
 // its tests live here so command/ stays a thin layer over the internal packages.
 package publish
@@ -20,6 +21,7 @@ import (
 	"github.com/privateerproj/privateer-sdk/pluginkit"
 	"github.com/revanite-io/grc-store-protocol/pluginspec"
 	"github.com/revanite-io/grc-store-protocol/spdx"
+	"github.com/revanite-io/grc-store-protocol/staging"
 )
 
 // Params are the inputs to Publish.
@@ -227,7 +229,9 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 
 	// 7. Real publish: discover the hub's registry + OIDC coordinates, get an
 	//    authenticated bearer (login store or PVTR_TOKEN), mint a push-scoped
-	//    registry token, authenticated push, then sync.
+	//    registry token for the STAGING repository, authenticated push there,
+	//    then sync. Only the hub writes the served <ns>/plugins/<id>: sync checks
+	//    the staged copy and promotes it.
 	hubURL := oci.HubURL()
 	disco, err := hub.Discover(ctx, hubURL)
 	if err != nil {
@@ -246,21 +250,26 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 	if err != nil {
 		return fmt.Errorf("authentication required to publish: %w", err)
 	}
+	served := hub.PluginRepository(ns, pid)
+	stagingRepo, ok := staging.Repository(served)
+	if !ok {
+		return fmt.Errorf("no staging repository for %q", served)
+	}
 	client := hub.New(hubURL, bearer)
-	regToken, err := client.RegistryToken(ctx, hub.PluginRepository(ns, pid), []string{"pull", "push"})
+	regToken, err := client.RegistryToken(ctx, stagingRepo, []string{"pull", "push"})
 	if err != nil {
 		if errors.Is(err, hub.ErrUnauthorized) {
 			return fmt.Errorf("minting registry push token: %w — %s again", err, auth.LoginHint())
 		}
 		return fmt.Errorf("minting registry push token: %w", err)
 	}
-	// Fail fast BEFORE push/sign: the hub grants pull-only (not an error) when the
+	// Fail fast BEFORE push/sign: the hub grants no push (not an error) when the
 	// caller doesn't own the namespace, so without this check we'd mint a
 	// pull-only token, prompt for a sigstore sign-in, and only then fail at the
 	// raw registry push. Detect the denied push from the minted token's scope.
 	if !regToken.GrantsPush() {
-		return fmt.Errorf("publishing to %s/%s/%s requires ownership of namespace %q — create or claim it first (e.g. at %s/%s, or POST %s/v1/orgs), then re-publish",
-			ns, oci.ReservedPluginSegment, pid,
+		return fmt.Errorf("publishing %s requires push on its staging repository %s, which the hub did not grant: you do not own namespace %q (create or claim it at %s/%s, or POST %s/v1/orgs, then re-publish)",
+			coordinate, stagingRepo,
 			ns, uiBase(disco.UIURL, disco.HubURL), ns, hubURL)
 	}
 
@@ -268,26 +277,27 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 		RegistryHost:  host,
 		PlainHTTP:     plainHTTP,
 		RegistryToken: regToken.Token,
+		Staging:       true,
 	}
 
-	if err := writeLine(w, "Pushing to %s (hub %s)\n", host, hubURL); err != nil {
+	if err := writeLine(w, "Pushing to %s/%s (hub %s)\n", host, stagingRepo, hubURL); err != nil {
 		return err
 	}
 	digest, err := oci.Push(ctx, idx, pushOpts)
 	if err != nil {
-		return fmt.Errorf("pushing index: %w", err)
+		return fmt.Errorf("pushing index to staging repository %s: %w", stagingRepo, err)
 	}
 	// Once the index is pushed to the registry, record any progress/summary write
 	// failure and finish signing + hub sync so a broken stdout does not leave an
 	// unsigned, unsynced index behind.
 	var writeErr error
-	recordWriteErr(&writeErr, writeLine(w, "Pushed %s:%s (index %s)\n", coordinate, version, digest))
+	recordWriteErr(&writeErr, writeLine(w, "Pushed %s:%s to %s (index %s)\n", coordinate, version, stagingRepo, digest))
 
 	// --no-sync is a push-only smoke mode: skip signing AND sync, so it needs no
 	//  signing identity. (A signed index that isn't synced is useless; signing is
 	//  bundled with the sync that ingests it.)
 	if p.NoSync {
-		recordWriteErr(&writeErr, writeLine(w, "Pushed only (--no-sync): skipped signing + sync.\n"))
+		recordWriteErr(&writeErr, writeLine(w, "Pushed only (--no-sync): skipped signing + sync. Nothing is published until a sync promotes it; the hub removes an unsynced staged upload after about 24 hours.\n"))
 		return writeErr
 	}
 
@@ -315,16 +325,14 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 		return fmt.Errorf("signing index: %w", err)
 	}
 
-	recordWriteErr(&writeErr, writeLine(w, "Syncing %s:%s to the hub...\n", coordinate, version))
+	// Sync names the served repository; the hub derives the staging one, checks
+	// the staged copy and copies it into the served repository. Promotion streams
+	// every new binary through the hub, so this call can take minutes.
+	recordWriteErr(&writeErr, writeLine(w, "Syncing %s:%s to the hub (verifies and promotes from staging; can take a few minutes)...\n", coordinate, version))
+	var ans syncAnswer
+	ans.watch(client)
 	if err := client.SyncPlugin(ctx, ns, pid, version); err != nil {
-		// A bearer that was good at the mint can expire during a large push, so
-		// the 401 gets the same login hint the mint gives.
-		if errors.Is(err, hub.ErrUnauthorized) {
-			return fmt.Errorf("hub sync: %w — %s again", err, auth.LoginHint())
-		}
-		// The hub verifies the signature at ingest; it surfaces actionable codes
-		// (plugin_signer_mismatch, registry_diverged, …) — pass them verbatim.
-		return fmt.Errorf("hub sync: %w", err)
+		return syncError(err, &ans, coordinate, version)
 	}
 	recordWriteErr(&writeErr, writeLine(w, "Published %s:%s\n", coordinate, version))
 	return writeErr
