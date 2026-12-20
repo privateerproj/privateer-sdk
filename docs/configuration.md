@@ -247,3 +247,19 @@ Generated plugins ship the full workflow as
 It runs only on `workflow_dispatch` on purpose: the first successful publish
 pins the plugin's signer identity to that workflow file, so every later
 publish has to come from the same file.
+
+### Staging and sync
+
+`pvtr publish` pushes the plugin to its staging repository,
+`staging/<namespace>/plugins/<id>`, and then calls plugin sync. The hub checks
+the staged copy, copies it into the served `<namespace>/plugins/<id>` and
+lists the version; only the hub writes the served repository. The hub must support plugin
+staging: against an older hub the publish stops at the token mint. Sync copies every new binary through the
+hub, so it can take a few minutes.
+
+| Sync answer | What happened | What to do |
+|---|---|---|
+| `413 body_too_large` | The version is over 512 MiB of distinct blobs or 64 blobs. The hub deleted the staged upload. | Shrink the build, then publish again. |
+| `409 plugin_version_immutable` | The version is already published with different content. The hub deleted the staged upload. | Publish a new version. |
+| `503` | No promotion slot is free, or the hub could not finish the copy. pvtr waits and retries a `503` that carries `Retry-After`, up to 12 times, before it stops. | Re-run the publish. The staged upload is kept for about 24 hours. |
+| No answer | The copy was cut off, for example by a hub restart. | Re-run the publish. |

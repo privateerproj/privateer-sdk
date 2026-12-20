@@ -81,6 +81,22 @@ func TestNewPluginRepository_PluginsPathAndScheme(t *testing.T) {
 	}
 }
 
+// A hub publish pushes and signs in the staging repository:
+// grc-store-protocol's staging.Repository of the served plugin repository.
+func TestNewPluginRepository_Staging(t *testing.T) {
+	repo, err := newPluginRepository(PushOptions{RegistryHost: "oci.grc.store", Staging: true}, "ossf/pvtr-github-repo-scanner")
+	if err != nil {
+		t.Fatalf("newPluginRepository: %v", err)
+	}
+	if got, want := repo.Reference.Repository, "staging/ossf/plugins/pvtr-github-repo-scanner"; got != want {
+		t.Errorf("staging repository path = %q, want %q", got, want)
+	}
+	// "staging" is a reserved namespace on the hub, so it has no staging form.
+	if _, err := newPluginRepository(PushOptions{RegistryHost: "h", Staging: true}, "staging/x"); err == nil {
+		t.Error("expected an error for a coordinate in the reserved staging namespace")
+	}
+}
+
 // Guard: the reserved segment must parse cleanly through oras-go's real
 // reference string parser — the whole point of the _plugins → plugins change.
 // A regression to a leading-underscore (or otherwise OCI-invalid) segment would
