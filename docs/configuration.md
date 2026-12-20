@@ -253,9 +253,8 @@ publish has to come from the same file.
 `pvtr publish` pushes the plugin to its staging repository,
 `staging/<namespace>/plugins/<id>`, and then calls plugin sync. The hub checks
 the staged copy, copies it into the served `<namespace>/plugins/<id>` and
-lists the version; only the hub writes the served repository. The hub must support plugin
-staging: against an older hub the publish stops at the token mint. Sync copies every new binary through the
-hub, so it can take a few minutes.
+lists the version; only the hub writes the served repository. Sync copies
+every new binary through the hub, so it can take a few minutes.
 
 | Sync answer | What happened | What to do |
 |---|---|---|

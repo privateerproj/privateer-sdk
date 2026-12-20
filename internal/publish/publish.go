@@ -231,9 +231,7 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 	//    authenticated bearer (login store or PVTR_TOKEN), mint a push-scoped
 	//    registry token for the STAGING repository, authenticated push there,
 	//    then sync. Only the hub writes the served <ns>/plugins/<id>: sync checks
-	//    the staged copy and promotes it. There is no fallback to
-	//    the served repository and no discovery check; a hub before the staging
-	//    cutover is not supported.
+	//    the staged copy and promotes it.
 	hubURL := oci.HubURL()
 	disco, err := hub.Discover(ctx, hubURL)
 	if err != nil {
@@ -269,10 +267,8 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 	// caller doesn't own the namespace, so without this check we'd mint a
 	// pull-only token, prompt for a sigstore sign-in, and only then fail at the
 	// raw registry push. Detect the denied push from the minted token's scope.
-	// A hub from before the staging cutover grants no push on the staging
-	// repository either, so the message names both causes.
 	if !regToken.GrantsPush() {
-		return fmt.Errorf("publishing %s requires push on its staging repository %s, which the hub did not grant: either you do not own namespace %q (create or claim it at %s/%s, or POST %s/v1/orgs, then re-publish), or the hub predates the plugin staging cutover and this pvtr cannot publish to it",
+		return fmt.Errorf("publishing %s requires push on its staging repository %s, which the hub did not grant: you do not own namespace %q (create or claim it at %s/%s, or POST %s/v1/orgs, then re-publish)",
 			coordinate, stagingRepo,
 			ns, uiBase(disco.UIURL, disco.HubURL), ns, hubURL)
 	}

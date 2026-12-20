@@ -206,9 +206,8 @@ func TestPublish_PullOnlyTokenAbortsBeforePush(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an ownership error for a pull-only token")
 	}
-	// The message names the staging repository and both causes: an unowned
-	// namespace, or a hub from before the plugin staging cutover.
-	for _, want := range []string{"staging/acme/plugins/hello", "do not own namespace", "predates the plugin staging cutover"} {
+	// The message names the staging repository and the unowned namespace.
+	for _, want := range []string{"staging/acme/plugins/hello", "do not own namespace"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error should contain %q, got: %v", want, err)
 		}

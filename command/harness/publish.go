@@ -43,8 +43,7 @@ func publishCmd(writerFn func() Writer) *cobra.Command {
 		Long: "Assemble a multi-platform OCI plugin index from a GoReleaser dist directory, " +
 			"push it to the plugin's staging repository (staging/<namespace>/plugins/<id>) on the grc.store " +
 			"registry (discovered from the hub-url config / PVTR_HUB_URL, default https://hub.grc.store), " +
-			"and POST /sync so the hub verifies it and promotes it into the served repository. " +
-			"Requires a hub that has the plugin staging cutover.\n\n" +
+			"and POST /sync so the hub verifies it and promotes it into the served repository.\n\n" +
 			"The plugin's coordinate and evaluated catalogs are read from the built binary " +
 			"itself (its publish-manifest), not from flags — set orchestrator.Publisher in the " +
 			"plugin (coordinate = <publisher>/<plugin-name>).\n\n" +
