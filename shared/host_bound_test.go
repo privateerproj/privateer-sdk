@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -155,5 +156,89 @@ func TestHostBound_RunningStopsFirst(t *testing.T) {
 	wantNoExit(t, exits, "before the run could revert its changes")
 	close(finish)
 	<-returned
+	wantAborted(t, exits)
+}
+
+// A concurrent Start shares the first call's output relays. The first call can
+// return while the other still writes, so its return must not close those
+// relays before the harness has gone and the remaining call has finished.
+func TestHostBound_ConcurrentStartsKeepRelayUntilLastReturns(t *testing.T) {
+	harness := serveTo(t) // nothing reads it
+	firstStarted := make(chan struct{})
+	secondStarted := make(chan struct{})
+	finishFirst := make(chan struct{})
+	startSecondWrite := make(chan struct{})
+	finishSecond := make(chan struct{})
+	writeStarted := make(chan struct{})
+	writeResult := make(chan error, 1)
+	var calls atomic.Int32
+
+	h, exits := newHostBound(t, func() (int, error) {
+		switch calls.Add(1) {
+		case 1:
+			close(firstStarted)
+			<-finishFirst
+		case 2:
+			close(secondStarted)
+			<-startSecondWrite
+			close(writeStarted)
+			_, err := os.Stderr.Write(make([]byte, 4<<20))
+			writeResult <- err
+			<-finishSecond
+		default:
+			return InternalError, errors.New("unexpected extra Start call")
+		}
+		return TestPass, nil
+	})
+
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		_, _ = h.Start()
+	}()
+	<-firstStarted
+	secondDone := make(chan struct{})
+	go func() {
+		defer close(secondDone)
+		_, _ = h.Start()
+	}()
+	<-secondStarted
+
+	close(finishFirst)
+	<-firstDone
+	close(startSecondWrite)
+	<-writeStarted
+	select {
+	case err := <-writeResult:
+		t.Errorf("large write completed before the harness exited: %v", err)
+		close(finishSecond)
+		<-secondDone
+		return
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	h.hostGone()
+	select {
+	case err := <-writeResult:
+		if err != nil {
+			t.Errorf("remaining Start write after harness exit: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("remaining Start stayed blocked after the harness exited")
+		// Drain the fixture pipe so the original implementation can finish and
+		// the test does not leave a goroutine blocked after reporting the bug.
+		go func() { _, _ = io.Copy(io.Discard, harness) }()
+		select {
+		case err := <-writeResult:
+			if err != nil {
+				t.Errorf("remaining Start write during cleanup: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("could not release the fixture write for cleanup")
+		}
+	}
+	wantNoExit(t, exits, "before the remaining Start finishes")
+	close(finishSecond)
+	<-secondDone
 	wantAborted(t, exits)
 }
