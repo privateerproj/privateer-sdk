@@ -119,17 +119,28 @@ func redactURL(value string) string {
 		parsed.User = url.User(redacted)
 		changed = true
 	}
-	query := parsed.Query()
-	for name := range query {
-		if isSensitiveKey(name) || isSignatureParameter(name) {
-			query.Set(name, redacted)
+	queryChanged := false
+	if parsed.RawQuery != "" {
+		query, err := url.ParseQuery(parsed.RawQuery)
+		if err != nil {
+			parsed.RawQuery = redacted
 			changed = true
+		} else {
+			for name := range query {
+				if isSensitiveKey(name) || isSignatureParameter(name) {
+					query.Set(name, redacted)
+					queryChanged = true
+					changed = true
+				}
+			}
+			if queryChanged {
+				parsed.RawQuery = query.Encode()
+			}
 		}
 	}
 	if !changed {
 		return value
 	}
-	parsed.RawQuery = query.Encode()
 	return parsed.String()
 }
 
