@@ -195,7 +195,15 @@ func NewConfig(requiredVars []string) Config {
 	if serviceName == "" {
 		serviceName = defaultServiceName
 	}
-	config.SetupLogging(serviceName, output == "json")
+	// The core binary has no target, and its logger writes to stderr only.
+	// SetupLogging tells the two apart by the name, so a target that is itself
+	// called "overview" is logged by setupTargetLogging, which always writes
+	// the target's log file.
+	if config.ServiceName == defaultServiceName {
+		config.setupTargetLogging(serviceName, output == "json")
+	} else {
+		config.SetupLogging(serviceName, output == "json")
+	}
 	printSanitizedVars(config.Logger, vars)
 	config.Logger.Trace("Creating a new config instance for service",
 		"serviceName", serviceName,
@@ -426,13 +434,24 @@ var defaultWritePath = sync.OnceValue(func() string {
 
 // SetupLogging configures logging for the plugin with the given name and format.
 func (c *Config) SetupLogging(name string, jsonFormat bool) {
+	c.setupLogging(name, jsonFormat, name == defaultServiceName)
+}
+
+// setupTargetLogging sets up logging for a plugin run of the target name, even
+// when the target is called "overview", the name SetupLogging reserves for the
+// core binary.
+func (c *Config) setupTargetLogging(name string, jsonFormat bool) {
+	c.setupLogging(name, jsonFormat, false)
+}
+
+func (c *Config) setupLogging(name string, jsonFormat bool, core bool) {
 	var logFilePath string
 	// The name is a target's, chosen by the user, and becomes a directory and a
 	// file name: "owner/repo" must not become two directories, nor a name with
 	// ".." leave the write directory.
 	safeName := utils.SafeFileName(name)
 	logFile := safeName + ".log"
-	if name == defaultServiceName {
+	if core {
 		// if this is not a plugin, do not nest within a directory
 		logFilePath = filepath.Join(c.WriteDirectory, logFile)
 	} else {
@@ -441,7 +460,7 @@ func (c *Config) SetupLogging(name string, jsonFormat bool) {
 	}
 
 	writer := io.Writer(os.Stderr)
-	if c.Write && name != defaultServiceName {
+	if c.Write && !core {
 		writer = c.setupLoggingFilesAndDirectories(logFilePath)
 	}
 
