@@ -79,3 +79,113 @@ func statMode(t *testing.T, path string) os.FileMode {
 	}
 	return info.Mode().Perm()
 }
+
+// A result linked to /dev/null stays a link, so the results stay discarded.
+func TestReplaceFileAtomic_KeepsASymlinkToTheNullDevice(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "result.json")
+	if err := os.Symlink(os.DevNull, dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReplaceFileAtomic(dest, []byte("data"), 0o640); err != nil {
+		t.Fatalf("ReplaceFileAtomic: %v", err)
+	}
+	got, err := os.Readlink(dest)
+	if err != nil {
+		t.Fatalf("result is no longer a symlink: %v", err)
+	}
+	if got != os.DevNull {
+		t.Fatalf("symlink points to %q, want %q", got, os.DevNull)
+	}
+}
+
+// A symlink to a file elsewhere is written through: the link stays and its
+// target gets the data.
+func TestReplaceFileAtomic_WritesThroughASymlink(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "elsewhere.json")
+	if err := os.WriteFile(target, []byte("old content"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "result.json")
+	if err := os.Symlink(target, dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReplaceFileAtomic(dest, []byte("new"), 0o640); err != nil {
+		t.Fatalf("ReplaceFileAtomic: %v", err)
+	}
+	if info, err := os.Lstat(dest); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("result is no longer a symlink (err %v)", err)
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "new" {
+		t.Fatalf("symlink target holds %q, want %q", data, "new")
+	}
+}
+
+// A writable file in a directory that refuses new files is rewritten in place.
+func TestReplaceFileAtomic_RewritesAWritableFileInADirectoryThatRefusesNewFiles(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "result.json")
+	if err := os.WriteFile(dest, []byte("old content"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	if err := ReplaceFileAtomic(dest, []byte("new"), 0o640); err != nil {
+		t.Fatalf("ReplaceFileAtomic: %v", err)
+	}
+	data, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "new" {
+		t.Fatalf("result holds %q, want %q", data, "new")
+	}
+}
+
+// A new file in a directory that refuses new files is still an error: there is
+// nothing to rewrite in place.
+func TestReplaceFileAtomic_NewFileInADirectoryThatRefusesNewFilesFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	if err := ReplaceFileAtomic(filepath.Join(dir, "result.json"), []byte("new"), 0o640); err == nil {
+		t.Fatal("ReplaceFileAtomic succeeded in a directory that refuses new files")
+	}
+}
+
+// WriteFileAtomic stays strictly atomic: it replaces a symlink rather than
+// writing through it, so a plugin binary or manifest is never written in place.
+func TestWriteFileAtomic_ReplacesASymlink(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.WriteFile(target, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "binary")
+	if err := os.Symlink(target, dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(dest, []byte("new"), 0o700); err != nil {
+		t.Fatalf("WriteFileAtomic: %v", err)
+	}
+	if info, err := os.Lstat(dest); err != nil || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("WriteFileAtomic wrote through the symlink (err %v)", err)
+	}
+	if data, _ := os.ReadFile(target); string(data) != "old" {
+		t.Fatalf("symlink target changed to %q", data)
+	}
+}
