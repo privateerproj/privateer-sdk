@@ -46,15 +46,21 @@ func step(result gemara.Result, message string) gemara.AssessmentStep {
 // does, so these tests fail if the writer's format changes under the reader.
 func writeRun(t *testing.T, dir, output string, options ...func(*pluginkit.EvaluationOrchestrator, map[string][]gemara.AssessmentStep)) {
 	t.Helper()
+	writeRunFor(t, dir, "repo", output, options...)
+}
+
+// writeRunFor is writeRun for a target with the given name.
+func writeRunFor(t *testing.T, dir, service, output string, options ...func(*pluginkit.EvaluationOrchestrator, map[string][]gemara.AssessmentStep)) {
+	t.Helper()
 	viper.Reset()
 	t.Cleanup(viper.Reset)
-	viper.Set("service", "repo")
+	viper.Set("service", service)
 	viper.Set("write", true)
 	viper.Set("write-directory", dir)
 	viper.Set("output", output)
 	viper.Set("loglevel", "off")
-	viper.Set("targets.repo.policy.catalogs", []string{"test-catalog"})
-	viper.Set("targets.repo.policy.applicability", []string{"all"})
+	viper.Set("targets."+service+".policy.catalogs", []string{"test-catalog"})
+	viper.Set("targets."+service+".policy.applicability", []string{"all"})
 
 	orchestrator := &pluginkit.EvaluationOrchestrator{PluginName: "scanner", PluginVersion: "1.2.3"}
 	orchestrator.AddLoader(func(*config.Config) (any, error) { return "payload", nil })
@@ -420,5 +426,68 @@ func TestSummarize_AccessErrorKeepsLaterTargets(t *testing.T) {
 				t.Errorf("targets = %+v", report.Targets)
 			}
 		})
+	}
+}
+
+// A target is named by the user, and "owner/repo" is a natural name for a
+// GitHub one. Its results land in one directory, whose name Summarize accepts
+// the target's own name for.
+func TestSummarize_TargetNamedWithASeparator(t *testing.T) {
+	for _, output := range []string{"yaml", "json"} {
+		t.Run(output, func(t *testing.T) {
+			dir := t.TempDir()
+			writeRunFor(t, dir, "owner/repo", output)
+
+			if _, err := os.Stat(filepath.Join(dir, "owner_repo", "owner_repo."+output)); err != nil {
+				t.Fatalf("results are not in one directory named for the target: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "owner")); !os.IsNotExist(err) {
+				t.Errorf("a directory named owner was created (stat error %v)", err)
+			}
+
+			for _, target := range []string{"", "owner/repo", "OWNER/REPO", "owner_repo"} {
+				report, err := results.Summarize(dir, target)
+				if err != nil {
+					t.Fatalf("Summarize(%q): %v", target, err)
+				}
+				if len(report.Targets) != 1 || report.Targets[0].Target != "owner_repo" || report.Targets[0].Result != "Failed" {
+					t.Errorf("Summarize(%q) = %+v, want the one target owner_repo, Failed", target, report.Targets)
+				}
+			}
+			if _, err := results.Summarize(dir, "other/repo"); err == nil {
+				t.Error("Summarize of a different target found results")
+			}
+		})
+	}
+}
+
+// A name that leads out of the write directory must not write there.
+func TestSummarize_TargetNamedWithDotDotStaysInTheWriteDirectory(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "write")
+	writeRunFor(t, dir, "../escape", "yaml")
+
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "write" {
+		t.Fatalf("%s holds %v, want only the write directory", base, entries)
+	}
+	report, err := results.Summarize(dir, "../escape")
+	if err != nil {
+		t.Fatalf("Summarize: %v", err)
+	}
+	if len(report.Targets) != 1 || report.Targets[0].Target != ".._escape" {
+		t.Errorf("targets = %+v, want one named .._escape", report.Targets)
+	}
+}
+
+// A name that was already one path element keeps its directory.
+func TestSummarize_OrdinaryTargetNamesAreUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	writeRunFor(t, dir, "my service-1.2", "yaml")
+	if _, err := os.Stat(filepath.Join(dir, "my service-1.2", "my service-1.2.yaml")); err != nil {
+		t.Fatalf("results for an ordinary name moved: %v", err)
 	}
 }

@@ -250,7 +250,7 @@ func runBenchmark(ctx context.Context, binPath, service, writeDir string, payloa
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	reportPath := filepath.Join(writeDir, service, pluginkit.BenchmarkFileName)
+	reportPath := filepath.FromSlash(pluginkit.BenchmarkReportPath(writeDir, service))
 	lock, err := lockBenchmarkOutput(ctx, filepath.Dir(reportPath))
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
