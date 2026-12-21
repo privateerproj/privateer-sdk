@@ -86,16 +86,38 @@ func TestFromConfigRefusesAConfigThatDidNotLoad(t *testing.T) {
 	}
 }
 
-// A missing config is not a failed one: with nothing recorded, FromConfig stays
-// the no-op it was.
-func TestFromConfigNoConfigIsANoOp(t *testing.T) {
+// With no config file loaded and no services configured, FromConfig must refuse
+// rather than silently succeeding as if everything were up to date.
+func TestFromConfigRefusesWhenNoConfigFileExists(t *testing.T) {
 	viper.Reset()
 	t.Cleanup(viper.Reset)
 	t.Cleanup(func() { configload.Record(nil) })
 	configload.Record(nil)
 
+	err := FromConfig(context.Background(), io.Discard, "")
+	if err == nil {
+		t.Fatal("FromConfig with no config file returned nil, want ErrConfigUnreadable")
+	}
+	if !errors.Is(err, ErrConfigUnreadable) {
+		t.Errorf("error = %v, want it to match ErrConfigUnreadable", err)
+	}
+	if !strings.Contains(err.Error(), "no config file found") {
+		t.Errorf("error = %q, want it to mention no config file found", err.Error())
+	}
+}
+
+// A valid config file with no services configured remains a no-op.
+func TestFromConfigEmptyConfigFileIsANoOp(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	t.Cleanup(func() { configload.Record(nil) })
+	configload.Record(nil)
+
+	cfgPath := t.TempDir() + "/config.yml"
+	viper.SetConfigFile(cfgPath)
+
 	if err := FromConfig(context.Background(), io.Discard, ""); err != nil {
-		t.Fatalf("FromConfig with no config = %v, want nil", err)
+		t.Fatalf("FromConfig with empty config file = %v, want nil", err)
 	}
 }
 
