@@ -1,0 +1,4 @@
+EXAMPLE.Storage.C01.TR01	Failed	bucket backups uses untrusted key "key-9"
+EXAMPLE.Storage.C01.TR02	Passed	every bucket is encrypted
+EXAMPLE.Storage.C02.TR01	Failed	bucket backups is recoverable for 3 days
+EXAMPLE.Storage.C02.TR02	Needs Review	bucket backups has no owner
