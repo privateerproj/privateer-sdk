@@ -1,6 +1,7 @@
 package command
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/privateerproj/privateer-sdk/internal/install"
@@ -29,19 +30,31 @@ func GetInstallCmd(writerFn func() Writer) *cobra.Command {
 			"or --from-config to install every plugin the active config references that is " +
 			"not yet installed.",
 		Args: cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (err error) {
 			w := writerFn()
-			defer func() { _ = w.Flush() }()
-			if localPath != "" {
-				return install.Local(cmd.Context(), w, localPath)
-			}
-			if fromConfig {
-				return install.FromConfig(cmd.Context(), w, "")
-			}
-			if len(args) == 0 {
+			defer func() {
+				flushErr := w.Flush()
+				if err == nil && flushErr != nil {
+					err = &ExitCodeError{Code: InternalError, Err: fmt.Errorf("flushing install output: %w", flushErr)}
+				}
+			}()
+			switch {
+			case localPath != "":
+				err = install.Local(cmd.Context(), w, localPath)
+			case fromConfig:
+				err = install.FromConfig(cmd.Context(), w, "")
+			case len(args) == 0:
 				return fmt.Errorf("a plugin coordinate <namespace>/<plugin_id> is required (or use --local or --from-config)")
+			default:
+				err = install.FromStore(cmd.Context(), w, args[0])
 			}
-			return install.FromStore(cmd.Context(), w, args[0])
+			if errors.Is(err, install.ErrConfigUnreadable) {
+				// A config that did not load is a usage error, not a failed
+				// install: code it the way the run preflight reports it so a
+				// script can tell the two apart by exit status.
+				return &ExitCodeError{Code: BadUsage, Err: err}
+			}
+			return err
 		},
 	}
 	installCmd.Flags().StringVar(&localPath, "local", "", "Path to a local plugin binary to install")

@@ -2,13 +2,16 @@ package command
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/internal/install"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 	"github.com/privateerproj/privateer-sdk/internal/oci"
 	"github.com/spf13/cobra"
@@ -32,15 +35,19 @@ func GetListCmd(writerFn func() Writer) *cobra.Command {
 		Use:   "list",
 		Short: "Consult the Charts! List all plugins that have been installed.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			writer := writerFn()
-			defer func() { _ = writer.Flush() }()
-			if viper.GetBool("installable") {
-				// The remote list IS the point of --installable, so a hub-fetch
-				// failure is the command's failure — surface it (non-zero exit),
-				// don't print a line and exit 0.
-				return writeInstallablePlugins(cmd.Context(), writer)
+			// An unreadable config would read as require-signed-plugins off,
+			// so list would not mark the plugins run refuses.
+			if err := install.EnsureConfigLoaded(); err != nil {
+				return &ExitCodeError{Code: BadUsage, Err: err}
 			}
-			writePluginDetails(cmd.Context(), writer)
+			writer := writerFn()
+			err := writeList(cmd.Context(), writer)
+			if flushErr := writer.Flush(); flushErr != nil {
+				err = errors.Join(err, fmt.Errorf("flushing plugin list: %w", flushErr))
+			}
+			if err != nil {
+				return &ExitCodeError{Code: InternalError, Err: err}
+			}
 			return nil
 		},
 	}
@@ -65,13 +72,14 @@ func SetListCmdFlags(cmd *cobra.Command) {
 	cmd.MarkFlagsMutuallyExclusive("all", "installed", "installable")
 }
 
-func writeInstallablePlugins(ctx context.Context, writer Writer) error {
+func writeInstallablePlugins(ctx context.Context, writer io.Writer, local []*PluginPkg) error {
 	remote, err := fetchInstallablePlugins(ctx)
 	if err != nil {
 		return fmt.Errorf("loading installable plugins: %w", err)
 	}
-	local := getLocalPlugins()
-	renderInstallableList(writer, remote, local, oci.HubURL())
+	if err := renderInstallableList(writer, remote, local, oci.HubURL()); err != nil {
+		return fmt.Errorf("writing installable plugin list: %w", err)
+	}
 	return nil
 }
 
@@ -81,12 +89,16 @@ func writeInstallablePlugins(ctx context.Context, writer Writer) error {
 // When every remote plugin is already installed (or the remote list is empty),
 // an explicit empty-state message is printed so the user knows where we looked
 // rather than seeing a header with nothing beneath it.
-func renderInstallableList(writer io.Writer, remote, local []*PluginPkg, hubURL string) {
-	_, _ = fmt.Fprintln(writer, "Plugins that can be installed:")
+func renderInstallableList(writer io.Writer, remote, local []*PluginPkg, hubURL string) error {
+	if _, err := fmt.Fprintln(writer, "Plugins that can be installed:"); err != nil {
+		return err
+	}
 	printed := 0
 	for _, vp := range remote {
 		if !Contains(local, vp.Name) {
-			_, _ = fmt.Fprintf(writer, "  - %s\n", vp.Name)
+			if _, err := fmt.Fprintf(writer, "  - %s\n", vp.Name); err != nil {
+				return err
+			}
 			printed++
 		}
 	}
@@ -95,25 +107,60 @@ func renderInstallableList(writer io.Writer, remote, local []*PluginPkg, hubURL 
 		// hub or API shape-drift) from "everything is already installed" — a
 		// blank list under the header is confusing either way.
 		if len(remote) == 0 {
-			_, _ = fmt.Fprintf(writer, "  (no plugins published on %s yet)\n", hubURL)
-		} else {
-			_, _ = fmt.Fprintln(writer, "  (all published plugins are already installed)")
+			_, err := fmt.Fprintf(writer, "  (no plugins published on %s yet)\n", hubURL)
+			return err
+		}
+		_, err := fmt.Fprintln(writer, "  (all published plugins are already installed)")
+		return err
+	}
+	return nil
+}
+
+func writeList(ctx context.Context, writer io.Writer) error {
+	local, err := loadLocalPlugins()
+	if err != nil {
+		return err
+	}
+	if viper.GetBool("installable") {
+		return writeInstallablePlugins(ctx, writer, local)
+	}
+	plugins := local
+	if !viper.GetBool("installed") {
+		plugins = mergePluginLists(getRequestedPlugins(), local)
+		if viper.GetBool("all") {
+			plugins = appendRemotePlugins(ctx, plugins)
+		}
+	}
+	markRefused(plugins)
+	if err := renderPluginDetails(writer, plugins); err != nil {
+		return fmt.Errorf("writing plugin list: %w", err)
+	}
+	return nil
+}
+
+// markRefused runs the same check `pvtr run` applies to each installed plugin,
+// so list shows a plugin run would refuse as refused, not as installed.
+func markRefused(plugins []*PluginPkg) {
+	requireSigned := config.RequireSignedPlugins()
+	for _, pluginPkg := range plugins {
+		if pluginPkg.entry == nil || pluginPkg.Error != nil {
+			continue
+		}
+		if err := verifyInstalledBinary(pluginPkg.entry, pluginPkg.Path, requireSigned); err != nil {
+			pluginPkg.Error = err
+			pluginPkg.Installed = false
 		}
 	}
 }
 
-func writePluginDetails(ctx context.Context, writer Writer) {
-	var plugins []*PluginPkg
-
-	if viper.GetBool("installed") {
-		plugins = getLocalPlugins()
-	} else if viper.GetBool("all") {
-		plugins = GetPlugins()
-		plugins = appendRemotePlugins(ctx, plugins)
-	} else {
-		plugins = GetPlugins()
+// installedStatus renders the Installed column. A plugin refused by the
+// verification check is shown as "refused", not "false": it is on disk, and
+// reinstalling is the fix, not installing.
+func installedStatus(pluginPkg *PluginPkg) string {
+	if errors.Is(pluginPkg.Error, ErrPluginVerification) {
+		return "refused"
 	}
-	renderPluginDetails(writer, plugins)
+	return strconv.FormatBool(pluginPkg.Installed)
 }
 
 // renderPluginDetails writes the plugin table. Extracted from writePluginDetails
@@ -123,21 +170,26 @@ func writePluginDetails(ctx context.Context, writer Writer) {
 // per service (needed so Run has the right --service context), so two services
 // sharing the same plugin+version would otherwise print repeat rows. Two
 // services pinning different versions still each show (distinct rowKey).
-func renderPluginDetails(writer io.Writer, plugins []*PluginPkg) {
-	_, _ = fmt.Fprintln(writer, "| Plugin \t | Version \t | Installed \t| In Current Config \t|")
+func renderPluginDetails(writer io.Writer, plugins []*PluginPkg) error {
+	if _, err := fmt.Fprintln(writer, "| Plugin \t | Version \t | Installed \t| In Current Config \t|"); err != nil {
+		return err
+	}
 	seen := make(map[string]bool)
 	for _, pluginPkg := range plugins {
-		rowKey := pluginPkg.Name + "@" + pluginPkg.Version
+		version := resolvedVersion(pluginPkg)
+		rowKey := pluginPkg.Name + "@" + version
 		if seen[rowKey] {
 			continue
 		}
 		seen[rowKey] = true
-		version := pluginPkg.Version
 		if version == "" {
 			version = "-" // unpinned (latest) or not installed
 		}
-		_, _ = fmt.Fprintf(writer, "| %s \t | %s \t | %t \t| %t \t|\n", pluginPkg.Name, version, pluginPkg.Installed, pluginPkg.Requested)
+		if _, err := fmt.Fprintf(writer, "| %s \t | %s \t | %s \t| %t \t|\n", pluginPkg.Name, version, installedStatus(pluginPkg), pluginPkg.Requested); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // getRequestedPlugins returns one PluginPkg per service in the config. Each
@@ -157,14 +209,19 @@ func getRequestedPlugins() []*PluginPkg {
 	return out
 }
 
-// getLocalPlugins returns installed plugins from the manifest. An entry is
-// marked Requested when a configured target would run that exact version: the
-// pinned version, or the latest installed one when the target is unpinned.
+// getLocalPlugins is the best-effort local inventory used by GetPlugins.
 func getLocalPlugins() []*PluginPkg {
+	plugins, _ := loadLocalPlugins()
+	return plugins
+}
+
+// loadLocalPlugins reads the installed inventory. An entry is marked
+// Requested when a configured target would run that exact version.
+func loadLocalPlugins() ([]*PluginPkg, error) {
 	binPath := config.GetBinariesPath()
 	m, err := manifest.Load(binPath)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("loading plugin manifest: %w", err)
 	}
 	requested := make(map[string]bool)
 	for serviceName := range config.GetServices() {
@@ -178,18 +235,30 @@ func getLocalPlugins() []*PluginPkg {
 		requested[name+"@"+version] = true
 	}
 	var plugins []*PluginPkg
-	for _, p := range m.Plugins {
+	for _, entry := range m.Plugins {
+		p := entry
 		pkg := &PluginPkg{
 			Name:      p.Name,
 			Version:   p.Version,
 			Path:      filepath.Join(binPath, p.BinaryPath),
 			Installed: true,
 			Requested: requested[p.Name+"@"+p.Version],
+			entry:     &p,
 		}
 		pkg.queueCmd()
 		plugins = append(plugins, pkg)
 	}
-	return plugins
+	return plugins, nil
+}
+
+// resolvedVersion returns the installed version from p.entry when available,
+// falling back to p.Version. Using this for inventory deduplication and display
+// avoids mutating an unpinned request's public Version ("").
+func resolvedVersion(p *PluginPkg) string {
+	if p.entry != nil && p.entry.Version != "" {
+		return p.entry.Version
+	}
+	return p.Version
 }
 
 // GetPlugins returns a combined list of all plugins (requested and local).
@@ -197,13 +266,23 @@ func getLocalPlugins() []*PluginPkg {
 //
 // Requested plugins already carry their resolved binary path and Installed state
 // from NewPluginPkg (which consults the manifest by name+version), so they are
-// taken as-is. Installed plugins not requested in the config are then appended
-// for visibility in `list`.
+// taken as-is. Additional installed versions not already represented in the
+// requested set (matched by name+resolvedVersion) are then appended for
+// visibility in `list`.
 func GetPlugins() []*PluginPkg {
-	output := make([]*PluginPkg, 0)
-	output = append(output, getRequestedPlugins()...)
-	for _, plugin := range getLocalPlugins() {
-		if !Contains(output, plugin.Name) {
+	return mergePluginLists(getRequestedPlugins(), getLocalPlugins())
+}
+
+func mergePluginLists(requested, local []*PluginPkg) []*PluginPkg {
+	output := append(make([]*PluginPkg, 0, len(requested)+len(local)), requested...)
+	seen := make(map[string]bool, len(output))
+	for _, plugin := range output {
+		seen[plugin.Name+"@"+resolvedVersion(plugin)] = true
+	}
+	for _, plugin := range local {
+		key := plugin.Name + "@" + resolvedVersion(plugin)
+		if !seen[key] {
+			seen[key] = true
 			output = append(output, plugin)
 		}
 	}

@@ -1,6 +1,8 @@
 package command
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -43,7 +45,10 @@ const (
 //
 // Pulling this decision out of the execution loop lets it be table-tested
 // without go-plugin fakes. It validates the whole scoped list up front, so a
-// config that requests an uninstalled plugin fails before any plugin runs.
+// config that requests an uninstalled plugin, or one refused by
+// require-signed-plugins, fails before any plugin runs. The binary digest is
+// not checked here: runOne hashes each binary just before it starts, so a
+// digest mismatch fails only that plugin and the others still run.
 func planRun(plugins []*PluginPkg, target string) (toRun []*PluginPkg, earlyExit int, errMsg string) {
 	if len(plugins) == 0 {
 		return nil, NoTests, ""
@@ -77,16 +82,101 @@ func planRun(plugins []*PluginPkg, target string) (toRun []*PluginPkg, earlyExit
 		requested = scoped
 	}
 
-	var missing []*PluginPkg
+	var invalid, unreadable, missing, refused []*PluginPkg
 	for _, pluginPkg := range requested {
-		if !pluginPkg.Installed {
+		switch {
+		case pluginPkg.configError:
+			invalid = append(invalid, pluginPkg)
+		case pluginPkg.manifestError:
+			unreadable = append(unreadable, pluginPkg)
+		case errors.Is(pluginPkg.Error, ErrPluginVerification):
+			refused = append(refused, pluginPkg)
+		case !pluginPkg.Installed:
 			missing = append(missing, pluginPkg)
 		}
 	}
+	var msgs []string
+	if len(invalid) > 0 {
+		msgs = append(msgs, invalidPluginsMsg(invalid))
+	}
+	if len(unreadable) > 0 {
+		msgs = append(msgs, unreadableManifestMsg(unreadable))
+	}
+	if len(refused) > 0 {
+		msgs = append(msgs, refusedPluginsMsg(refused))
+	}
 	if len(missing) > 0 {
-		return nil, BadUsage, missingPluginsMsg(missing)
+		msgs = append(msgs, missingPluginsMsg(missing))
+	}
+	if len(msgs) > 0 {
+		return nil, BadUsage, strings.Join(msgs, "; ")
 	}
 	return requested, 0, ""
+}
+
+// invalidPluginsMsg reports config entries that stop a run before any plugin
+// starts, such as a version pinned in the plugin field. Each error already names
+// the field and the fix; dedupe by text because several targets can share one
+// bad value, and sort so the message is deterministic.
+func invalidPluginsMsg(invalid []*PluginPkg) string {
+	seen := make(map[string]bool, len(invalid))
+	msgs := make([]string, 0, len(invalid))
+	for _, pluginPkg := range invalid {
+		msg := pluginPkg.Error.Error()
+		if seen[msg] {
+			continue
+		}
+		seen[msg] = true
+		msgs = append(msgs, msg)
+	}
+	sort.Strings(msgs)
+	return strings.Join(msgs, "; ")
+}
+
+// unreadableManifestMsg reports plugins that could not be resolved because
+// plugins.json could not be read, with the targets that need them. The error is
+// the same for every target, so it is reported once; calling it "not installed"
+// would send the user to reinstall, which hits the same broken manifest.
+func unreadableManifestMsg(unreadable []*PluginPkg) string {
+	byErr := make(map[string][]string, len(unreadable))
+	for _, pluginPkg := range unreadable {
+		msg := pluginPkg.Error.Error()
+		byErr[msg] = append(byErr[msg], pluginPkg.ServiceTarget)
+	}
+	msgs := make([]string, 0, len(byErr))
+	for msg := range byErr {
+		msgs = append(msgs, msg)
+	}
+	sort.Strings(msgs)
+	parts := make([]string, 0, len(msgs))
+	for _, msg := range msgs {
+		targets := byErr[msg]
+		sort.Strings(targets)
+		parts = append(parts, fmt.Sprintf("%s (required by targets: %s)", msg, strings.Join(targets, ", ")))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// refusedPluginsMsg reports installed plugins that the check refused, each
+// with its reason, so an unsigned binary is not misreported as "not
+// installed". Deduped by name and version: several targets sharing one plugin
+// version carry the same error, while two pinned versions keep both reasons.
+func refusedPluginsMsg(refused []*PluginPkg) string {
+	seen := make(map[string]bool, len(refused))
+	reasons := make([]string, 0, len(refused))
+	for _, pluginPkg := range refused {
+		key := pluginPkg.Name + "@" + pluginPkg.Version
+		if pluginPkg.entry != nil {
+			key = pluginPkg.entry.Name + "@" + pluginPkg.entry.Version
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		reasons = append(reasons, pluginPkg.Error.Error())
+	}
+	sort.Strings(reasons)
+	return "refusing to run: " + strings.Join(reasons, "; ")
 }
 
 // unknownTargetMsg names the target that matched no configured service and
@@ -140,6 +230,16 @@ func missingPluginsMsg(missing []*PluginPkg) string {
 // Deprecated: use harness.Run instead. This will be removed once the pvtr CLI
 // migrates to the command/harness import path.
 func Run(logger hclog.Logger, getPlugins func() []*PluginPkg) (exitCode int) {
+	return RunContext(context.Background(), logger, getPlugins) //nolint:staticcheck // Run is the context-free form of RunContext
+}
+
+// RunContext is Run that stops when ctx is done. No plugin starts after that,
+// each running plugin is sent an interrupt so it can revert its changes and
+// stop, and the run exits Aborted unless a worse outcome was already merged.
+//
+// Deprecated: use harness.Run instead, which passes its context here. This
+// will be removed with Run.
+func RunContext(ctx context.Context, logger hclog.Logger, getPlugins func() []*PluginPkg) (exitCode int) {
 	logger.Trace(fmt.Sprintf(
 		"Using bin: %s", config.GetBinariesPath()))
 
@@ -156,7 +256,7 @@ func Run(logger hclog.Logger, getPlugins func() []*PluginPkg) (exitCode int) {
 	// runParallel and runSequential are mock tested with runFunc
 	// as a param, so we need to wrap runOne here to use it for real.
 	run := func(num int, pluginPkg *PluginPkg) (int, bool) {
-		return runOne(logger, num, pluginPkg)
+		return runOne(ctx, logger, num, pluginPkg)
 	}
 	limit, err := concurrencyLimit()
 	if err != nil {
@@ -164,9 +264,16 @@ func Run(logger hclog.Logger, getPlugins func() []*PluginPkg) (exitCode int) {
 		return BadUsage
 	}
 	if limit != 1 {
-		return runParallel(toRun, limit, run)
+		exitCode = runParallel(ctx, toRun, limit, run)
+	} else {
+		exitCode = runSequential(ctx, toRun, run)
 	}
-	return runSequential(toRun, run)
+	// A cancelled run is not a pass, even when every plugin it started passed.
+	if ctx.Err() != nil {
+		logger.Error("the run was cancelled; targets that had not started were skipped")
+		exitCode = shared.MergeExitCode(exitCode, Aborted)
+	}
+	return exitCode
 }
 
 // concurrencyLimit returns the requested plugin pool size, or an error for
@@ -182,9 +289,13 @@ func concurrencyLimit() (int, error) {
 }
 
 // runSequential executes plugins one at a time in input order, merging exit
-// codes by severity. It returns immediately only on a host-level failure.
-func runSequential(toRun []*PluginPkg, run runFunc) (exitCode int) {
+// codes by severity. It returns immediately on a host-level failure, and
+// with Aborted once ctx is done, before the next plugin starts.
+func runSequential(ctx context.Context, toRun []*PluginPkg, run runFunc) (exitCode int) {
 	for i, pluginPkg := range toRun {
+		if ctx.Err() != nil {
+			return shared.MergeExitCode(exitCode, Aborted)
+		}
 		code, fatal := run(i+1, pluginPkg)
 		if fatal {
 			return InternalError
@@ -201,8 +312,10 @@ func runSequential(toRun []*PluginPkg, run runFunc) (exitCode int) {
 const maxConcurrency = 100
 
 // runParallel executes plugins concurrently, at most limit at a time. A limit
-// of 0 or less means one per CPU. Unlike the sequential path, it never aborts early.
-func runParallel(toRun []*PluginPkg, limit int, run runFunc) (exitCode int) {
+// of 0 or less means one per CPU. Unlike the sequential path, a host-level
+// failure does not stop it, but once ctx is done no queued plugin starts: each
+// counts as Aborted.
+func runParallel(ctx context.Context, toRun []*PluginPkg, limit int, run runFunc) (exitCode int) {
 	if limit <= 0 {
 		limit = runtime.NumCPU()
 	}
@@ -212,6 +325,10 @@ func runParallel(toRun []*PluginPkg, limit int, run runFunc) (exitCode int) {
 	g.SetLimit(limit)
 	for i, pluginPkg := range toRun {
 		g.Go(func() error {
+			if ctx.Err() != nil {
+				codes[i] = Aborted
+				return nil
+			}
 			codes[i], _ = run(i+1, pluginPkg)
 			return nil
 		})
@@ -231,8 +348,14 @@ type runFunc func(num int, pluginPkg *PluginPkg) (int, bool)
 // runOne executes a single plugin subprocess end to end recording the outcome on pluginPkg.
 // It returns the exit code and whether the failure was host-level.
 // It only touches pluginPkg's own fields, so distinct plugins are safe to run concurrently.
-func runOne(logger hclog.Logger, num int, pluginPkg *PluginPkg) (code int, fatal bool) {
+func runOne(ctx context.Context, logger hclog.Logger, num int, pluginPkg *PluginPkg) (code int, fatal bool) {
 	serviceName := pluginPkg.ServiceTarget
+	// Hash the binary as late as possible: just before exec, not at plan time
+	// while earlier plugins are still running.
+	if err := pluginPkg.verifyBeforeExec(); err != nil {
+		logger.Error(fmt.Sprintf("refusing to run %s: %s", serviceName, err))
+		return BadUsage, false
+	}
 	client := newClient(pluginPkg.Command, logger)
 
 	rpcClient, err := client.Client()
@@ -250,13 +373,57 @@ func runOne(logger hclog.Logger, num int, pluginPkg *PluginPkg) (code int, fatal
 	plugin := rawPlugin.(shared.Pluginer)
 	logger.Trace(fmt.Sprintf("Starting Plugin %v: %s", num, pluginPkg.Name))
 
-	pluginExitCode, response := plugin.Start()
-	if response != nil {
-		pluginPkg.Error = fmt.Errorf("plugin %s: %v", serviceName, response)
+	// A cancel that came while the plugin was starting stops it here, before
+	// it runs anything.
+	if ctx.Err() != nil {
+		pluginPkg.Error = errors.New("the run was cancelled before it started")
+		pluginPkg.closeClient(serviceName, client, logger)
+		return Aborted, false
 	}
-	pluginPkg.Successful = pluginExitCode == TestPass
+	// From here on a cancel interrupts the plugin rather than killing it, so
+	// it can revert its changes. A plugin built with this SDK records an
+	// interrupt that comes before its run starts, so a cancel just before
+	// Start is not lost either.
+	stopInterrupting := context.AfterFunc(ctx, func() {
+		interruptPlugin(logger, serviceName, pluginPkg.Command)
+	})
+	pluginExitCode, response := plugin.Start()
+	stopInterrupting()
+	pluginExitCode = settleStart(logger, pluginPkg, pluginExitCode, response)
 	pluginPkg.closeClient(serviceName, client, logger)
 	return pluginExitCode, false
+}
+
+// interruptPlugin asks a running plugin to stop. A plugin built with this SDK
+// finishes the control it is on, reverts its changes and returns Aborted. One
+// built before that ignores the interrupt, as go-plugin servers do, and
+// finishes its run. Windows cannot send an interrupt to another process, so
+// there the plugin finishes its run too.
+func interruptPlugin(logger hclog.Logger, serviceName string, cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		logger.Debug(fmt.Sprintf("could not interrupt %s, so it finishes its run: %s", serviceName, err))
+		return
+	}
+	logger.Error(fmt.Sprintf("asked %s to stop; it reverts its changes before it exits", serviceName))
+}
+
+// settleStart records what a plugin's Start returned on pluginPkg and returns
+// the exit code to merge, normalized by shared.NormalizeExitCode. Only TestPass
+// with no error is a success.
+func settleStart(logger hclog.Logger, pluginPkg *PluginPkg, code int, startErr error) int {
+	serviceName := pluginPkg.ServiceTarget
+	if !shared.IsExitCode(code) {
+		logger.Error(fmt.Sprintf("plugin %s returned unknown exit code %d, treating it as InternalError", serviceName, code))
+	}
+	if startErr != nil {
+		pluginPkg.Error = fmt.Errorf("plugin %s: %v", serviceName, startErr)
+	}
+	code = shared.NormalizeExitCode(code, startErr)
+	pluginPkg.Successful = code == TestPass
+	return code
 }
 
 // newClient handles the lifecycle of a plugin application.
@@ -274,5 +441,15 @@ func newClient(cmd *exec.Cmd, logger hclog.Logger) *hcplugin.Client {
 		Logger:          logger,
 		SyncStdout:      os.Stdout,
 		SyncStderr:      os.Stderr,
+		// queueCmd seeds cmd.Env from os.Environ() before appending harness
+		// PVTR_* overrides; skip go-plugin's second os.Environ() append when
+		// cmd.Env is already populated so host env vars cannot overwrite them,
+		// while still letting caller-supplied commands with nil Env inherit the
+		// host environment.
+		SkipHostEnv: cmd != nil && cmd.Env != nil,
+		// Managed lets a harness force-stop every plugin with
+		// hcplugin.CleanupClients, for when waiting on a plugin to revert
+		// after a cancel is not an option. A killed plugin reverts nothing.
+		Managed: true,
 	})
 }

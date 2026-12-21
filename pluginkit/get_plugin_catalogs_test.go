@@ -2,8 +2,10 @@ package pluginkit
 
 import (
 	"embed"
+	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 // Test data embedded in the test binary: catalog-test-data/valid holds valid
@@ -29,6 +31,18 @@ func TestGetPluginCatalogs(t *testing.T) {
 			}
 			// Note: Some catalogs might not have control families (like metadata.yaml)
 			// This is expected behavior, so we don't fail the test
+		}
+	})
+
+	t.Run("OS Path Separators", func(t *testing.T) {
+		// Plugins build dataDir with filepath.Join, which gives
+		// catalog-test-data\valid on Windows.
+		catalogs, err := getPluginCatalogs(filepath.Join("catalog-test-data", "valid"), testDataFS)
+		if err != nil {
+			t.Fatalf("Unexpected error: %v", err)
+		}
+		if len(catalogs) == 0 {
+			t.Error("Expected at least one catalog")
 		}
 	})
 
@@ -161,6 +175,50 @@ func TestGetPluginCatalogsIntegration(t *testing.T) {
 			// Check that the catalog has some basic structure
 			// Note: Some catalogs might not have ControlFamilies (like metadata.yaml)
 			// This is expected behavior
+		}
+	})
+}
+
+// TestGetPluginCatalogsSkipsNonCatalogEntries checks that only .yaml and .yml
+// files are parsed: a README or a subdirectory next to the catalogs is skipped
+// instead of failing the load.
+func TestGetPluginCatalogsSkipsNonCatalogEntries(t *testing.T) {
+	catalog := func(id string) *fstest.MapFile {
+		return &fstest.MapFile{Data: []byte("metadata:\n  id: " + id + "\n")}
+	}
+
+	t.Run("README, subdirectory and dotfile are skipped", func(t *testing.T) {
+		files := fstest.MapFS{
+			"data/a.yaml":     catalog("CAT-A"),
+			"data/b.yml":      catalog("CAT-B"),
+			"data/README.md":  {Data: []byte("# Catalogs\n\nThese are the catalogs.\n")},
+			"data/.gitkeep":   {Data: []byte("")},
+			"data/old/c.yaml": catalog("CAT-C"),
+		}
+		catalogs, err := getPluginCatalogs("data", files)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var ids []string
+		for _, c := range catalogs {
+			ids = append(ids, c.Metadata.Id)
+		}
+		if strings.Join(ids, ",") != "CAT-A,CAT-B" {
+			t.Fatalf("expected catalogs CAT-A,CAT-B, got %v", ids)
+		}
+	})
+
+	t.Run("a directory with no catalog files is an error", func(t *testing.T) {
+		files := fstest.MapFS{
+			"data/README.md":  {Data: []byte("# Catalogs\n")},
+			"data/old/c.yaml": catalog("CAT-C"),
+		}
+		catalogs, err := getPluginCatalogs("data", files)
+		if err == nil || !strings.Contains(err.Error(), "no contents found in directory") {
+			t.Fatalf("expected a no contents error, got %v", err)
+		}
+		if catalogs != nil {
+			t.Fatalf("expected nil catalogs, got %d", len(catalogs))
 		}
 	})
 }

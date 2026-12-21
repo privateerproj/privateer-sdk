@@ -1,0 +1,19 @@
+title: Plugin Process Test Catalog
+metadata:
+  id: process-catalog
+  type: ControlCatalog
+  gemara-version: v1.0.0
+  description: One control that the plugin process tests evaluate in a real plugin subprocess.
+  author:
+    id: privateerproj
+    name: Privateer Project
+    type: Human
+controls:
+  - id: PROC.C01
+    family: process
+    title: Process Control
+    objective: Give the test step a requirement to evaluate.
+    assessment-requirements:
+      - id: PROC.C01.TR01
+        text: The test step MUST report the outcome the config asks for.
+        applicability: [default]

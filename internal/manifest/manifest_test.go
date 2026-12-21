@@ -2,11 +2,14 @@ package manifest
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 )
 
 // TestSave_OmitsEmptyGRCStoreFields guards the omitempty contract: saving a
@@ -274,6 +277,71 @@ func TestFind(t *testing.T) {
 }
 
 // TestLatest covers semver ordering and the non-semver lexical fallback.
+func TestVersions(t *testing.T) {
+	m := &Manifest{}
+	for _, v := range []string{"1.10.0", "1.9.0", "v1.2.0"} {
+		m.Add(Plugin{Name: "acme/scanner", Version: v})
+	}
+	m.Add(Plugin{Name: "acme/other", Version: "0.1.0"})
+
+	var got []string
+	for _, p := range m.Versions("acme/scanner") {
+		got = append(got, p.Version)
+	}
+	want := []string{"v1.2.0", "1.9.0", "1.10.0"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("Versions = %v, want %v", got, want)
+	}
+	if v := m.Versions("acme/missing"); len(v) != 0 {
+		t.Errorf("expected no versions for a missing plugin, got %v", v)
+	}
+}
+
+func TestLocalName(t *testing.T) {
+	m := &Manifest{}
+	m.Add(Plugin{Name: "local/scan", Version: "local"})
+	m.Add(Plugin{Name: "acme/scanner", Version: "1.0.0"})
+
+	for name, want := range map[string]string{
+		"scan":         "local/scan",
+		"local/scan":   "",
+		"scanner":      "",
+		"acme/scanner": "",
+		"missing":      "",
+		"":             "",
+	} {
+		if got := m.LocalName(name); got != want {
+			t.Errorf("LocalName(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
+
+func TestFromCoordinate(t *testing.T) {
+	m := &Manifest{}
+	for _, v := range []string{"1.10.0", "1.9.0", "v1.2.0"} {
+		m.Add(Plugin{Name: "acme/scanner", Version: v, Coordinate: "acme/scanner"})
+	}
+	// Same name, but not from grc.store: left out.
+	m.Add(Plugin{Name: "acme/scanner", Version: "2.0.0"})
+	// Another coordinate: left out.
+	m.Add(Plugin{Name: "acme/other", Version: "0.1.0", Coordinate: "acme/other"})
+
+	var got []string
+	for _, p := range m.FromCoordinate("acme/scanner") {
+		got = append(got, p.Version)
+	}
+	want := []string{"v1.2.0", "1.9.0", "1.10.0"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("FromCoordinate = %v, want %v", got, want)
+	}
+	if v := m.FromCoordinate("acme/missing"); len(v) != 0 {
+		t.Errorf("expected nothing for a coordinate that is not installed, got %v", v)
+	}
+	if v := m.FromCoordinate(""); len(v) != 0 {
+		t.Errorf("expected the empty coordinate to match nothing, got %v", v)
+	}
+}
+
 func TestLatest(t *testing.T) {
 	m := &Manifest{}
 	m.Add(Plugin{Name: "ossf/pvtr-scanner", Version: "1.9.0", BinaryPath: "a"})
@@ -292,6 +360,71 @@ func TestLatest(t *testing.T) {
 	local.Add(Plugin{Name: "local/x", Version: "local", BinaryPath: "local/x"})
 	if got := local.Latest("local/x"); got == nil || got.Version != "local" {
 		t.Errorf("expected the sole local entry, got %+v", got)
+	}
+}
+
+func TestCompareVersions(t *testing.T) {
+	tests := []struct {
+		a, b string
+		want int
+	}{
+		{"1.10.0", "1.9.0", 1},
+		{"v1.2.0", "1.2.0", 0},
+		{"1.0.0", "local", 1},
+		{"v1.0.0", "local", 1},
+		{"local", "local", 0},
+		{"2-bad", "10.0.0", -1},
+		{"2-bad", "local", -1},
+	}
+	for _, tt := range tests {
+		if got := CompareVersions(tt.a, tt.b); got != tt.want {
+			t.Errorf("CompareVersions(%q, %q) = %d, want %d", tt.a, tt.b, got, tt.want)
+		}
+		if got := CompareVersions(tt.b, tt.a); got != -tt.want {
+			t.Errorf("CompareVersions(%q, %q) = %d, want %d", tt.b, tt.a, got, -tt.want)
+		}
+	}
+}
+
+// TestCompareVersionsTransitive checks the case from #459: semver and lexical
+// order used to disagree, so 10.0.0 > 9.0.0 > 2-bad > 10.0.0 formed a cycle.
+func TestCompareVersionsTransitive(t *testing.T) {
+	versions := []string{"10.0.0", "9.0.0", "2-bad", "v1.0.0", "local", "1.10.0", "0.9.0-rc1"}
+	for _, a := range versions {
+		for _, b := range versions {
+			for _, c := range versions {
+				if CompareVersions(a, b) < 0 && CompareVersions(b, c) < 0 && CompareVersions(a, c) >= 0 {
+					t.Errorf("not transitive: %q < %q < %q but CompareVersions(%q, %q) = %d",
+						a, b, c, a, c, CompareVersions(a, c))
+				}
+			}
+		}
+	}
+}
+
+func TestLatest_MixedVersionKinds(t *testing.T) {
+	// Added in every order, the result must not depend on map iteration.
+	for range 20 {
+		m := &Manifest{}
+		for _, v := range []string{"10.0.0", "9.0.0", "2-bad"} {
+			m.Add(Plugin{Name: "x/y", Version: v, BinaryPath: v})
+		}
+		if got := m.Latest("x/y"); got == nil || got.Version != "10.0.0" {
+			t.Fatalf("expected the highest semver entry, got %+v", got)
+		}
+	}
+}
+
+func TestLatest_SemverEqualKeys(t *testing.T) {
+	// 1.2 and 1.2.0 are equal as semver but are distinct manifest keys.
+	for range 20 {
+		m := &Manifest{}
+		for _, v := range []string{"1.2", "1.2.0", "v1.2.0"} {
+			m.Add(Plugin{Name: "x/y", Version: v, BinaryPath: v})
+		}
+		if got := m.Latest("x/y"); got == nil || got.Version != "v1.2.0" {
+			t.Fatalf("expected a stable pick among semver-equal versions, got %+v", got)
+		}
 	}
 }
 
@@ -388,5 +521,41 @@ func TestUpdate_MutateErrorIsNotSaved(t *testing.T) {
 	}
 	if len(m.Plugins) != 0 {
 		t.Fatalf("a failed mutate must not write; got %d entries", len(m.Plugins))
+	}
+}
+
+func TestDigestFileMatchesDigestBytes(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "bin")
+	if err := os.WriteFile(p, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := DigestFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := DigestBytes([]byte("hello")); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestDigestReader(t *testing.T) {
+	got, err := DigestReader(strings.NewReader("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := DigestBytes([]byte("hello")); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if _, err := DigestReader(iotest.ErrReader(errors.New("disk gone"))); err == nil || err.Error() != "disk gone" {
+		t.Errorf("expected the read error back, got %v", err)
+	}
+}
+
+func TestPluginSigned(t *testing.T) {
+	if (Plugin{IndexDigest: "sha256:x"}).Signed() {
+		t.Error("entry without signer identity reported signed")
+	}
+	if !(Plugin{IndexDigest: "sha256:x", SignerIdentity: "keyless:a#b"}).Signed() {
+		t.Error("verified entry reported unsigned")
 	}
 }

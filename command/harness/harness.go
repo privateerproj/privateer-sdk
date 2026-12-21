@@ -67,6 +67,12 @@ func GetInstallCmd(writerFn func() Writer) *cobra.Command {
 	return command.GetInstallCmd(writerFn) //nolint:staticcheck // intentional forwarding during migration
 }
 
+// GetUninstallCmd returns the `pvtr uninstall` command, which removes an
+// installed plugin's manifest entry and binary.
+func GetUninstallCmd(writerFn func() Writer) *cobra.Command {
+	return uninstallCmd(writerFn)
+}
+
 // GetListCmd forwards to command.GetListCmd.
 func GetListCmd(writerFn func() Writer) *cobra.Command {
 	return command.GetListCmd(writerFn) //nolint:staticcheck // intentional forwarding during migration
@@ -77,10 +83,22 @@ func SetListCmdFlags(cmd *cobra.Command) {
 	command.SetListCmdFlags(cmd) //nolint:staticcheck // intentional forwarding during migration
 }
 
+// GetSearchCmd returns the `pvtr search` command, which finds plugins
+// published on grc.store by name.
+func GetSearchCmd(writerFn func() Writer) *cobra.Command {
+	return searchCmd(writerFn)
+}
+
 // GetPublishCmd returns the `pvtr publish` command. Its implementation has
 // already been relocated into this package (see publish.go).
 func GetPublishCmd(writerFn func() Writer) *cobra.Command {
 	return publishCmd(writerFn)
+}
+
+// GetVerifyCmd returns the `pvtr verify` command, which checks installed
+// plugin binaries against the digests recorded at install.
+func GetVerifyCmd(writerFn func() Writer) *cobra.Command {
+	return verifyCmd(writerFn)
 }
 
 // GetLoginCmd returns the `pvtr login` command. Its implementation has already
@@ -95,9 +113,27 @@ func GetLogoutCmd(writerFn func() Writer) *cobra.Command {
 	return logoutCmd(writerFn)
 }
 
+// GetInfoCmd returns the `pvtr info` command, which shows a plugin's
+// grc.store record next to what is installed locally.
+func GetInfoCmd(writerFn func() Writer) *cobra.Command {
+	return infoCmd(writerFn)
+}
+
 // GetBenchmarkCmd returns the `pvtr benchmark` command.
 func GetBenchmarkCmd(writerFn func() Writer) *cobra.Command {
 	return benchmarkCmd(writerFn)
+}
+
+// GetOutdatedCmd returns the `pvtr outdated` command, which compares installed
+// plugins with the latest versions on grc.store.
+func GetOutdatedCmd(writerFn func() Writer) *cobra.Command {
+	return outdatedCmd(writerFn)
+}
+
+// GetUpdateCmd returns the `pvtr update` command, which installs the newest
+// grc.store release of installed plugins.
+func GetUpdateCmd(writerFn func() Writer) *cobra.Command {
+	return updateCmd(writerFn)
 }
 
 // GeneratePlugin forwards to command.GeneratePlugin.
@@ -115,7 +151,9 @@ func GeneratePlugin(logger hclog.Logger) (exitCode int) {
 // than a convention each caller must remember; it is a no-op when autoinstall is
 // disabled, leaving the usual "not installed" failure.
 //
-// ctx bounds the preflight's hub/registry calls. w receives install progress and
+// ctx bounds the preflight's hub/registry calls and the run: once it is done,
+// no plugin starts, running plugins are interrupted so they revert their
+// changes and stop, and the run exits Aborted. w receives install progress and
 // is flushed before plugins start. logger and getPlugins drive the run loop.
 func Run(ctx context.Context, w Writer, logger hclog.Logger, getPlugins func() []*PluginPkg) (exitCode int) {
 	// Announce on w rather than the logger: the shipped default loglevel is
@@ -129,7 +167,7 @@ func Run(ctx context.Context, w Writer, logger hclog.Logger, getPlugins func() [
 		return command.BadUsage
 	}
 	_ = w.Flush()
-	return command.Run(logger, getPlugins) //nolint:staticcheck // intentional forwarding during migration
+	return command.RunContext(ctx, logger, getPlugins) //nolint:staticcheck // intentional forwarding during migration
 }
 
 // GetPlugins forwards to command.GetPlugins.

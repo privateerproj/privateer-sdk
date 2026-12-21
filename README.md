@@ -40,16 +40,51 @@ import (
 
 See the [plugin development guide](https://privateerproj.com/developer-reference/build-a-plugin/) for detailed usage examples.
 
+Plugin binaries created with `command.NewPluginCommands` provide a `version` command. Use `version --verbose` for build details; either form returns an error if its output cannot be written.
+
+`pvtr generate-plugin` checks output paths for conflicts, including names that differ only by case, and stages the whole scaffold before publishing files. It also parses each generated Go file and fails if one is not valid Go. Rendering and staging errors leave existing scaffold files intact. If a rename fails during publication, the error lists the files already published.
+
+Without `--local-templates`, each generator invocation clones the templates into its own temporary directory and removes that checkout when it finishes.
+
+The SDK's `pvtr search` command exits 0 when a search completes, even if no plugins match. Hub, manifest, output write and output flush failures exit 3. Unreadable configuration and invalid flags exit 4. If the search itself fails, the command still attempts to flush and preserves the search error if flushing also fails.
+
+The SDK's `pvtr install` command exits 3 when installation succeeds but flushing its output fails. If installation or configuration handling fails first, the command preserves the original error and exit code (4 for an unreadable configuration), even if flushing also fails.
+
+`pvtr info` and `pvtr outdated` exit 3 if writing the report fails, or if a successful command cannot flush its output. If the command already has a result or error to return, a flush failure preserves that exit status.
+
+`pvtr list` exits 3 if the local plugin manifest cannot be read or its output cannot be written or flushed. A missing manifest counts as an empty local inventory. If the hub lookup fails, `--installable` exits 3 and `--all` warns and shows the local inventory.
+
+`pvtr update` exits 3 when its text or JSON report cannot be written or flushed. A report error retains any update error and its exit status.
+
+`pvtr uninstall` (including `--dry-run`) exits 3 when the operation succeeds but flushing its output fails. An earlier uninstall error keeps its original error and exit status. A flush failure does not undo a completed removal.
+
+`pvtr update --prune` rechecks the installed release and the versions it plans to remove after downloading the update. It keeps any old entry replaced by another install and reports an incomplete prune. If the new release was removed before pruning, the old versions stay installed.
+
+Prune errors list the old versions involved. If a binary cannot be deleted after the manifest has been saved, the old version stays unregistered and the command reports the leftover path.
+
+`results.Summarize` reports an empty result file structure as `Not Run` when it contains an explicit empty suite list. A document without a recognized result structure produces `Unknown` and a parse error. Suites whose changes could not be reverted report `Failed` in the summary.
+
 ## API Reference
 
 - **[pkg.go.dev Documentation](https://pkg.go.dev/github.com/privateerproj/privateer-sdk)** - Complete API reference
 - **[SDK Documentation](https://privateerproj.com/developer-reference/)** - Developer guide and tutorials
 
+### Examples
+
+The `config`, `pluginkit` and `shared` packages carry runnable examples in
+their `example_test.go` files. They appear on pkg.go.dev next to the API they
+show, and `go test` runs them and checks their output, so they cannot drift
+from the code. Run only the examples with:
+
+```bash
+go test ./... -run Example
+```
+
 ## Local Development
 
 ### Prerequisites
 
-- **Go 1.26.2 or later** - Required for building and testing
+- **Go 1.27.4 or later** - Required for building and testing (see [`go.mod`](go.mod))
 - **Make** - For using the Makefile build targets
 
 ### Building
@@ -79,6 +114,7 @@ make testcov
 - `make testcov` - Run tests with coverage report
 - `make tidy` - Clean up go.mod dependencies
 - `make quick` - Alias for `make build`
+- `make fuzz` - Run every fuzz target (see [docs/fuzzing.md](docs/fuzzing.md))
 
 ## Project Structure
 

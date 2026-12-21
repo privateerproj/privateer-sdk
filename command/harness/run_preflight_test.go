@@ -182,3 +182,18 @@ func TestRun_DisabledPreflightDelegatesToLoop(t *testing.T) {
 		t.Errorf("expected NoTests (%d) from an empty run, got %d", NoTests, code)
 	}
 }
+
+// Run passes its context to the plugin loop: a cancelled run starts no plugin
+// and exits Aborted. The plugin here has no binary, so starting it would fail
+// with another exit code.
+func TestRun_CancelledContextStartsNoPlugin(t *testing.T) {
+	configureRun(t, false, t.TempDir(), "", "")
+	getPlugins := func() []*PluginPkg {
+		return []*PluginPkg{{Name: "acme/tool", ServiceTarget: "svc", Installed: true, Requested: true, Path: "/nonexistent/acme-tool"}}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if code := Run(ctx, flushWriter{}, hclog.NewNullLogger(), getPlugins); code != Aborted {
+		t.Errorf("Run with a cancelled context = %d, want Aborted (%d)", code, Aborted)
+	}
+}

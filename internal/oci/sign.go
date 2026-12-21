@@ -26,6 +26,12 @@ func SignAndAttach(ctx context.Context, idx *AssembledIndex, push PushOptions, i
 	if err != nil {
 		return err
 	}
+	return AttachSignature(ctx, idx, push, sig)
+}
+
+// AttachSignature attaches a Sigstore bundle over the index digest as the
+// index's OCI referrer, in the repository push addresses.
+func AttachSignature(ctx context.Context, idx *AssembledIndex, push PushOptions, sig []byte) error {
 	repo, err := newPluginRepository(push, idx.Coordinate)
 	if err != nil {
 		return err

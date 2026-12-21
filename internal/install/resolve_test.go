@@ -2,12 +2,15 @@ package install
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/privateerproj/privateer-sdk/internal/oci"
 )
 
 // mockInstallHub serves discovery + plugin-detail. found controls whether the
@@ -82,6 +85,27 @@ func TestFromStore_FoundProceedsToPull(t *testing.T) {
 	}
 }
 
+// A hub that answers for a different plugin than the one requested stops the
+// install at resolution: nothing is pulled, so nothing is written or pinned.
+func TestFromStore_CoordinateMismatchRejected(t *testing.T) {
+	pullHit := false
+	hub := mockInstallHub(t, true, &pullHit)
+	defer hub.Close()
+	t.Setenv("PVTR_HUB_URL", hub.URL)
+
+	// The mock always answers as acme/hello.
+	err := FromStore(context.Background(), io.Discard, "acme/scanner")
+	if err == nil {
+		t.Fatal("expected an error when the hub answers for a different plugin")
+	}
+	if !strings.Contains(err.Error(), "acme/hello") || !strings.Contains(err.Error(), "acme/scanner") {
+		t.Errorf("error should name both coordinates, got: %v", err)
+	}
+	if pullHit {
+		t.Error("must not pull when the hub answered for a different plugin")
+	}
+}
+
 // A bare name (no namespace) is rejected with the coordinate-form guidance —
 // grc.store has no default namespace (the reversed Phase-B default-owner break).
 func TestFromStore_BareNameRejected(t *testing.T) {
@@ -121,8 +145,9 @@ func TestFromStore_VersionPin(t *testing.T) {
 	}
 }
 
-// The install path comes from the hub's answer, not the user's argument, so a
-// hub that answers with a reserved namespace is refused before any pull.
+// The install path comes from the hub's answer, so a hub that answers a request
+// with a reserved namespace is refused before any pull. The coordinate check
+// catches it first, since the answer no longer matches the request.
 func TestFromStore_HubReservedNamespaceRejected(t *testing.T) {
 	pullHit := false
 	mux := http.NewServeMux()
@@ -143,8 +168,8 @@ func TestFromStore_HubReservedNamespaceRejected(t *testing.T) {
 	t.Setenv("PVTR_HUB_URL", srv.URL)
 
 	err := FromStore(context.Background(), io.Discard, "acme/hello")
-	if err == nil || !strings.Contains(err.Error(), "reserved") {
-		t.Fatalf("expected a reserved-namespace error, got %v", err)
+	if !errors.Is(err, oci.ErrCoordinateMismatch) {
+		t.Fatalf("expected a coordinate-mismatch error, got %v", err)
 	}
 	if pullHit {
 		t.Error("must not pull a plugin whose hub namespace is reserved")

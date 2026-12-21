@@ -37,16 +37,22 @@ func adaptTypedSteps[S ~func(T) (gemara.Result, string, gemara.ConfidenceLevel),
 ) map[string][]gemara.AssessmentStep {
 	adapted := make(map[string][]gemara.AssessmentStep, len(steps))
 	for id, list := range steps {
-		for _, step := range list {
-			adapted[id] = append(adapted[id], gemara.NamedStep(FuncName(step), func(payload any) (gemara.Result, string, gemara.ConfidenceLevel) {
+		converted := make([]gemara.AssessmentStep, len(list))
+		for i, step := range list {
+			// Preserve nil for the same Gemara precheck as an untyped step.
+			if step == nil {
+				continue
+			}
+			converted[i] = gemara.NamedStep(FuncName(step), func(payload any) (gemara.Result, string, gemara.ConfidenceLevel) {
 				typed, ok := payload.(T)
 				if !ok {
 					var zero T
 					return gemara.Unknown, fmt.Sprintf("expected %T, got %T", zero, payload), 0
 				}
 				return step(typed)
-			}))
+			})
 		}
+		adapted[id] = converted
 	}
 	return adapted
 }
@@ -64,8 +70,7 @@ func adaptTypedSteps[S ~func(T) (gemara.Result, string, gemara.ConfidenceLevel),
 // step family that consumes a different payload.
 //
 // Pass nil for loader to inherit the shared orchestrator payload configured via AddLoader.
-// A non-nil loader overrides the orchestrator loader for this suite; identical loaders
-// across suites are deduplicated and executed only once.
+// A non-nil loader overrides the orchestrator loader and runs once for this suite.
 func AddEvaluationSuiteTyped[S ~func(T) (gemara.Result, string, gemara.ConfidenceLevel), T any](
 	v *EvaluationOrchestrator, catalogId string, loader DataLoader, steps map[string][]S,
 ) error {
@@ -77,8 +82,8 @@ func AddEvaluationSuiteTyped[S ~func(T) (gemara.Result, string, gemara.Confidenc
 // mirroring AddEvaluationSuiteForAllCatalogs.
 //
 // Pass nil for loader to inherit the shared orchestrator payload configured via AddLoader.
-// A non-nil loader overrides the orchestrator loader; identical loaders across suites are
-// deduplicated and executed only once.
+// A non-nil loader overrides the orchestrator loader and runs once for each
+// catalog's suite. To fetch data once for every catalog, use AddLoader and pass nil.
 func AddEvaluationSuiteTypedForAllCatalogs[S ~func(T) (gemara.Result, string, gemara.ConfidenceLevel), T any](
 	v *EvaluationOrchestrator, loader DataLoader, steps map[string][]S,
 ) error {

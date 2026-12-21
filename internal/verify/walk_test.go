@@ -341,6 +341,38 @@ func TestIndex_TruncatedReferrersFailsClosedDistinctly(t *testing.T) {
 	}
 }
 
+// TestIndex_TruncatedReferrersWithNoBundlesFailsClosedDistinctly proves that
+// when flooded signature referrers exceed the inspection cap and none of the
+// inspected referrers carry a bundle layer (SignatureBundles is empty while
+// SignaturesTruncated is true), verify still reports ErrSignatureInvalid
+// flagging the inspection limit instead of misclassifying the index as
+// ErrUnsigned.
+func TestIndex_TruncatedReferrersWithNoBundlesFailsClosedDistinctly(t *testing.T) {
+	vs, err := ca.NewVirtualSigstore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := buildHostIndex(t)
+	v := testVerifier(t, vs)
+
+	fetched := b.fetchedMulti(nil)
+	fetched.SignaturesTruncated = true
+
+	_, err = v.Index(context.Background(), fetched, IdentityPolicy{})
+	if !errors.Is(err, ErrSignatureInvalid) {
+		t.Fatalf("expected ErrSignatureInvalid for truncated referrers with no bundles, got %v", err)
+	}
+	if errors.Is(err, ErrUnsigned) {
+		t.Error("truncated referrers with no bundles must not be classified as unsigned")
+	}
+	if !strings.Contains(err.Error(), "inspection limit") {
+		t.Errorf("error should flag the inspection limit, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "first 0 referrers") {
+		t.Errorf("error should not claim 'first 0 referrers', got: %v", err)
+	}
+}
+
 // TestIndex_MultiBundleSecondPassesIdentity proves that when the first bundle
 // carries a valid signature for an unexpected identity (failing the policy) and
 // the second bundle carries a valid signature for the pinned identity, the second

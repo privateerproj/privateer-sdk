@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
-	"path"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/go-hclog"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/utils"
 	"github.com/spf13/viper"
 )
@@ -24,6 +26,8 @@ const defaultServiceName = "overview"
 
 var allowedOutputTypes = []string{"json", "yaml", "sarif", "gemara"}
 
+// inheritedTopLevelVarKeys are the ai_* settings. A target inherits each one it
+// does not set itself from the top level of the config.
 var inheritedTopLevelVarKeys = []string{
 	"ai_provider",
 	"ai_model",
@@ -31,6 +35,12 @@ var inheritedTopLevelVarKeys = []string{
 	"ai_base_url",
 	"ai_timeout",
 	"ai_max_tokens",
+}
+
+// AIVarKeys returns the names of the ai_* settings, which targets inherit from
+// the top level of the config. The slice is the caller's to change.
+func AIVarKeys() []string {
+	return slices.Clone(inheritedTopLevelVarKeys)
 }
 
 // Config holds the configuration for a plugin execution.
@@ -63,7 +73,7 @@ type Policy struct {
 
 // NewConfig creates a new Config instance from viper configuration.
 func NewConfig(requiredVars []string) Config {
-	var errString string
+	var errs []error
 
 	serviceName := TargetName() // the currently running target; if empty, we're probably running from core
 	svcKey := targetsKey()      // "targets" or its legacy "services" alias, whichever the config uses
@@ -74,11 +84,16 @@ func NewConfig(requiredVars []string) Config {
 	benchmark := viper.GetBool("benchmark")                                 // defaults to false
 	benchmarkPayloadOnly := viper.GetBool("benchmark-payload-only")         // defaults to false; loader only, skip steps
 
-	vars := viper.GetStringMap("vars")
+	// viper.GetStringMap returns the map viper holds, not a copy, so the vars
+	// are built in a deep copy: otherwise the target's vars and the
+	// environment's would be written into viper's top-level vars, where the
+	// next NewConfig in the process would read them, and every Config would
+	// share one map.
+	vars := cloneVars(viper.GetStringMap("vars"))
 	localVars := viper.GetStringMap(fmt.Sprintf("%s.%s.vars", svcKey, serviceName))
 	for key, value := range localVars {
 		// Overwrite or add local vars onto the global vars
-		vars[key] = value
+		vars[key] = cloneVar(value)
 	}
 	// AI settings may be declared at the top level so all services inherit them.
 	// Copy them into Vars so SDK consumers that only receive config.Config still
@@ -88,8 +103,7 @@ func NewConfig(requiredVars []string) Config {
 			continue
 		}
 		if viper.IsSet(key) {
-			value := viper.Get(key)
-			vars[key] = value
+			vars[key] = cloneVar(viper.Get(key))
 		}
 	}
 
@@ -97,24 +111,14 @@ func NewConfig(requiredVars []string) Config {
 	// values take precedence. Keys discovered from the environment are lowercased.
 	overlayEnvVars(vars, serviceName, svcKey, requiredVars)
 
-	topLoglevel := viper.GetString("loglevel")
-	loglevel := viper.GetString(fmt.Sprintf("%s.%s.loglevel", svcKey, serviceName))
-	if loglevel == "" && topLoglevel != "" {
-		loglevel = topLoglevel
-	} else if loglevel == "" {
-		loglevel = "Error"
-	}
+	loglevel := resolveLogLevel(svcKey, serviceName)
 
 	writeDir := viper.GetString("write-directory")
 	if writeDir == "" {
 		writeDir = defaultWritePath()
 	}
 
-	topInvasive := viper.GetBool("invasive") // make sure we're actually using this to block changes
-	invasive := viper.GetBool(fmt.Sprintf("%s.%s.invasive", svcKey, serviceName))
-	if !invasive && topInvasive {
-		invasive = topInvasive
-	}
+	invasive := resolveInvasive(svcKey, serviceName)
 
 	topCatalogs := viper.GetStringSlice("policy.catalogs")
 	catalogs := viper.GetStringSlice(fmt.Sprintf("%s.%s.policy.catalogs", svcKey, serviceName))
@@ -129,33 +133,43 @@ func NewConfig(requiredVars []string) Config {
 	}
 
 	if serviceName != "" && (len(applicability) == 0 || len(catalogs) == 0) {
-		errString = fmt.Sprintf("invalid policy for service %s. applicability=%v catalogs=%v",
+		msg := fmt.Sprintf("invalid policy for service %s. applicability=%v catalogs=%v",
 			serviceName, len(applicability), len(catalogs))
 		if svcKey == "targets" && viper.IsSet("services."+serviceName) {
-			errString += fmt.Sprintf("; %q is defined under the legacy services key, which is ignored because a targets key is present", serviceName)
+			msg += fmt.Sprintf("; %q is defined under the legacy services key, which is ignored because a targets key is present", serviceName)
+		} else {
+			msg += undefinedTargetHint(svcKey, serviceName)
+		}
+		errs = append(errs, errors.New(msg))
+	}
+
+	// A target's results and log go in a directory named after SafeFileName of
+	// its name, so "a/b", `a\b` and "a_b" would all share one and overwrite each
+	// other. Refuse that when files are written, rather than lose results.
+	if write && serviceName != "" {
+		if other := targetSharingDirectory(svcKey, serviceName); other != "" {
+			errs = append(errs, fmt.Errorf("target %q would write its results and log to the same directory as target %q (%q): rename one of them",
+				serviceName, other, utils.SafeFileName(serviceName)))
 		}
 	}
 
 	var missingVars []string
 	for _, key := range requiredVars {
-		if _, ok := vars[key]; !ok {
+		if _, ok := lookupVar(vars, key); !ok {
 			missingVars = append(missingVars, key)
 		}
 	}
 	if len(missingVars) > 0 {
-		errString = fmt.Sprintf("missing required variables: %v", missingVars)
+		errs = append(errs, fmt.Errorf("missing required variables: %v", missingVars))
 	}
 
 	if output == "" {
 		output = "yaml"
 	} else if ok := slices.Contains(allowedOutputTypes, output); !ok {
-		errString = "bad output type, allowed output types are json, yaml, sarif, or gemara"
+		errs = append(errs, errors.New("bad output type, allowed output types are json, yaml, sarif, or gemara"))
 	}
 
-	var err error
-	if errString != "" {
-		err = errors.New(errString)
-	}
+	err := errors.Join(errs...)
 
 	config := Config{
 		ServiceName:          serviceName,
@@ -177,7 +191,8 @@ func NewConfig(requiredVars []string) Config {
 	if serviceName == "" {
 		serviceName = defaultServiceName
 	}
-	config.SetupLogging(serviceName, output == "json")
+	// An empty ServiceName means the core binary, which logs to stderr only.
+	config.setupLogging(serviceName, output == "json", config.ServiceName == "")
 	printSanitizedVars(config.Logger, vars)
 	config.Logger.Trace("Creating a new config instance for service",
 		"serviceName", serviceName,
@@ -190,6 +205,92 @@ func NewConfig(requiredVars []string) Config {
 		"output", output,
 	)
 	return config
+}
+
+// targetSharingDirectory returns another target in the config whose name maps to
+// the same directory as name under utils.SafeFileName, or "" when none does. The
+// first in sorted order is returned, so the message is the same on every run.
+func targetSharingDirectory(svcKey, name string) string {
+	safe := utils.SafeFileName(name)
+	for _, other := range slices.Sorted(maps.Keys(viper.GetStringMap(svcKey))) {
+		if other != name && utils.SafeFileName(other) == safe {
+			return other
+		}
+	}
+	return ""
+}
+
+// pluginMagicCookieKey is the handshake env var go-plugin sets when a harness
+// (pvtr) launches a plugin subprocess (mirrors shared.GetHandshakeConfig).
+// Declared here rather than importing shared to keep go-plugin/gRPC out of
+// package config's dependency closure.
+const pluginMagicCookieKey = "PVTR_MAGIC_COOKIE_KEY"
+
+// resolveLogLevel resolves loglevel following documented precedence:
+// explicit --loglevel flag > PVTR_LOGLEVEL env var > target-level config >
+// top-level config / flag default > "Error".
+//
+// Inside a go-plugin subprocess (PVTR_MAGIC_COOKIE_KEY set), the --loglevel
+// flag is not treated as a top-tier override: older pvtr releases always
+// forward --loglevel=<default> (usually "error"), which would otherwise shadow
+// per-target loglevel in config.yml. Newer pvtr releases pass an explicit
+// --loglevel flag as PVTR_LOGLEVEL in the subprocess environment instead.
+func resolveLogLevel(svcKey, serviceName string) string {
+	if os.Getenv(pluginMagicCookieKey) == "" {
+		if lvl, ok := configload.ChangedFlagValue("loglevel"); ok {
+			if lvl = strings.TrimSpace(lvl); lvl != "" {
+				return lvl
+			}
+		}
+	}
+	if lvl := strings.TrimSpace(os.Getenv("PVTR_LOGLEVEL")); lvl != "" {
+		return lvl
+	}
+	if serviceName != "" {
+		if lvl := strings.TrimSpace(viper.GetString(fmt.Sprintf("%s.%s.loglevel", svcKey, serviceName))); lvl != "" {
+			return lvl
+		}
+	}
+	if lvl := strings.TrimSpace(viper.GetString("loglevel")); lvl != "" {
+		return lvl
+	}
+	return "Error"
+}
+
+// resolveInvasive resolves invasive following documented precedence:
+// PVTR_INVASIVE env var > target-level config > top-level config > false.
+func resolveInvasive(svcKey, serviceName string) bool {
+	if raw := strings.TrimSpace(os.Getenv("PVTR_INVASIVE")); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		return err == nil && v
+	}
+	if serviceName != "" {
+		key := fmt.Sprintf("%s.%s.invasive", svcKey, serviceName)
+		if viper.IsSet(key) {
+			return viper.GetBool(key)
+		}
+	}
+	return viper.GetBool("invasive")
+}
+
+// undefinedTargetHint explains a policy error that is really a wrong target
+// name: the config defines targets, but none is called name. Viper lowercases
+// config keys, so the match ignores case and the names are listed lowercased.
+// It returns "" when the name is defined or the config defines no targets.
+func undefinedTargetHint(svcKey, name string) string {
+	targets := viper.GetStringMap(svcKey)
+	if len(targets) == 0 {
+		return ""
+	}
+	if _, ok := targets[strings.ToLower(name)]; ok {
+		return ""
+	}
+	defined := make([]string, 0, len(targets))
+	for k := range targets {
+		defined = append(defined, k)
+	}
+	slices.Sort(defined)
+	return fmt.Sprintf("; target %q is not defined under %s (defined: %s)", name, svcKey, strings.Join(defined, ", "))
 }
 
 func printSanitizedVars(logger hclog.Logger, vars map[string]interface{}) {
@@ -323,27 +424,6 @@ func overlayEnvVars(vars map[string]interface{}, serviceName, svcKey string, req
 	}
 }
 
-func sanitizeVars(vars map[string]interface{}) map[string]interface{} {
-	sensitivePatterns := []string{"token", "auth", "password", "secret", "apikey", "api_key"}
-	sanitizedVars := make(map[string]interface{})
-	for key, value := range vars {
-		redact := false
-		lower := strings.ToLower(key)
-		for _, pattern := range sensitivePatterns {
-			if strings.Contains(lower, pattern) {
-				redact = true
-				break
-			}
-		}
-		if redact {
-			sanitizedVars[key] = "REDACTED"
-		} else {
-			sanitizedVars[key] = value
-		}
-	}
-	return sanitizedVars
-}
-
 // defaultWritePath returns the default write directory, computed once per
 // process so that every config created during a run shares the same
 // timestamped log directory.
@@ -359,18 +439,26 @@ var defaultWritePath = sync.OnceValue(func() string {
 
 // SetupLogging configures logging for the plugin with the given name and format.
 func (c *Config) SetupLogging(name string, jsonFormat bool) {
+	c.setupLogging(name, jsonFormat, name == defaultServiceName)
+}
+
+func (c *Config) setupLogging(name string, jsonFormat bool, core bool) {
 	var logFilePath string
-	logFile := name + ".log"
-	if name == defaultServiceName {
+	// The name is a target's, chosen by the user, and becomes a directory and a
+	// file name: "owner/repo" must not become two directories, nor a name with
+	// ".." leave the write directory.
+	safeName := utils.SafeFileName(name)
+	logFile := safeName + ".log"
+	if core {
 		// if this is not a plugin, do not nest within a directory
-		logFilePath = path.Join(c.WriteDirectory, logFile)
+		logFilePath = filepath.Join(c.WriteDirectory, logFile)
 	} else {
 		// otherwise, nest within a directory with the same name as the plugin
-		logFilePath = path.Join(c.WriteDirectory, name, logFile)
+		logFilePath = filepath.Join(c.WriteDirectory, safeName, logFile)
 	}
 
 	writer := io.Writer(os.Stderr)
-	if c.Write && name != defaultServiceName {
+	if c.Write && !core {
 		writer = c.setupLoggingFilesAndDirectories(logFilePath)
 	}
 
@@ -384,11 +472,9 @@ func (c *Config) SetupLogging(name string, jsonFormat bool) {
 }
 
 func (c *Config) setupLoggingFilesAndDirectories(logFilePath string) io.Writer {
-	// Create log file and directory if it doesn't exist
+	// Create log directory if it doesn't exist
 	if _, err := os.Stat(logFilePath); os.IsNotExist(err) {
-		// mkdir all directories from filepath
-		_ = os.MkdirAll(path.Dir(logFilePath), utils.DirPermissions)
-		_, _ = os.Create(logFilePath)
+		_ = os.MkdirAll(filepath.Dir(logFilePath), utils.DirPermissions)
 	}
 
 	logFileObj, err := os.OpenFile(logFilePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0640)
@@ -399,4 +485,67 @@ func (c *Config) setupLoggingFilesAndDirectories(logFilePath string) io.Writer {
 
 	writer := io.MultiWriter(logFileObj, os.Stderr)
 	return writer
+}
+
+// lookupVar finds key in vars by its exact name, then by its lower case form.
+// Viper lowercases every key it reads from a config file, so a var a plugin
+// names apiToken is stored as apitoken; without the second lookup a plugin
+// could never read a var whose name has an upper case letter, and requiring
+// one would fail although the config sets it. An exact match comes first,
+// because a var set only in the environment keeps the name the plugin
+// required.
+func lookupVar(vars map[string]interface{}, key string) (interface{}, bool) {
+	if val, ok := vars[key]; ok {
+		return val, true
+	}
+	val, ok := vars[strings.ToLower(key)]
+	return val, ok
+}
+
+// cloneVars returns a deep copy of vars, so the Config owns its vars and
+// changing them changes neither viper nor another Config.
+func cloneVars(vars map[string]interface{}) map[string]interface{} {
+	out := make(map[string]interface{}, len(vars))
+	for key, value := range vars {
+		out[key] = cloneVar(value)
+	}
+	return out
+}
+
+// cloneVar returns a deep copy of a var. Maps and slices of any type are
+// copied, recursively; every other value is returned as it is, since vars
+// read from a config file or the environment hold no pointers.
+func cloneVar(value interface{}) interface{} {
+	v := reflect.ValueOf(value)
+	switch v.Kind() {
+	case reflect.Map:
+		if v.IsNil() {
+			return value
+		}
+		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		iter := v.MapRange()
+		for iter.Next() {
+			out.SetMapIndex(iter.Key(), cloneValue(iter.Value(), v.Type().Elem()))
+		}
+		return out.Interface()
+	case reflect.Slice:
+		if v.IsNil() {
+			return value
+		}
+		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		for i := range v.Len() {
+			out.Index(i).Set(cloneValue(v.Index(i), v.Type().Elem()))
+		}
+		return out.Interface()
+	}
+	return value
+}
+
+// cloneValue deep copies one element of a map or slice and returns it as a
+// value of the container's element type.
+func cloneValue(v reflect.Value, elem reflect.Type) reflect.Value {
+	if !v.IsValid() || (v.Kind() == reflect.Interface && v.IsNil()) {
+		return reflect.Zero(elem)
+	}
+	return reflect.ValueOf(cloneVar(v.Interface())).Convert(elem)
 }

@@ -145,19 +145,22 @@ func resolveBinaryPath(distDir, artifactPath, osArch string) (string, error) {
 
 	cand1, cand2 := artifactCandidates(distDir, artifactPath)
 
-	// Candidate 1: original layout — distDir's parent + the recorded path.
-	// GoReleaser records paths like "dist/<id>_linux_amd64_v1/<bin>", so the
-	// parent of distDir is the repo root the relative path is anchored to.
-	if _, err := os.Stat(cand1); err == nil {
-		return cand1, nil
-	}
-
-	// Candidate 2: moved-dist layout — distDir + path with its first segment
-	// stripped. When the dist directory was downloaded to a different location
-	// (common CI pattern: `pvtr publish --dist ./downloaded`), the original
-	// "dist/" prefix in the recorded path must be replaced with distDir.
+	// Candidate 2 first: distDir is where the caller said the artifacts are,
+	// so a stale sibling tree must not win. GoReleaser records paths like
+	// "dist/<id>_linux_amd64_v1/<bin>", and when that directory was downloaded
+	// or renamed (common CI pattern: `pvtr publish --dist ./downloaded`) the
+	// original "dist/" prefix must be replaced with distDir. When distDir is
+	// still the original dist directory the two candidates are the same path,
+	// so this changes nothing for the original layout.
 	if _, err := os.Stat(cand2); err == nil {
 		return cand2, nil
+	}
+
+	// Candidate 1: original layout - distDir's parent + the recorded path.
+	// Only reached when distDir holds no such binary, so a dist directory
+	// renamed from its original location can still be found beside it.
+	if _, err := os.Stat(cand1); err == nil {
+		return cand1, nil
 	}
 
 	return "", fmt.Errorf(

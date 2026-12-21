@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -15,7 +14,6 @@ import (
 	"github.com/privateerproj/privateer-sdk/internal/oci"
 	"github.com/privateerproj/privateer-sdk/internal/verify"
 	"github.com/privateerproj/privateer-sdk/pluginkit"
-	"github.com/privateerproj/privateer-sdk/utils"
 	"github.com/revanite-io/grc-store-protocol/pluginspec"
 )
 
@@ -27,6 +25,9 @@ import (
 func FromStore(ctx context.Context, w io.Writer, arg string) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := EnsureConfigLoaded(); err != nil {
+		return err
 	}
 
 	namespace, pluginId, requestedVersion, err := parseCoordinate(arg)
@@ -59,6 +60,10 @@ func FromStore(ctx context.Context, w io.Writer, arg string) error {
 // The hub client is passed in (rather than created fresh) so discovery uses
 // the same authenticated client as the plugin-detail lookup above — one
 // client for both hub calls.
+type indexVerifier interface {
+	Index(ctx context.Context, fetched *oci.FetchedIndex, policy verify.IdentityPolicy) (*verify.VerifiedPlugin, error)
+}
+
 func pullVerifyInstall(ctx context.Context, w io.Writer, hub *oci.Client, detail *oci.PluginDetail, release *oci.PluginRelease) error {
 	// The install path is built from the hub's answer, so check the namespace
 	// it returned as well as the one the user typed.
@@ -71,6 +76,19 @@ func pullVerifyInstall(ctx context.Context, w io.Writer, hub *oci.Client, detail
 	if err != nil {
 		return err
 	}
+
+	verifier, err := verify.NewVerifier()
+	if err != nil {
+		return fmt.Errorf("initializing verifier: %w", err)
+	}
+	return verifyAndInstall(ctx, w, hub, detail, release, fetchedIndex, verifier)
+}
+
+func verifyAndInstall(ctx context.Context, w io.Writer, hub *oci.Client, detail *oci.PluginDetail, release *oci.PluginRelease, fetchedIndex *oci.FetchedIndex, verifier indexVerifier) error {
+	if err := checkReservedNamespace(detail.Namespace); err != nil {
+		return err
+	}
+	coordinate := detail.Coordinate()
 
 	// Cross-check the pulled index digest against the hub-recorded digest.
 	if release.IndexDigest != "" {
@@ -103,16 +121,12 @@ func pullVerifyInstall(ctx context.Context, w io.Writer, hub *oci.Client, detail
 	// (the publisher may have legitimately rotated identity and updated the hub)
 	// but still enforce the local pin — the user must explicitly uninstall to
 	// accept a new identity.
-	pin, warn := pinnedIdentityFor(m.Find(coordinate), detail.SignerIdentity)
+	pin, warn := pinnedIdentityFor(pinEntry(m, coordinate), detail.SignerIdentity)
 	if warn != "" {
 		_, _ = fmt.Fprintf(w, "Warning: %s\n", warn)
 	}
 	policy := verify.IdentityPolicy{PinnedIdentity: pin}
 
-	verifier, err := verify.NewVerifier()
-	if err != nil {
-		return fmt.Errorf("initializing verifier: %w", err)
-	}
 	verified, err := verifier.Index(ctx, fetchedIndex, policy)
 	if err != nil {
 		// Fail closed: surface the coordinate, never degrade to an unverified
@@ -142,48 +156,57 @@ func pullVerifyInstall(ctx context.Context, w io.Writer, hub *oci.Client, detail
 		return fmt.Errorf("invalid plugin version %q from verified config", verified.Version)
 	}
 
-	relPath := filepath.Join(coordinate, verified.Version, binaryName)
-	dest := filepath.Join(destDir, relPath)
-	if !strings.HasPrefix(filepath.Clean(dest)+string(filepath.Separator), filepath.Clean(destDir)+string(filepath.Separator)) {
-		return fmt.Errorf("resolved install path %q escapes binaries directory %q", dest, destDir)
+	relPath, err := pathInBinariesDir(destDir, filepath.Join(coordinate, verified.Version, binaryName))
+	if err != nil {
+		return fmt.Errorf("resolved install path: %w", err)
 	}
-	if err := writeVerifiedBinary(destDir, relPath, verified.Binary); err != nil {
-		return fmt.Errorf("writing plugin binary: %w", err)
-	}
-
-	// Record provenance for update/re-verify + TOFU (pin on first install).
-	// Route the write through manifest.Update so it re-reads under a lock before
-	// adding: concurrent installs of other plugins (autoinstall / `install
-	// --from-config`) can't clobber this entry.
-	if err := manifest.Update(destDir, func(m *manifest.Manifest) error {
-		m.Add(manifest.Plugin{
-			Name:           coordinate,
-			Version:        verified.Version,
-			BinaryPath:     relPath,
-			Coordinate:     coordinate,
-			IndexDigest:    verified.IndexDigest,
-			SignerIdentity: verified.SignerIdentity,
-		})
-		return nil
-	}); err != nil {
-		return fmt.Errorf("saving plugin manifest: %w", err)
-	}
-
-	_, _ = fmt.Fprintf(w, "Successfully installed %s:%s (signed by %s)\n", coordinate, verified.Version, verified.SignerIdentity)
 
 	// The signed config says which catalogs the plugin evaluates; cache them so
 	// `pvtr run` can load them offline. Nothing here executes the binary. The
 	// plugin's verifier is reused, so the trust root is parsed once.
-	unpublished, err := catalog.Install(ctx, w, catalog.NewFetcher(w, hub, verifier), destDir, catalogCoordinates(w, verified.Evaluates))
+	catVerifier, _ := verifier.(*verify.Verifier)
+	installCatalogs := func() ([]error, error) {
+		return catalog.Install(ctx, w, catalog.NewFetcher(w, hub, catVerifier), destDir, catalogCoordinates(w, verified.Evaluates))
+	}
+	return commitVerifiedInstall(ctx, w, destDir, coordinate, relPath, verified, installCatalogs)
+}
+
+// commitVerifiedInstall caches the plugin's catalogs, then writes the verified
+// binary and its manifest entry. Catalogs go first so a failed catalog install
+// leaves no manifest entry: otherwise `install --from-config` and autoinstall,
+// which skip anything already in the manifest, would never retry it.
+func commitVerifiedInstall(ctx context.Context, w io.Writer, destDir, coordinate, relPath string, verified *verify.VerifiedPlugin, installCatalogs func() ([]error, error)) error {
+	unpublished, err := installCatalogs()
 	if err != nil {
 		return fmt.Errorf("installing catalogs for %s:%s: %w", coordinate, verified.Version, err)
 	}
+
+	if err := installStoreBinary(ctx, destDir, verifiedEntry(coordinate, relPath, verified), verified.Binary); err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprintf(w, "Successfully installed %s:%s (signed by %s)\n", coordinate, verified.Version, verified.SignerIdentity)
+
 	// An older plugin's evaluates can name a catalog it embeds itself and never
 	// published, so a missing one is reported, not fatal.
 	for _, e := range unpublished {
-		_, _ = fmt.Fprintf(w, "Warning: %v; skipping (the plugin must carry its own copy)\n", e)
+		_, _ = fmt.Fprintf(w, "Note: %v; not cached. This is fine if the plugin bundles its own copy; otherwise pvtr run will fail\n", e)
 	}
 	return nil
+}
+
+// verifiedEntry builds the manifest entry for a verified install. BinaryDigest
+// is the hash of the exact bytes written, which `pvtr run` re-checks before exec.
+func verifiedEntry(coordinate, relPath string, verified *verify.VerifiedPlugin) manifest.Plugin {
+	return manifest.Plugin{
+		Name:           coordinate,
+		Version:        verified.Version,
+		BinaryPath:     relPath,
+		Coordinate:     coordinate,
+		IndexDigest:    verified.IndexDigest,
+		SignerIdentity: verified.SignerIdentity,
+		BinaryDigest:   manifest.DigestBytes(verified.Binary),
+	}
 }
 
 // catalogCoordinates turns the signed evaluates linkage into catalog
@@ -220,47 +243,30 @@ func fetchIndex(ctx context.Context, w io.Writer, hub *oci.Client, release *oci.
 	return
 }
 
-// pinnedIdentityFor determines the effective PinnedIdentity to enforce and
-// any warning to surface, applying the three-tier precedence:
-//
-//  1. Local manifest pin (non-empty existing.SignerIdentity) — always wins.
-//  2. Hub-declared signer identity (hubIdentity) — used on first install.
-//  3. Open TOFU (empty) — only when both are absent.
-//
-// When a local pin and hubIdentity are both non-empty and differ, a warning
-// message is returned so the caller can inform the user; the local pin is
-// still enforced.
-func pinnedIdentityFor(existing *manifest.Plugin, hubIdentity string) (pin string, warn string) {
-	if existing != nil && existing.SignerIdentity != "" {
-		localPin := existing.SignerIdentity
-		if hubIdentity != "" && hubIdentity != localPin {
-			warn = fmt.Sprintf(
-				"local signer pin %q differs from hub-declared identity %q — "+
-					"enforcing local pin; uninstall first to accept the new identity",
-				localPin, hubIdentity,
-			)
-		}
-		return localPin, warn
+// pinEntry returns the manifest entry whose signer identity install enforces
+// for coordinate: the newest installed entry from that grc.store coordinate, or
+// nil when none is installed. Same-name entries from other sources (e.g.
+// GitHub Releases, which carry an empty Coordinate) are excluded so a newer
+// unpinned install from another source cannot clear the grc.store pin. info
+// reads the pin through it too, so the two cannot disagree.
+func pinEntry(m *manifest.Manifest, coordinate string) *manifest.Plugin {
+	if m == nil {
+		return nil
 	}
-	// No local pin: seed from hub identity (may be empty → open TOFU).
-	return hubIdentity, ""
+	entries := m.FromCoordinate(coordinate)
+	if len(entries) == 0 {
+		return nil
+	}
+	latest := entries[len(entries)-1]
+	return &latest
 }
 
-// writeVerifiedBinary writes the verified bytes to {destDir}/{relPath}, +x,
-// atomically (temp + rename) so a crash mid-write can't leave a partial binary
-// that go-plugin would try to exec. relPath may contain subdirectories (the
-// per-plugin, per-version layout), so the full parent chain is created. The
-// atomic write itself is delegated to utils.WriteFileAtomic.
-//
-// A binary overwrite check is no longer needed here: each (plugin, version)
-// install lands at its own coordinate/version/entrypoint path, so distinct
-// plugins and versions can never resolve to the same file, and the run-time
-// resolver picks the binary by name+version from the manifest rather than by a
-// globally-unique filename.
-func writeVerifiedBinary(destDir, relPath string, data []byte) error {
-	dest := filepath.Join(destDir, relPath)
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return fmt.Errorf("creating binaries dir: %w", err)
+// pinnedIdentityFor determines the effective PinnedIdentity to enforce and
+// any warning to surface, delegating to verify.PinnedIdentityFor.
+func pinnedIdentityFor(existing *manifest.Plugin, hubIdentity string) (pin string, warn string) {
+	var localPin string
+	if existing != nil {
+		localPin = existing.SignerIdentity
 	}
-	return utils.WriteFileAtomic(dest, data, 0o755)
+	return verify.PinnedIdentityFor(localPin, hubIdentity, "uninstall first to accept the new identity")
 }

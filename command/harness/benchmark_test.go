@@ -2,12 +2,20 @@ package harness
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/go-hclog"
+	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
+
+	"github.com/privateerproj/privateer-sdk/command"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/pluginkit"
 )
 
@@ -15,6 +23,59 @@ import (
 type benchBufWriter struct{ bytes.Buffer }
 
 func (b *benchBufWriter) Flush() error { return nil }
+
+type benchErrorWriter struct {
+	writeErr error
+	flushErr error
+}
+
+func (w *benchErrorWriter) Write(p []byte) (int, error) {
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
+	return len(p), nil
+}
+
+func (w *benchErrorWriter) Flush() error { return w.flushErr }
+
+func TestBenchmarkOutputErrors(t *testing.T) {
+	report := &pluginkit.BenchmarkReport{PluginName: "demo", ServiceName: "test"}
+	writeErr := errors.New("write failed")
+	flushErr := errors.New("flush failed")
+
+	t.Run("text write", func(t *testing.T) {
+		w := &benchErrorWriter{writeErr: writeErr}
+		err := writeBenchmarkOutput(&cobra.Command{}, func() Writer { return w }, report, TestPass, t.TempDir(), false)
+		if !errors.Is(err, writeErr) {
+			t.Errorf("expected write error, got %v", err)
+		}
+	})
+
+	t.Run("text flush", func(t *testing.T) {
+		w := &benchErrorWriter{flushErr: flushErr}
+		err := writeBenchmarkOutput(&cobra.Command{}, func() Writer { return w }, report, TestPass, t.TempDir(), false)
+		if !errors.Is(err, flushErr) {
+			t.Errorf("expected flush error, got %v", err)
+		}
+	})
+
+	t.Run("text write and flush", func(t *testing.T) {
+		w := &benchErrorWriter{writeErr: writeErr, flushErr: flushErr}
+		err := writeBenchmarkOutput(&cobra.Command{}, func() Writer { return w }, report, TestPass, t.TempDir(), false)
+		if !errors.Is(err, writeErr) || !errors.Is(err, flushErr) {
+			t.Errorf("expected both output errors, got %v", err)
+		}
+	})
+
+	t.Run("json write", func(t *testing.T) {
+		cmd := &cobra.Command{}
+		cmd.SetOut(&benchErrorWriter{writeErr: writeErr})
+		err := writeBenchmarkOutput(cmd, func() Writer { t.Fatal("unexpected text writer request"); return nil }, report, TestPass, t.TempDir(), true)
+		if !errors.Is(err, writeErr) {
+			t.Errorf("expected JSON write error, got %v", err)
+		}
+	})
+}
 
 func TestGetBenchmarkCmd_Shape(t *testing.T) {
 	cmd := GetBenchmarkCmd(func() Writer { return &benchBufWriter{} })
@@ -181,7 +242,9 @@ func TestRenderBenchmark(t *testing.T) {
 	}
 
 	w := &benchBufWriter{}
-	renderBenchmark(w, report, 0, "/tmp/out")
+	if err := renderBenchmark(w, report, 0, "/tmp/out"); err != nil {
+		t.Fatalf("render benchmark: %v", err)
+	}
 	out := w.String()
 
 	for _, want := range []string{
@@ -225,7 +288,7 @@ func TestRunBenchmark_ClearsStaleReport(t *testing.T) {
 	}
 
 	// The binary does not exist, so this run produces no report of its own.
-	report, _, err := runBenchmark(filepath.Join(writeDir, "no-such-plugin"), service, writeDir, false)
+	report, _, err := runBenchmark(context.Background(), filepath.Join(writeDir, "no-such-plugin"), service, writeDir, false, os.Stdout)
 	if err == nil {
 		t.Fatalf("expected an error for a failed run, got report %+v", report)
 	}
@@ -263,4 +326,169 @@ func TestBenchmarkRunError(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The benchmark judges a plugin's Start result the way pvtr run does: an
+// unknown code, or TestPass with an error, fails the benchmark even when the
+// plugin wrote a report.
+func TestSettleBenchmarkStart(t *testing.T) {
+	boom := errors.New("boom")
+	for _, tc := range []struct {
+		name     string
+		code     int
+		err      error
+		wantCode int
+		wantLog  string
+	}{
+		{"passing run", TestPass, nil, TestPass, ""},
+		{"failed controls", TestFail, nil, TestFail, ""},
+		{"unknown code", 42, nil, InternalError, "unknown exit code 42"},
+		{"pass with error", TestPass, boom, InternalError, "plugin run returned an error: boom"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := hclog.New(&hclog.LoggerOptions{Output: &buf, Level: hclog.Error})
+			got := settleBenchmarkStart(logger, tc.code, tc.err)
+			if got != tc.wantCode {
+				t.Errorf("code = %d, want %d", got, tc.wantCode)
+			}
+			if failed := benchmarkRunError(got) != nil; failed != (tc.wantCode == InternalError) {
+				t.Errorf("benchmarkRunError(%d) failed = %v", got, failed)
+			}
+			if tc.wantLog == "" && buf.Len() > 0 {
+				t.Errorf("unexpected log: %s", buf.String())
+			}
+			if !strings.Contains(buf.String(), tc.wantLog) {
+				t.Errorf("log %q does not contain %q", buf.String(), tc.wantLog)
+			}
+		})
+	}
+}
+
+// With require-signed-plugins on, benchmark refuses a binary that is not
+// installed in plugins.json before it ever execs it.
+func TestBenchmarkCmd_RequireSignedRefusesUninstalledBinary(t *testing.T) {
+	dir := t.TempDir()
+	viper.Set("binaries-path", dir)
+	viper.Set("require-signed-plugins", true)
+	t.Cleanup(viper.Reset)
+
+	marker := filepath.Join(dir, "ran")
+	bin := filepath.Join(t.TempDir(), "fresh-build")
+	script := "#!/bin/sh\ntouch " + marker + "\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := GetBenchmarkCmd(func() Writer { return &benchBufWriter{} })
+	cmd.SetArgs([]string{bin, "--target", "tgt1"})
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+	err := cmd.Execute()
+	if !errors.Is(err, command.ErrPluginVerification) {
+		t.Fatalf("expected verification refusal, got: %v", err)
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Error("benchmark executed the binary despite the refusal")
+	}
+}
+
+// A config that failed to load leaves require-signed-plugins reading false, so
+// benchmark must refuse it instead of exec'ing a binary the policy would block.
+func TestBenchmarkCmd_RefusesAConfigThatDidNotLoad(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	t.Cleanup(func() { configload.Record(nil) })
+	viper.Set("binaries-path", t.TempDir())
+	loadErr := errors.New("parse error")
+	configload.Record(loadErr)
+
+	marker := filepath.Join(t.TempDir(), "ran")
+	bin := filepath.Join(t.TempDir(), "fresh-build")
+	script := "#!/bin/sh\ntouch " + marker + "\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := GetBenchmarkCmd(func() Writer { return &benchBufWriter{} })
+	cmd.SetArgs([]string{bin, "--target", "tgt1"})
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+	err := cmd.Execute()
+	if !errors.Is(err, loadErr) {
+		t.Fatalf("expected the config load error, got: %v", err)
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Error("benchmark executed the binary despite the unreadable config")
+	}
+}
+
+func TestBenchmarkPluginCmd_LogLevelForwarding(t *testing.T) {
+	t.Run("omits --loglevel arg and env override when not explicitly set", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(func() {
+			viper.Reset()
+			configload.BindBaseFlags(nil)
+		})
+		t.Setenv("PVTR_LOGLEVEL", "")
+		root := &cobra.Command{Use: "pvtr"}
+		command.SetBase(root)
+		if err := root.PersistentFlags().Parse(nil); err != nil {
+			t.Fatal(err)
+		}
+		cmd := benchmarkPluginCmd("/bin/true", "svc", "/tmp/out", false)
+		for _, a := range cmd.Args {
+			if strings.HasPrefix(a, "--loglevel=") {
+				t.Errorf("expected no --loglevel arg, got %q", a)
+			}
+		}
+		if slices.Contains(cmd.Env, "PVTR_LOGLEVEL=error") {
+			t.Errorf("expected no default PVTR_LOGLEVEL override in env %v", cmd.Env)
+		}
+	})
+
+	t.Run("forwards trimmed explicit --loglevel via PVTR_LOGLEVEL", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(func() {
+			viper.Reset()
+			configload.BindBaseFlags(nil)
+		})
+		t.Setenv("PVTR_LOGLEVEL", "trace")
+		root := &cobra.Command{Use: "pvtr"}
+		command.SetBase(root)
+		if err := root.PersistentFlags().Parse([]string{"--loglevel", " debug "}); err != nil {
+			t.Fatal(err)
+		}
+		cmd := benchmarkPluginCmd("/bin/true", "svc", "/tmp/out", false)
+		for _, a := range cmd.Args {
+			if strings.HasPrefix(a, "--loglevel=") {
+				t.Errorf("expected no --loglevel CLI arg, got %q", a)
+			}
+		}
+		var got string
+		for _, kv := range cmd.Env {
+			if val, ok := strings.CutPrefix(kv, "PVTR_LOGLEVEL="); ok {
+				got = val
+			}
+		}
+		if got != "debug" {
+			t.Errorf("expected last PVTR_LOGLEVEL=debug in env, got %q", got)
+		}
+	})
+
+	t.Run("benchmark client skips host env re-append", func(t *testing.T) {
+		cmd := benchmarkPluginCmd("/bin/true", "svc", "/tmp/out", false)
+		cfg := benchmarkClientConfig(cmd, hclog.NewNullLogger(), os.Stdout)
+		if !cfg.SkipHostEnv {
+			t.Error("expected SkipHostEnv=true so go-plugin does not re-append os.Environ() over PVTR_* overrides")
+		}
+	})
+
+	t.Run("benchmark client can be stopped with CleanupClients", func(t *testing.T) {
+		cmd := benchmarkPluginCmd("/bin/true", "svc", "/tmp/out", false)
+		cfg := benchmarkClientConfig(cmd, hclog.NewNullLogger(), os.Stdout)
+		if !cfg.Managed {
+			t.Error("expected Managed=true so an interrupted harness can kill the plugin with hcplugin.CleanupClients")
+		}
+	})
 }

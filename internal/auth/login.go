@@ -42,7 +42,14 @@ func Login(ctx context.Context, issuer, clientID string, promptOut io.Writer) (s
 	if target == "" {
 		target = da.VerificationURI
 	}
-	_, _ = fmt.Fprintf(promptOut, "To authorize pvtr, open:\n  %s\nand enter code: %s\n\nWaiting for authorization...\n", target, da.UserCode)
+	if _, err := fmt.Fprintf(promptOut, "To authorize pvtr, open:\n  %s\nand enter code: %s\n\nWaiting for authorization...\n", target, da.UserCode); err != nil {
+		return "", fmt.Errorf("writing login prompt: %w", err)
+	}
+	if flusher, ok := promptOut.(interface{ Flush() error }); ok {
+		if err := flusher.Flush(); err != nil {
+			return "", fmt.Errorf("flushing login prompt: %w", err)
+		}
+	}
 
 	creds, err := clientauth.PollForToken(ctx, meta, clientID, da)
 	if err != nil {
@@ -75,6 +82,21 @@ func Logout(issuer string) error {
 		return err
 	}
 	return store.Delete(issuer)
+}
+
+// LogoutAll forgets the stored credentials for every issuer by removing pvtr's
+// credential file, and returns its path. A missing file is not an error. It
+// backs `pvtr logout --all`, which needs no hub, so the tokens can be dropped
+// while the hub is unreachable or advertises no issuer.
+func LogoutAll() (string, error) {
+	store, err := clientauth.NewDefaultStore(pvtrApp)
+	if err != nil {
+		return "", err
+	}
+	if err := os.Remove(store.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return store.Path, fmt.Errorf("removing credential store %s: %w", store.Path, err)
+	}
+	return store.Path, nil
 }
 
 // BearerToken resolves an OIDC bearer to authenticate registry/hub writes.

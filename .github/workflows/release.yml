@@ -2,9 +2,15 @@
 name: "Release"
 on:
   workflow_dispatch:
-  pull_request_target:
-    types: [closed]
+  # A push to main is the merge of a pull request. The reusable workflow finds
+  # that pull request and checks its release label. pull_request_target is
+  # deprecated upstream (ospo-reusable-workflows v2.4.0).
+  push:
     branches: [main]
+# Releases run one at a time and are never cancelled mid-run.
+concurrency:
+  group: release
+  cancel-in-progress: false
 permissions: {}
 jobs:
   release:
@@ -15,10 +21,41 @@ jobs:
       attestations: write   # release_goreleaser, release_image: build provenance
       packages: write       # release_image: push container image (gated, but validated)
       discussions: write    # release_discussion: announcement (gated, defensive)
-    uses: github-community-projects/ospo-reusable-workflows/.github/workflows/release.yaml@ee8277bd76ef808b3a6e0bdd1f5a46a520a12c5d # v2.3.1
+    uses: github-community-projects/ospo-reusable-workflows/.github/workflows/release.yaml@258c09cb8682238ff4a54424c24d4e8ef734ff8e # v2.4.0
     with:
       publish: true
       release-config-name: release-drafter.yml
       release-only-with-label: true
     secrets:
       github-token: ${{ secrets.GITHUB_TOKEN }}
+
+  dispatch:
+    name: "Notify Downstream Repos"
+    needs: [release]
+    if: needs.release.outputs.full-tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # Federate via octo-sts for plugin-example dispatch
+    steps:
+      - name: Harden the runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Get token for plugin-example
+        uses: octo-sts/action@f603d3be9d8dd9871a265776e625a27b00effe05 # v1.1.1
+        id: octo-sts
+        with:
+          scope: privateerproj/plugin-example
+          identity: privateer-sdk
+
+      - name: Dispatch sdk-release to plugin-example
+        env:
+          GH_TOKEN: ${{ steps.octo-sts.outputs.token }}
+          VERSION: ${{ needs.release.outputs.full-tag }}
+        run: |
+          echo "Dispatching sdk-release ($VERSION) to privateerproj/plugin-example..."
+          gh api repos/privateerproj/plugin-example/dispatches \
+            --silent \
+            -f event_type="sdk-release" \
+            -f 'client_payload[version]'="$VERSION"

@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -15,6 +14,8 @@ import (
 	"github.com/gemaraproj/go-gemara"
 	"github.com/gemaraproj/go-gemara/gemaraconv"
 	"github.com/goccy/go-yaml"
+	"github.com/privateerproj/privateer-sdk/ai"
+	"github.com/privateerproj/privateer-sdk/ai/provider"
 	"github.com/privateerproj/privateer-sdk/config"
 	"github.com/privateerproj/privateer-sdk/utils"
 )
@@ -63,8 +64,17 @@ type EvaluationOrchestrator struct {
 	requiredVars       []string
 	config             *config.Config
 	loader             DataLoader
+	changeManager      *ChangeManager
 	targetBuilder      TargetBuilder
 	benchmark          *BenchmarkReport
+	// suitePayloads holds what each suite loader returned in this run's
+	// loadPayload, one entry per loader run, for the benchmark's API call count.
+	suitePayloads []any
+	// sarifConverter replaces SARIF conversion in tests. We can't force a
+	// failure that reaches the conversion error branch in WriteResults except
+	// by mocking the function, so tests replace it with a broken one. Nil uses
+	// gemaraconv.
+	sarifConverter func(gemara.EvaluationLog, *gemara.ControlCatalog) ([]byte, error)
 }
 
 // DataLoader is a function type for loading plugin data from configuration.
@@ -85,6 +95,19 @@ type TargetBuilder func(*config.Config) gemara.Resource
 // this shared payload.
 func (v *EvaluationOrchestrator) AddLoader(loader DataLoader) {
 	v.loader = loader
+}
+
+// AddChangeManager registers the changes this plugin's steps may apply to the
+// target. Mobilize attaches it to every suite it runs, and only when the run
+// sets invasive: otherwise Apply refuses every change, even after the
+// deprecated ChangeManager.Allow. Changes applied during a suite are reverted
+// when the suite ends, and a failed revert marks the suite corrupted. Steps
+// reach the change manager through the plugin's own reference.
+func (v *EvaluationOrchestrator) AddChangeManager(cm *ChangeManager) {
+	if cm != nil {
+		cm.registered = true
+	}
+	v.changeManager = cm
 }
 
 // AddTargetBuilder sets the function that identifies the evaluated resource
@@ -217,9 +240,10 @@ func (v *EvaluationOrchestrator) loadDeclaredCatalogs() error {
 //
 // The loader parameter specifies a data loader for this suite. Pass nil to inherit
 // the shared orchestrator payload configured via AddLoader. If a non-nil loader is
-// provided, it overrides the orchestrator loader for this suite. If multiple suites
-// provide the same non-nil loader (or if it matches AddLoader), the loader is only
-// executed once during mobilization and its resulting payload is reused across matching suites.
+// provided, it overrides the orchestrator loader for this suite and runs once for
+// this suite during mobilization, even if other suites or AddLoader use the same
+// loader. To fetch data once for several catalogs, register the loader with
+// AddLoader and pass nil here, or wrap the loader in a sync.Once.
 //
 // Steps registered this way are named by symbol lookup at report time, which
 // only resolves while the step is a plain function value. Plugins that adapt
@@ -255,8 +279,8 @@ func (v *EvaluationOrchestrator) AddEvaluationSuite(catalogId string, loader Dat
 // have them automatically applied to all catalog versions.
 //
 // Pass nil for loader to inherit the shared orchestrator payload configured via AddLoader.
-// A non-nil loader overrides the orchestrator loader, identical loaders across suites are
-// deduplicated and executed only once.
+// A non-nil loader overrides the orchestrator loader and runs once for each
+// catalog's suite. To fetch data once for every catalog, use AddLoader and pass nil.
 func (v *EvaluationOrchestrator) AddEvaluationSuiteForAllCatalogs(loader DataLoader, steps map[string][]gemara.AssessmentStep) error {
 	ids := v.allCatalogIDs()
 	if len(ids) == 0 {
@@ -328,63 +352,143 @@ func (v *EvaluationOrchestrator) resolveImports(suite *EvaluationSuite) {
 	if suite.source == nil {
 		return
 	}
-	imported, unmatched := getImportedControls(suite.source, v.referenceCatalogs)
-	if len(unmatched) > 0 {
-		v.config.Logger.Warn("catalog imports reference no loaded catalog; those controls will not be evaluated", "catalog", suite.CatalogId, "unmatched", unmatched)
+	imported := getImportedControls(suite.source, v.referenceCatalogs)
+	// Logged at error level: the default level is error, and a run that skips
+	// imported controls otherwise looks complete to the user.
+	if len(imported.dropped) > 0 {
+		v.config.Logger.Error("catalog imports controls that will not be evaluated", "catalog", suite.CatalogId, "controls", imported.dropped, "unmatched_catalogs", imported.unmatched)
+	}
+	if len(imported.shadowed) > 0 {
+		v.config.Logger.Warn("catalog imports control ids it also defines; its own controls are evaluated", "catalog", suite.CatalogId, "controls", imported.shadowed)
+	}
+	if len(imported.duplicates) > 0 {
+		v.config.Logger.Warn("catalog imports the same control id more than once; the first copy is evaluated", "catalog", suite.CatalogId, "controls", imported.duplicates)
 	}
 	suite.catalog = suite.source
-	if len(imported) > 0 {
+	suite.importedFrom, suite.importedCatalogs = imported.from, imported.catalogs
+	if len(imported.controls) > 0 {
 		combined := *suite.source
-		combined.Controls = append(append([]gemara.Control{}, suite.source.Controls...), imported...)
+		combined.Controls = append(append([]gemara.Control{}, suite.source.Controls...), imported.controls...)
 		suite.catalog = &combined
 	}
 }
 
-// getImportedControls returns controls from imported catalogs that are listed
-// in the primary catalog's imports, plus the reference ids that matched no
-// loaded catalog. An import names a catalog by its metadata id; embedded
-// catalogs are keyed by that id, declared ones by their coordinate, so a
-// declared catalog is found by scanning values. Two declared versions of the
-// same catalog share a metadata id and cannot be told apart, so that import
-// counts as unmatched rather than silently picking one.
-func getImportedControls(catalog *gemara.ControlCatalog, referenceCatalogs map[string]*gemara.ControlCatalog) (result []gemara.Control, unmatched []string) {
+// importedCatalog is a catalog a suite imports controls from, with the
+// referenceCatalogs key it was found under. For a declared grc.store catalog
+// that key is the coordinate, which carries the version when the catalog's
+// metadata does not.
+type importedCatalog struct {
+	key     string
+	catalog *gemara.ControlCatalog
+}
+
+// importedControls is what a catalog's imports resolve to.
+type importedControls struct {
+	controls   []gemara.Control           // imported controls, in import order
+	from       map[string]string          // control id -> reference id of the catalog it came from
+	catalogs   map[string]importedCatalog // reference id -> that catalog
+	unmatched  []string                   // import reference ids that matched no loaded catalog
+	dropped    []string                   // imported control ids that will not be evaluated
+	shadowed   []string                   // imported ids the importing catalog also defines; its own control is kept
+	duplicates []string                   // ids imported more than once; the first copy is kept
+}
+
+// getImportedControls resolves the controls a catalog imports, and records
+// for each one the catalog it came from, in one pass so the two cannot
+// disagree. An import names a catalog by its metadata id; embedded catalogs
+// are keyed by that id, declared ones by their coordinate, so a declared
+// catalog is found by scanning values. Two declared versions of the same
+// catalog share a metadata id and cannot be told apart, so that import counts
+// as unmatched rather than silently picking one. A control id appears in the
+// evaluation at most once: the importing catalog's own control wins over an
+// imported one, and the first import wins over later ones.
+func getImportedControls(catalog *gemara.ControlCatalog, referenceCatalogs map[string]*gemara.ControlCatalog) (result importedControls) {
 	if len(catalog.Imports) == 0 {
-		return nil, nil
+		return result
 	}
+	own := make(map[string]bool, len(catalog.Controls))
+	for _, c := range catalog.Controls {
+		own[c.Id] = true
+	}
+	result.from = make(map[string]string)
+	result.catalogs = make(map[string]importedCatalog)
 	for _, importEntry := range catalog.Imports {
-		refCatalog := findReferenceCatalog(referenceCatalogs, importEntry.ReferenceId)
+		key, refCatalog := findReferenceCatalog(referenceCatalogs, importEntry.ReferenceId)
 		if refCatalog == nil {
-			unmatched = append(unmatched, importEntry.ReferenceId)
+			result.unmatched = append(result.unmatched, importEntry.ReferenceId)
+			for _, mapping := range importEntry.Entries {
+				result.dropped = append(result.dropped, mapping.ReferenceId)
+			}
 			continue
 		}
 		for _, mapping := range importEntry.Entries {
+			if !slices.ContainsFunc(refCatalog.Controls, func(c gemara.Control) bool { return c.Id == mapping.ReferenceId }) {
+				result.dropped = append(result.dropped, mapping.ReferenceId)
+				continue
+			}
 			for i := range refCatalog.Controls {
 				c := refCatalog.Controls[i]
-				if c.Id == mapping.ReferenceId {
-					result = append(result, c)
-					break
+				if c.Id != mapping.ReferenceId {
+					continue
 				}
+				switch {
+				case own[c.Id]:
+					result.shadowed = append(result.shadowed, c.Id)
+				case result.from[c.Id] != "":
+					result.duplicates = append(result.duplicates, c.Id)
+				default:
+					result.controls = append(result.controls, c)
+					result.from[c.Id] = importEntry.ReferenceId
+					result.catalogs[importEntry.ReferenceId] = importedCatalog{key: key, catalog: refCatalog}
+				}
+				break
 			}
 		}
 	}
-	return result, unmatched
+	return result
 }
 
-func findReferenceCatalog(referenceCatalogs map[string]*gemara.ControlCatalog, id string) *gemara.ControlCatalog {
+// findReferenceCatalog returns the catalog an import names, and the
+// referenceCatalogs key it is stored under.
+func findReferenceCatalog(referenceCatalogs map[string]*gemara.ControlCatalog, id string) (string, *gemara.ControlCatalog) {
 	if c, ok := referenceCatalogs[id]; ok {
-		return c
+		return id, c
 	}
-	var found *gemara.ControlCatalog
-	for _, c := range referenceCatalogs {
+	var (
+		foundKey string
+		found    *gemara.ControlCatalog
+	)
+	for key, c := range referenceCatalogs {
 		if c.Metadata.Id != id {
 			continue
 		}
 		if found != nil {
-			return nil // ambiguous
+			return "", nil // ambiguous
 		}
-		found = c
+		foundKey, found = key, c
 	}
-	return found
+	return foundKey, found
+}
+
+// preflightAI refuses a bad AI configuration before any evidence is collected:
+// found inside a step, it would only read as "needs review", the same as AI that
+// was never configured. It sends nothing.
+//
+// What it cannot refuse but the operator should know about is logged at error
+// level, because that is the default log level and a warning would not show.
+func (v *EvaluationOrchestrator) preflightAI() error {
+	if err := ai.CheckConfig(*v.config); err != nil {
+		return BAD_CONFIG(err, "mob11")
+	}
+	// CheckConfig has already returned any error this can.
+	aiConfig, on, _ := provider.ConfigFromSDKConfig(*v.config)
+	if on && aiConfig.APIKey == "" {
+		v.config.Logger.Error("AI is on without ai_api_key, so requests to ai_base_url carry no credential")
+	}
+	if ignored := provider.IgnoredSettings(*v.config); len(ignored) > 0 {
+		v.config.Logger.Error("AI is off because ai_provider is not set; these settings are ignored", "settings", ignored)
+	}
+	return nil
 }
 
 // Mobilize initializes the orchestrator and executes all evaluation suites.
@@ -395,8 +499,12 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 		return BAD_CONFIG(v.config.Error, "mob10")
 	}
 
+	if err := v.preflightAI(); err != nil {
+		return err
+	}
+
 	if len(v.config.Policy.ControlCatalogs) == 0 {
-		return BAD_CONFIG(v.config.Error, "mob20")
+		return BAD_CONFIG(errors.New("no control catalogs configured"), "mob20")
 	}
 
 	if err := v.loadDeclaredCatalogs(); err != nil {
@@ -404,6 +512,22 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	}
 	for _, suite := range v.possibleSuites {
 		v.resolveImports(suite)
+		v.warnRequirementIdConflicts(suite)
+	}
+
+	// Decide which suites run before loading any payload, so a loader that
+	// belongs only to an unrequested suite never runs.
+	// Report a run with nothing to evaluate before any loader can fail and
+	// hide that as a runtime error.
+	if len(v.possibleSuites) == 0 {
+		return NO_EVALUATION_SUITES("mob50")
+	}
+	planned, availableCatalogIDs := v.planSuites()
+	if len(planned) == 0 {
+		return NO_MATCHING_CATALOGS(v.config.Policy.ControlCatalogs, availableCatalogIDs, "mob60")
+	}
+	if err := v.checkApplicability(planned); err != nil {
+		return err
 	}
 
 	// Init before loadPayload so retrieval is timed; nil when off.
@@ -417,7 +541,19 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 		}
 	}
 
-	err := v.loadPayload()
+	// An interrupt stops the run after the control in progress: the suite
+	// reverts its changes and no later suite starts. Watch from before the
+	// payload loads, so an interrupt during a slow load starts no suite.
+	watch := watchInterrupt(v.config.Logger)
+	defer watch.stop()
+	// An interrupt that came before the watch, while the plugin waited for
+	// its run or set it up, means nothing runs and nothing loads.
+	if watch.requested() {
+		v.config.Logger.Error("interrupted before the run started: evaluating nothing")
+		return evaluationInterrupted("mob65")
+	}
+
+	err := v.loadPayload(planned)
 	if err != nil {
 		return BAD_LOADER(v.PluginName, err, "mob30")
 	}
@@ -434,36 +570,26 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	}
 
 	v.config.Logger.Trace("Mobilization beginning")
-	if len(v.possibleSuites) == 0 {
-		return NO_EVALUATION_SUITES("mob50")
+
+	if v.changeManager != nil {
+		v.changeManager.logger = v.config.Logger
+		if v.changeManager.Allowed && !v.config.Invasive {
+			v.changeManager.warnOnce("ChangeManager.Allow or Allowed has no effect on a change manager registered with AddChangeManager, and invasive is off, so its changes are refused; drop the Allow call or the Allowed setting")
+		}
 	}
 
-	availableCatalogIDs := make([]string, 0, len(v.possibleSuites))
-	for _, suite := range v.possibleSuites {
-		availableCatalogIDs = append(availableCatalogIDs, suite.CatalogId)
-	}
-
-	ran := map[*EvaluationSuite]bool{}
-	for _, catalog := range v.config.Policy.ControlCatalogs {
-		matches := v.matchSuites(catalog)
-		if len(matches) == 0 {
-			v.config.Logger.Warn("requested catalog did not match any available suite", "requested", catalog, "available", availableCatalogIDs)
-			continue
+	// corrupted halts the run: once a revert fails, no later suite may touch
+	// the target.
+	var corrupted, interrupted error
+	for _, suite := range planned {
+		if watch.requested() {
+			interrupted = evaluationInterrupted("mob70")
+			break
 		}
-		if len(matches) > 1 {
-			ids := make([]string, len(matches))
-			for i, s := range matches {
-				ids[i] = s.CatalogId
-			}
-			v.config.Logger.Warn("requested catalog is ambiguous; name the full <namespace>/<id>@<version> coordinate", "requested", catalog, "matched", ids)
-			continue
+		suite.stopRequested = watch.requested
+		if v.changeManager != nil {
+			suite.AddChangeManager(v.changeManager)
 		}
-		suite := matches[0]
-		if ran[suite] {
-			v.config.Logger.Warn("requested catalog names a suite that already ran under another entry; skipping", "requested", catalog, "suite", suite.CatalogId)
-			continue
-		}
-		ran[suite] = true
 		err := suite.Evaluate(v.ServiceName)
 		if err != nil {
 			v.config.Logger.Error(err.Error())
@@ -478,24 +604,66 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 		}
 		v.stampEvaluationLog(suite)
 		v.Evaluation_Suites = append(v.Evaluation_Suites, suite)
-	}
-
-	if len(v.Evaluation_Suites) == 0 {
-		return NO_MATCHING_CATALOGS(v.config.Policy.ControlCatalogs, availableCatalogIDs, "mob60")
+		if suite.CorruptedState {
+			corrupted = err
+			v.config.Logger.Error("skipping the remaining catalogs", "after", suite.CatalogId)
+			break
+		}
+		if watch.requested() {
+			interrupted = evaluationInterrupted("mob70")
+			break
+		}
 	}
 
 	v.config.Logger.Trace("Mobilization complete")
 
 	if !v.config.Write {
 		// Do not write results if the user has blocked it
-		return v.finalizeBenchmark(benchmarkStart)
+		return errors.Join(corrupted, interrupted, v.finalizeBenchmark(benchmarkStart))
 	}
+	// An interrupted run still writes what it evaluated.
 	err = v.WriteResults()
 	benchErr := v.finalizeBenchmark(benchmarkStart) // before exiting, append benchmark results if present
 	if err != nil {
-		return err
+		return errors.Join(corrupted, interrupted, err)
 	}
-	return benchErr
+	return errors.Join(corrupted, interrupted, benchErr)
+}
+
+// planSuites resolves policy.catalogs to the suites this run evaluates, in
+// policy.catalogs order and each once. An entry that matches no suite, or more
+// than one, is logged and skipped. It also returns every registered suite id
+// for those messages and the no-match error.
+func (v *EvaluationOrchestrator) planSuites() (planned []*EvaluationSuite, available []string) {
+	available = make([]string, 0, len(v.possibleSuites))
+	for _, suite := range v.possibleSuites {
+		available = append(available, suite.CatalogId)
+	}
+
+	seen := map[*EvaluationSuite]bool{}
+	for _, catalog := range v.config.Policy.ControlCatalogs {
+		matches := v.matchSuites(catalog)
+		if len(matches) == 0 {
+			v.config.Logger.Warn("requested catalog did not match any available suite", "requested", catalog, "available", available)
+			continue
+		}
+		if len(matches) > 1 {
+			ids := make([]string, len(matches))
+			for i, s := range matches {
+				ids[i] = s.CatalogId
+			}
+			v.config.Logger.Warn("requested catalog is ambiguous; name the full <namespace>/<id>@<version> coordinate", "requested", catalog, "matched", ids)
+			continue
+		}
+		suite := matches[0]
+		if seen[suite] {
+			v.config.Logger.Warn("requested catalog names a suite that already ran under another entry; skipping", "requested", catalog, "suite", suite.CatalogId)
+			continue
+		}
+		seen[suite] = true
+		planned = append(planned, suite)
+	}
+	return planned, available
 }
 
 // matchSuites resolves a policy.catalogs entry to registered suites. An exact
@@ -552,6 +720,24 @@ func (v *EvaluationOrchestrator) stampEvaluationLog(suite *EvaluationSuite) {
 		},
 	}
 
+	// Every control and requirement in the log uses CatalogId as its
+	// reference-id, except imported ones, which use the id of the catalog
+	// they were imported from. Declare each of those catalogs here with its
+	// version, so a reader can tell which version of each was evaluated.
+	if suite.catalog != nil {
+		refs := []gemara.MappingReference{catalogReference(suite.CatalogId, suite.CatalogId, suite.catalog)}
+		importedIds := make([]string, 0, len(suite.importedCatalogs))
+		for id := range suite.importedCatalogs {
+			importedIds = append(importedIds, id)
+		}
+		slices.Sort(importedIds)
+		for _, id := range importedIds {
+			imported := suite.importedCatalogs[id]
+			refs = append(refs, catalogReference(id, imported.key, imported.catalog))
+		}
+		suite.EvaluationLog.Metadata.MappingReferences = refs
+	}
+
 	// The suite aggregates per-evaluation results; mirror that onto the log so
 	// a standalone log carries its overall outcome.
 	suite.EvaluationLog.Result = suite.Result
@@ -577,6 +763,14 @@ func (v *EvaluationOrchestrator) stampEvaluationLog(suite *EvaluationSuite) {
 	suite.EvaluationLog.Target = target
 }
 
+// toSARIF converts one suite's EvaluationLog to a SARIF document.
+func (v *EvaluationOrchestrator) toSARIF(suite *EvaluationSuite) ([]byte, error) {
+	if v.sarifConverter != nil {
+		return v.sarifConverter(suite.EvaluationLog, suite.catalog)
+	}
+	return gemaraconv.EvaluationLog(suite.EvaluationLog).ToSARIF(gemaraconv.WithCatalog(suite.catalog))
+}
+
 // WriteResults writes the evaluation results to files in the configured output format.
 func (v *EvaluationOrchestrator) WriteResults() error {
 
@@ -596,10 +790,10 @@ func (v *EvaluationOrchestrator) WriteResults() error {
 	var result []byte
 	switch v.config.Output {
 	case "json":
-		result, err = json.Marshal(v)
+		result, err = v.marshalEnvelope(json.Marshal)
 		err = errMod(err, "wr10")
 	case "yaml":
-		result, err = yaml.Marshal(v)
+		result, err = v.marshalEnvelope(func(in any) ([]byte, error) { return yaml.Marshal(in) })
 		err = errMod(err, "wr20")
 	case "gemara":
 		// Emit gemara-native EvaluationLog objects so results are directly
@@ -609,13 +803,18 @@ func (v *EvaluationOrchestrator) WriteResults() error {
 		result, err = v.marshalGemara()
 		err = errMod(err, "wr25")
 	case "sarif":
+		sarifDocs := make([][]byte, 0, len(v.Evaluation_Suites))
 		for _, suite := range v.Evaluation_Suites {
-			evalConverter := gemaraconv.EvaluationLog(suite.EvaluationLog)
-			sarifBytes, sarifErr := evalConverter.ToSARIF(gemaraconv.WithCatalog(suite.catalog))
+			sarifBytes, sarifErr := v.toSARIF(suite)
 			if sarifErr != nil {
+				err = errMod(fmt.Errorf("catalog %q: %w", suite.CatalogId, sarifErr), "wr27")
 				break
 			}
-			result = append(result, sarifBytes...)
+			sarifDocs = append(sarifDocs, sarifBytes)
+		}
+		if err == nil {
+			result, err = mergeSARIF(sarifDocs)
+			err = errMod(err, "wr26")
 		}
 	default:
 		err = fmt.Errorf("output type '%s' is not supported. Supported types are 'json', 'yaml', 'sarif', and 'gemara'", v.config.Output)
@@ -632,15 +831,104 @@ func (v *EvaluationOrchestrator) WriteResults() error {
 	return nil
 }
 
+// marshalEnvelope encodes the orchestrator envelope written for output json
+// or yaml. With --include-payload the envelope carries the payload, which is
+// whatever the plugin's loader returned and can hold values the encoder cannot
+// write, such as an *http.Client or a func. Failing on it would write no
+// results at all and fail a run whose controls all passed, so the results are
+// written without the payload and the log says why. An envelope that cannot be
+// encoded even without the payload is still an error.
+func (v *EvaluationOrchestrator) marshalEnvelope(marshal func(any) ([]byte, error)) ([]byte, error) {
+	result, err := marshal(v)
+	if err == nil || v.Payload == nil {
+		return result, err
+	}
+	saved := v.Payload
+	v.Payload = nil
+	defer func() { v.Payload = saved }()
+	result, withoutErr := marshal(v)
+	if withoutErr != nil {
+		return nil, withoutErr
+	}
+	// Error level: the default log level is error, and the user asked for a
+	// payload that is not in the results.
+	v.config.Logger.Error("include-payload: the payload cannot be written to the results, so they are written without it", "output", v.config.Output, "reason", err.Error())
+	return result, nil
+}
+
+// mergeSARIF combines per-suite SARIF documents into one SARIF document with
+// one run per input run, in input order. The $schema and version come from
+// the first document. Each run keeps its own tool.driver, so rules stay scoped
+// to the results that reference them. With no documents it returns a valid
+// SARIF document with an empty runs array.
+func mergeSARIF(docs [][]byte) ([]byte, error) {
+	merged := gemaraconv.SarifReport{Runs: []gemaraconv.Run{}}
+	for i, doc := range docs {
+		var report gemaraconv.SarifReport
+		if err := json.Unmarshal(doc, &report); err != nil {
+			return nil, fmt.Errorf("parsing SARIF document %d: %w", i, err)
+		}
+		if i == 0 {
+			merged.Schema = report.Schema
+			merged.Version = report.Version
+		}
+		merged.Runs = append(merged.Runs, report.Runs...)
+	}
+	if len(docs) == 0 {
+		// gemaraconv exports no constants for $schema and version, so take
+		// them from the converter's output for an empty log.
+		empty, err := gemaraconv.ToSARIF(gemara.EvaluationLog{})
+		if err != nil {
+			return nil, fmt.Errorf("building empty SARIF document: %w", err)
+		}
+		var header gemaraconv.SarifReport
+		if err := json.Unmarshal(empty, &header); err != nil {
+			return nil, fmt.Errorf("parsing empty SARIF document: %w", err)
+		}
+		merged.Schema = header.Schema
+		merged.Version = header.Version
+	}
+	return json.Marshal(merged)
+}
+
 // marshalGemara serializes the run as gemara-native EvaluationLog objects.
 // Each evaluation suite contributes one EvaluationLog. Output is always a list,
 // even for a single suite, so downstream gemara consumers can parse uniformly.
 func (v *EvaluationOrchestrator) marshalGemara() ([]byte, error) {
 	logs := make([]gemara.EvaluationLog, 0, len(v.Evaluation_Suites))
 	for _, suite := range v.Evaluation_Suites {
-		logs = append(logs, suite.EvaluationLog)
+		log := suite.EvaluationLog
+		log.Evaluations = slices.Clone(log.Evaluations)
+		for i, source := range log.Evaluations {
+			if source == nil {
+				continue
+			}
+			evaluation := *source
+			evaluation.AssessmentLogs = slices.Clone(evaluation.AssessmentLogs)
+			for j, assessment := range evaluation.AssessmentLogs {
+				evaluation.AssessmentLogs[j] = gemaraOutputAssessment(assessment)
+			}
+			log.Evaluations[i] = &evaluation
+		}
+		logs = append(logs, log)
 	}
 	return yaml.Marshal(logs)
+}
+
+// Gemara requires strings in steps. Describe nil entries in a report-only copy
+// so the original assessment still reflects the registered steps.
+func gemaraOutputAssessment(assessment *gemara.AssessmentLog) *gemara.AssessmentLog {
+	if assessment == nil || !slices.ContainsFunc(assessment.Steps, func(step gemara.AssessmentStep) bool { return step == nil }) {
+		return assessment
+	}
+	output := *assessment
+	output.Steps = slices.Clone(assessment.Steps)
+	for i, step := range output.Steps {
+		if step == nil {
+			output.Steps[i] = gemara.NamedStep("Assessment step is nil", nil)
+		}
+	}
+	return &output
 }
 
 func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result []byte, extension string) error {
@@ -652,8 +940,12 @@ func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result [
 	if !strings.Contains(extension, ".") {
 		extension = fmt.Sprintf(".%s", extension)
 	}
-	dir := path.Join(v.config.WriteDirectory, serviceName)
-	filename := fmt.Sprintf("%s%s", v.ServiceName, extension)
+	// The target's name is the user's, and "owner/repo" is a natural one. It
+	// names one directory and one file, so a separator in it must not make
+	// either a path.
+	name := utils.SafeFileName(serviceName)
+	dir := path.Join(v.config.WriteDirectory, name)
+	filename := fmt.Sprintf("%s%s", name, extension)
 	filepath := path.Join(dir, filename)
 
 	v.config.Logger.Trace("Writing results", "filepath", filepath)
@@ -668,40 +960,31 @@ func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result [
 		v.config.Logger.Warn("write directory for this plugin created for results, but should have been created when initializing logs", "directory", dir)
 	}
 
-	file, err := os.OpenFile(filepath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640)
-	if err != nil {
-		v.config.Logger.Error("Error opening file", "filepath", filepath)
+	// A rewrite into a directory a previous run used must not destroy that run's
+	// results before the new ones exist: truncating in place leaves an empty or
+	// partial file if the run is killed or the disk fills mid-write, and a
+	// reader (CI, pvtr's summary) can see it. Write a temporary file and rename it.
+	if err := utils.ReplaceFileAtomic(filepath, result, 0o640); err != nil {
+		v.config.Logger.Error("Error writing results", "filepath", filepath)
 		return err
 	}
-	defer func() {
-		_ = file.Close()
-	}()
-
-	_, err = file.Write(result)
-	if err != nil {
-		return err
-	}
-
 	return nil
 }
 
-// loaderKey returns a unique comparable identifier for a DataLoader based on its
-// function pointer. Returns 0 if loader is nil.
-func loaderKey(loader DataLoader) uintptr {
-	if loader == nil {
-		return 0
+// loadPayload loads the payload data to be referenced in assessments by the
+// given suites, the ones this run evaluates. The orchestrator loader runs once
+// and every suite without a loader of its own gets its payload. A suite's own
+// loader runs once for that suite, and only if that suite is in the list, even
+// when another suite or AddLoader uses the same loader.
+func (v *EvaluationOrchestrator) loadPayload(suites []*EvaluationSuite) (err error) {
+	// A suite not in this run keeps no payload, including one from an earlier
+	// Mobilize, so apiCallsReported counts only what this run loaded.
+	for _, suite := range v.possibleSuites {
+		suite.payload = nil
 	}
-	return reflect.ValueOf(loader).Pointer()
-}
-
-// loadPayload loads the payload data to be referenced in assessments.
-// If multiple suites (or the orchestrator and a suite) use the same DataLoader,
-// the loader is only executed once and the resulting payload is reused.
-func (v *EvaluationOrchestrator) loadPayload() (err error) {
-	cache := make(map[uintptr]any)
+	v.suitePayloads = nil
 
 	if v.loader != nil {
-		key := loaderKey(v.loader)
 		start := time.Now()
 		data, err := v.loader(v.config)
 		v.recordLoader("orchestrator", v.loader, time.Since(start))
@@ -709,16 +992,9 @@ func (v *EvaluationOrchestrator) loadPayload() (err error) {
 			return err
 		}
 		v.Payload = data
-		cache[key] = data
 	}
-	for _, suite := range v.possibleSuites {
+	for _, suite := range suites {
 		if suite.loader != nil {
-			key := loaderKey(suite.loader)
-			if cached, ok := cache[key]; ok {
-				suite.payload = cached
-				continue
-			}
-
 			start := time.Now()
 			data, err := suite.loader(v.config)
 			v.recordLoader("suite:"+suite.CatalogId, suite.loader, time.Since(start))
@@ -726,7 +1002,7 @@ func (v *EvaluationOrchestrator) loadPayload() (err error) {
 				return err
 			}
 			suite.payload = data
-			cache[key] = data
+			v.suitePayloads = append(v.suitePayloads, data)
 		} else {
 			suite.payload = v.Payload
 		}
@@ -744,4 +1020,23 @@ func (v *EvaluationOrchestrator) setupConfig() {
 			suite.config = v.config
 		}
 	}
+}
+
+// catalogReference describes a catalog for an evaluation log's
+// mapping-references, under the id the log's entries use. Older catalogs have
+// no title, so it falls back to the id. A grc.store catalog is stored under
+// its coordinate (ns/id@version); when its metadata has no version, the
+// coordinate's version is the one that was evaluated.
+func catalogReference(id, key string, catalog *gemara.ControlCatalog) gemara.MappingReference {
+	title := catalog.Title
+	if title == "" {
+		title = id
+	}
+	version := catalog.Metadata.Version
+	if version == "" {
+		if c, err := ParseCatalogCoordinate(key); err == nil {
+			version = c.Version
+		}
+	}
+	return gemara.MappingReference{Id: id, Title: title, Version: version}
 }

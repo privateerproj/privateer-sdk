@@ -34,21 +34,43 @@ type EvaluationSuite struct {
 	catalog       *gemara.ControlCatalog             // The Catalog this evaluation suite evaluates: source plus resolved imports
 	source        *gemara.ControlCatalog             // The registered catalog, untouched; Mobilize rebuilds catalog from it
 	steps         map[string][]gemara.AssessmentStep // steps is a map of control IDs to their assessment steps
+	invalid       map[*gemara.AssessmentLog]string   // invalid holds each malformed assessment's reason
+
+	importedFrom     map[string]string          // importedFrom maps an imported control ID to the reference ID of its source catalog
+	importedCatalogs map[string]importedCatalog // importedCatalogs maps those reference IDs to the catalogs, for mapping-references
 
 	evalSuccesses int // successes is the number of successful evaluations
 	evalFailures  int // failures is the number of failed evaluations
 	evalWarnings  int // warnings is the number of evaluations that need review
 
+	evalNotApplicable int // evaluations the configured applicability left out
+
+	// applicability is the configured applicability with group titles resolved
+	// to group ids for this suite's catalogs; nil until checkApplicability sets it.
+	applicability []string
+
+	stopRequested func() bool // reports an interrupt; Evaluate then stops before the next control
+
 	durationNs  int64        // benchmark mode only
 	stepTimings []StepTiming // benchmark mode only
 }
 
-// AddChangeManager sets up the change manager for the evaluation suite.
+// AddChangeManager sets up the change manager for the evaluation suite. It
+// attaches and permits it only when the run sets invasive.
 func (e *EvaluationSuite) AddChangeManager(cm *ChangeManager) {
 	if e.config.Invasive && cm != nil {
 		e.changeManager = cm
-		e.changeManager.Allow()
+		e.changeManager.permit()
 	}
+}
+
+// referenceId returns the catalog a control belongs to: the catalog it was
+// imported from, or else the suite's own catalog.
+func (e *EvaluationSuite) referenceId(controlId string) string {
+	if ref, ok := e.importedFrom[controlId]; ok {
+		return ref
+	}
+	return e.CatalogId
 }
 
 // Evaluate executes a list of EvaluationLog provided by a Plugin and customized by user config.
@@ -57,9 +79,21 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 	if e.config == nil {
 		return CONFIG_NOT_INITIALIZED("ev10")
 	}
+	defer e.revertOnPanic()
 
-	requirements, err := e.GetAssessmentRequirements()
-	if err != nil {
+	// Reset state that belongs to the current evaluation.
+	e.Result = gemara.NotRun
+	e.EvaluationLog = gemara.EvaluationLog{}
+	e.StartTime = ""
+	e.EndTime = ""
+	e.evalSuccesses = 0
+	e.evalFailures = 0
+	e.evalWarnings = 0
+	e.evalNotApplicable = 0
+	e.durationNs = 0
+	e.stepTimings = nil
+
+	if _, err := e.GetAssessmentRequirements(); err != nil {
 		return BAD_ASSESSMENT_REQS(err, "ev20")
 	}
 
@@ -84,7 +118,24 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 	e.config.Logger.Trace("Starting evaluation", "name", e.Name, "time", e.StartTime)
 
 	for _, evaluation := range e.EvaluationLog.Evaluations {
-		evaluation.Evaluate(e.payload, e.config.Policy.Applicability)
+		// Stop between controls, never inside one, so a step is not cut off
+		// halfway through a change. The changes applied so far are reverted
+		// below as usual, and the controls left out stay Not Run. A suite with
+		// controls left out is not a pass, whatever the ones that ran found, so
+		// its result is at least Unknown.
+		if e.stopRequested != nil && e.stopRequested() {
+			e.Result = gemara.UpdateAggregateResult(e.Result, gemara.Unknown)
+			e.config.Logger.Error("interrupted: this catalog's remaining controls are Not Run, so its result is Unknown or worse", "catalog", e.CatalogId)
+			break
+		}
+		evaluation.Evaluate(e.payload, e.policyApplicability())
+		// gemara cannot fail a requirement whose catalog entry is malformed: it
+		// marks one with no applicability NotApplicable and one with no objective
+		// Unknown or NotApplicable. Fail them here, then recompute the control so
+		// the result gemara rolled up does not hide the failure.
+		if e.failInvalid(evaluation) {
+			recomputeControlResult(evaluation)
+		}
 
 		// Make sure the evaluation result is updated based on the complete assessment results
 		e.Result = gemara.UpdateAggregateResult(e.Result, evaluation.Result)
@@ -103,16 +154,14 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 			case gemara.Unknown:
 				e.config.Logger.Error(message)
 			}
-
-			if len(requirements) > 0 && requirements[assessment.Requirement.EntryId] != nil {
-				assessment.Recommendation = requirements[assessment.Requirement.EntryId].Recommendation
-			}
 		}
 
 		if evaluation.Result == gemara.Passed {
 			e.evalSuccesses += 1
 		} else if evaluation.Result == gemara.Failed {
 			e.evalFailures += 1
+		} else if evaluation.Result == gemara.NotApplicable {
+			e.evalNotApplicable += 1
 		} else if evaluation.Result != gemara.NotRun {
 			e.evalWarnings += 1
 		}
@@ -121,7 +170,8 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 		}
 	}
 
-	output := fmt.Sprintf("> %s: %v Passed, %v Warnings, %v Failed, %v Possible", e.Name, e.evalSuccesses, e.evalWarnings, e.evalFailures, len(evalLog.Evaluations))
+	// Not Applicable has its own count: it is not something to look into.
+	output := fmt.Sprintf("> %s: %v Passed, %v Warnings, %v Failed, %v Not Applicable, %v Possible", e.Name, e.evalSuccesses, e.evalWarnings, e.evalFailures, e.evalNotApplicable, len(evalLog.Evaluations))
 
 	e.restoreSteps()
 
@@ -138,7 +188,8 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 	}
 
 	switch e.Result {
-	case gemara.Passed:
+	case gemara.Passed, gemara.NotApplicable:
+		// Nothing applying is not a problem to report as an error.
 		e.config.Logger.Info(output)
 	case gemara.NotRun:
 		e.config.Logger.Trace(output)
@@ -146,6 +197,79 @@ func (e *EvaluationSuite) Evaluate(serviceName string) error {
 		e.config.Logger.Error(output)
 	}
 	return nil
+}
+
+// revertOnPanic undoes the changes applied so far when a step panics, then
+// panics again. Nothing recovers a step's panic, so the plugin process still
+// crashes and the run still fails, but it no longer leaves an invasive change
+// on the target. It must be deferred directly so recover sees the panic.
+func (e *EvaluationSuite) revertOnPanic() {
+	if e.changeManager == nil {
+		return
+	}
+	r := recover()
+	if r == nil {
+		return
+	}
+	e.changeManager.RevertAll()
+	e.CorruptedState = e.changeManager.CorruptedState
+	if e.CorruptedState {
+		e.config.Logger.Error("a step panicked and a change failed to revert; the target may be in a bad state", "catalog", e.CatalogId, "panic", r)
+	} else {
+		e.config.Logger.Error("a step panicked; reverted the changes applied before it", "catalog", e.CatalogId, "panic", r)
+	}
+	panic(r)
+}
+
+// failInvalid marks each assessment of a malformed requirement Failed with the
+// reason it cannot be judged, and reports whether any changed.
+func (e *EvaluationSuite) failInvalid(evaluation *gemara.ControlEvaluation) bool {
+	changed := false
+	for _, assessment := range evaluation.AssessmentLogs {
+		msg, ok := e.invalid[assessment]
+		if !ok {
+			continue
+		}
+		assessment.Result = gemara.Failed
+		assessment.Message = msg
+		if assessment.Start == "" {
+			// This catalog check decided the result even though no step started.
+			assessment.Start = gemara.Datetime(time.Now().UTC().Format(time.RFC3339))
+		}
+		changed = true
+	}
+	return changed
+}
+
+// recomputeControlResult rebuilds the control's Result and Message from its
+// assessments the same way gemara's ControlEvaluation.Evaluate rolls them up.
+func recomputeControlResult(evaluation *gemara.ControlEvaluation) {
+	evaluation.Result = gemara.NotRun
+	evaluation.Message = ""
+	for _, assessment := range evaluation.AssessmentLogs {
+		aggregate := gemara.UpdateAggregateResult(evaluation.Result, assessment.Result)
+		if aggregate != evaluation.Result {
+			evaluation.Message = assessment.Message
+		}
+		evaluation.Result = aggregate
+	}
+}
+
+// invalidRequirementReason returns why a requirement cannot be judged, or ""
+// if it can. An empty applicability cannot be judged in or out of scope, and a
+// control with no objective gives its requirements nothing to assess against.
+func invalidRequirementReason(control gemara.Control, requirement gemara.AssessmentRequirement) string {
+	var defects []string
+	if len(requirement.Applicability) == 0 {
+		defects = append(defects, "requirement has no applicability")
+	}
+	if control.Objective == "" {
+		defects = append(defects, "control has no objective")
+	}
+	if len(defects) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("cannot evaluate requirement %q of control %q: %s", requirement.Id, control.Id, strings.Join(defects, "; "))
 }
 
 // restoreSteps restores benchmark-wrapped steps back to the original for stack tracing
@@ -167,6 +291,10 @@ func (e *EvaluationSuite) timedSteps(controlId, requirementId string, steps []ge
 	}
 	timed := make([]gemara.AssessmentStep, len(steps))
 	for i, step := range steps {
+		// Keep nil visible to Gemara's precheck instead of wrapping a call to it.
+		if step == nil {
+			continue
+		}
 		name := step.String()
 		timed[i] = func(payload interface{}) (gemara.Result, string, gemara.ConfidenceLevel) {
 			start := time.Now()
@@ -220,6 +348,7 @@ func (e *EvaluationSuite) setupEvalLog(steps map[string][]gemara.AssessmentStep)
 	if len(e.catalog.Controls) == 0 {
 		return evalLog, EVAL_SUITE_CRASHED("sel20")
 	}
+	e.invalid = make(map[*gemara.AssessmentLog]string)
 
 	for _, control := range e.catalog.Controls {
 		controlsFound = true
@@ -232,7 +361,7 @@ func (e *EvaluationSuite) setupEvalLog(steps map[string][]gemara.AssessmentStep)
 		evaluation := &gemara.ControlEvaluation{
 			Name: control.Title,
 			Control: gemara.EntryMapping{
-				ReferenceId: e.CatalogId,
+				ReferenceId: e.referenceId(control.Id),
 				EntryId:     control.Id,
 			},
 		}
@@ -244,19 +373,28 @@ func (e *EvaluationSuite) setupEvalLog(steps map[string][]gemara.AssessmentStep)
 				reqSteps = e.timedSteps(control.Id, requirement.Id, reqSteps)
 			}
 
-			// Use AddAssessment instead of manual struct creation
-			assessment := evaluation.AddAssessment(
+			// NewAssessment rather than AddAssessment: AddAssessment also marks the
+			// control Failed when gemara's precheck rejects the assessment, and
+			// whether that survives ControlEvaluation.Evaluate depends on the gemara
+			// version. The SDK validates requirements itself (invalidRequirementReason),
+			// and Run repeats the precheck, so the precheck error adds nothing here.
+			assessment, _ := gemara.NewAssessment(
 				requirement.Id,            // requirementId
 				control.Objective,         // description
 				requirement.Applicability, // applicability
 				reqSteps,                  // steps
 			)
+			assessment.Requirement.ReferenceId = e.referenceId(control.Id)
+			assessment.Recommendation = requirement.Recommendation
+			evaluation.AssessmentLogs = append(evaluation.AssessmentLogs, assessment)
 
-			assessment.Requirement.ReferenceId = e.CatalogId
+			if reason := invalidRequirementReason(control, requirement); reason != "" {
+				e.invalid[assessment] = reason
+			}
 
-			// Handle case where no steps were found
+			// Run's precheck reports an applicable requirement with no steps as
+			// Unknown; an inapplicable one is NotApplicable.
 			if _, ok := steps[requirement.Id]; !ok {
-				assessment.Result = gemara.Unknown
 				if e.config != nil {
 					msg := fmt.Sprintf("requirement: %s, control %s+sel30", requirement.Id, control.Id)
 					err := NO_ASSESSMENT_STEPS_PROVIDED(msg)

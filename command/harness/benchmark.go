@@ -1,8 +1,11 @@
 package harness
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +19,9 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 
+	"github.com/privateerproj/privateer-sdk/command"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
+	"github.com/privateerproj/privateer-sdk/internal/install"
 	"github.com/privateerproj/privateer-sdk/pluginkit"
 	"github.com/privateerproj/privateer-sdk/shared"
 )
@@ -48,11 +54,18 @@ func benchmarkCmd(writerFn func() Writer) *cobra.Command {
 			"Takes the path to a compiled plugin binary — the plugin runs as a separate " +
 			"process, so build it first (`make build`, or `go build -o <name> .`) and pass " +
 			"the resulting executable. The named --target (or its legacy alias --service) " +
-			"must exist in the config file so the plugin has its vars, catalogs, and applicability.",
+			"must exist in the config file so the plugin has its vars, catalogs, and applicability. " +
+			"With --json, the report goes to stdout and plugin console output goes to stderr.",
 		Args: cobra.ExactArgs(1),
 		// runtime failures shouldn't reprint usage text
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// An unreadable config would read as require-signed-plugins off
+			// and as a target with no vars, so refuse before resolving or
+			// exec'ing the binary, as run and the other commands do.
+			if err := install.EnsureConfigLoaded(); err != nil {
+				return err
+			}
 			if target != "" {
 				service = target
 			}
@@ -63,6 +76,13 @@ func benchmarkCmd(writerFn func() Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// Same gate as `pvtr run`: with require-signed-plugins on, only an
+			// installed, verified binary may be benchmarked, and the installed
+			// path that was hashed is the one exec'd.
+			binPath, err = command.VerifyPluginBinaryPath(binPath)
+			if err != nil {
+				return err
+			}
 			if writeDir == "" {
 				writeDir, err = os.MkdirTemp("", "pvtr-benchmark-")
 				if err != nil {
@@ -70,25 +90,18 @@ func benchmarkCmd(writerFn func() Writer) *cobra.Command {
 				}
 			}
 
-			report, exitCode, err := runBenchmark(binPath, service, writeDir, payloadOnly)
+			pluginStdout := os.Stdout
+			if jsonOut {
+				pluginStdout = os.Stderr
+			}
+			report, exitCode, err := runBenchmark(cmd.Context(), binPath, service, writeDir, payloadOnly, pluginStdout)
 			if err != nil {
 				return err
 			}
 
-			if jsonOut {
-				data, err := json.MarshalIndent(report, "", "  ")
-				if err != nil {
-					return fmt.Errorf("marshaling benchmark report: %w", err)
-				}
-				_, _ = fmt.Fprintln(cmd.OutOrStdout(), string(data))
-			} else {
-				w := writerFn()
-				renderBenchmark(w, report, exitCode, writeDir)
-				_ = w.Flush()
-			}
-			// Reported after the breakdown, not instead of it: a broken run's
-			// timings are still worth reading while diagnosing the breakage.
-			return benchmarkRunError(exitCode)
+			outputErr := writeBenchmarkOutput(cmd, writerFn, report, exitCode, writeDir, jsonOut)
+			// Preserve the plugin failure if writing the breakdown also fails.
+			return errors.Join(benchmarkRunError(exitCode), outputErr)
 		},
 	}
 	benchmarkCmd.Flags().StringVarP(&service, "service", "s", "", "Named service from the config to evaluate (alias for --target)")
@@ -97,6 +110,26 @@ func benchmarkCmd(writerFn func() Writer) *cobra.Command {
 	benchmarkCmd.Flags().StringVarP(&writeDir, "write-directory", "w", "", "Directory for the run's results and report (default: a temp directory)")
 	benchmarkCmd.Flags().BoolVar(&payloadOnly, "payload-only", false, "Stop after payload retrieval and time only the loader (skip assessment steps)")
 	return benchmarkCmd
+}
+
+// writeBenchmarkOutput delivers the report after the plugin run has finished.
+func writeBenchmarkOutput(cmd *cobra.Command, writerFn func() Writer, report *pluginkit.BenchmarkReport, exitCode int, writeDir string, jsonOut bool) error {
+	if jsonOut {
+		data, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			return fmt.Errorf("marshaling benchmark report: %w", err)
+		}
+		if _, err := fmt.Fprintln(cmd.OutOrStdout(), string(data)); err != nil {
+			return fmt.Errorf("writing benchmark report: %w", err)
+		}
+		return nil
+	}
+
+	w := writerFn()
+	if err := errors.Join(renderBenchmark(w, report, exitCode, writeDir), w.Flush()); err != nil {
+		return fmt.Errorf("writing benchmark report: %w", err)
+	}
+	return nil
 }
 
 // benchmarkRunError fails the benchmark when the plugin itself broke. Failed
@@ -108,6 +141,20 @@ func benchmarkRunError(exitCode int) error {
 		return fmt.Errorf("plugin exited %d — benchmark may be incomplete", exitCode)
 	}
 	return nil
+}
+
+// settleBenchmarkStart returns the exit code to judge the benchmark by, the
+// same way pvtr run judges a plugin: an unknown code, or TestPass with a start
+// error, becomes InternalError, so benchmarkRunError fails the run. The start
+// error is logged, because a report on disk would otherwise hide it.
+func settleBenchmarkStart(logger hclog.Logger, code int, startErr error) int {
+	if !shared.IsExitCode(code) {
+		logger.Error(fmt.Sprintf("plugin returned unknown exit code %d, treating it as InternalError", code))
+	}
+	if startErr != nil {
+		logger.Error(fmt.Sprintf("plugin run returned an error: %v", startErr))
+	}
+	return shared.NormalizeExitCode(code, startErr)
 }
 
 // resolvePluginBinary validates the path and returns it absolute, so exec never
@@ -147,20 +194,12 @@ func isPluginSource(dir string) bool {
 	return false
 }
 
-// runBenchmark executes the plugin once in benchmark mode and returns the
-// report it wrote. Failed controls are not errors — benchmarking a failing run
-// is valid — so the plugin's exit code is returned alongside the report.
-func runBenchmark(binPath, service, writeDir string, payloadOnly bool) (*pluginkit.BenchmarkReport, int, error) {
-	reportPath := filepath.Join(writeDir, service, pluginkit.BenchmarkFileName)
-	// A reused --write-directory may hold an earlier run's report; clear it so a
-	// run that produces none says so instead of presenting the stale file as its own.
-	if err := os.Remove(reportPath); err != nil && !os.IsNotExist(err) {
-		return nil, InternalError, fmt.Errorf("clearing previous benchmark report %s: %w", reportPath, err)
-	}
-
-	pluginCmd := exec.Command(binPath,
+// benchmarkPluginCmd builds the plugin subprocess for pvtr benchmark,
+// forwarding an explicitly passed --loglevel via PVTR_LOGLEVEL rather than as
+// a CLI flag so plugins launched by older pvtr releases keep per-target config.
+func benchmarkPluginCmd(binPath, service, writeDir string, payloadOnly bool) *exec.Cmd {
+	cmd := exec.Command(binPath,
 		fmt.Sprintf("--config=%s", viper.GetString("config")),
-		fmt.Sprintf("--loglevel=%s", viper.GetString("loglevel")),
 		fmt.Sprintf("--service=%s", service),
 		fmt.Sprintf("--write-directory=%s", writeDir),
 	)
@@ -168,24 +207,81 @@ func runBenchmark(binPath, service, writeDir string, payloadOnly bool) (*plugink
 	// benchmark / benchmark-payload-only config keys, so they follow normal
 	// precedence without adding harness-only instrumentation to the flag set in
 	// base.go — which every plugin would then advertise in its --help.
-	pluginCmd.Env = append(os.Environ(), "PVTR_BENCHMARK=true")
+	cmd.Env = append(os.Environ(), "PVTR_BENCHMARK=true")
 	if payloadOnly {
-		pluginCmd.Env = append(pluginCmd.Env, "PVTR_BENCHMARK_PAYLOAD_ONLY=true")
+		cmd.Env = append(cmd.Env, "PVTR_BENCHMARK_PAYLOAD_ONLY=true")
 	}
+	if lvl, ok := configload.ChangedFlagValue("loglevel"); ok {
+		if lvl = strings.TrimSpace(lvl); lvl != "" {
+			cmd.Env = append(cmd.Env, "PVTR_LOGLEVEL="+lvl)
+		}
+	}
+	return cmd
+}
+
+func benchmarkClientConfig(pluginCmd *exec.Cmd, logger hclog.Logger, pluginStdout io.Writer) *hcplugin.ClientConfig {
+	return &hcplugin.ClientConfig{
+		HandshakeConfig: shared.GetHandshakeConfig(),
+		Plugins:         map[string]hcplugin.Plugin{shared.PluginName: &shared.Plugin{}},
+		Cmd:             pluginCmd,
+		Logger:          logger,
+		SyncStdout:      pluginStdout,
+		SyncStderr:      os.Stderr,
+		// benchmarkPluginCmd already seeds cmd.Env from os.Environ() before
+		// appending PVTR_* overrides; skip go-plugin's second os.Environ()
+		// append so exported host env vars cannot overwrite them.
+		SkipHostEnv: true,
+		// Managed, like the run client, so hcplugin.CleanupClients can stop
+		// the plugin when the harness is interrupted.
+		Managed: true,
+	}
+}
+
+// runBenchmark executes the plugin once in benchmark mode and returns the
+// report it wrote. Failed controls are not errors — benchmarking a failing run
+// is valid — so the plugin's exit code is returned alongside the report.
+//
+// When ctx is done, it starts no plugin run, or asks the running plugin to
+// stop the way pvtr run does, waits for it to revert its changes and exit,
+// and returns an Aborted error: an interrupted run's timings are not a
+// benchmark. Without this, the plugin went on running after the harness had
+// exited.
+func runBenchmark(ctx context.Context, binPath, service, writeDir string, payloadOnly bool, pluginStdout io.Writer) (_ *pluginkit.BenchmarkReport, _ int, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reportPath := filepath.FromSlash(pluginkit.BenchmarkReportPath(writeDir, service))
+	lock, err := lockBenchmarkOutput(ctx, filepath.Dir(reportPath))
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, Aborted, &ExitCodeError{Code: Aborted, Err: fmt.Errorf("benchmark interrupted before acquiring its output lock: %w", err)}
+		}
+		return nil, InternalError, err
+	}
+	// Keep the lock until the report has been copied into memory and the
+	// deferred client.Kill has stopped the plugin.
+	defer func() {
+		if unlockErr := lock.Close(); unlockErr != nil {
+			err = errors.Join(err, fmt.Errorf("unlocking benchmark output %s: %w", lock.Path(), unlockErr))
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return nil, Aborted, &ExitCodeError{Code: Aborted, Err: fmt.Errorf("benchmark interrupted before clearing its previous report: %w", err)}
+	}
+	// A reused --write-directory may hold an earlier run's report; clear it so a
+	// run that produces none says so instead of presenting the stale file as its own.
+	if err := os.Remove(reportPath); err != nil && !os.IsNotExist(err) {
+		return nil, InternalError, fmt.Errorf("clearing previous benchmark report %s: %w", reportPath, err)
+	}
+
+	pluginCmd := benchmarkPluginCmd(binPath, service, writeDir, payloadOnly)
 
 	logger := hclog.New(&hclog.LoggerOptions{
 		Name:   "benchmark",
 		Level:  hclog.LevelFromString(viper.GetString("loglevel")),
 		Output: os.Stderr,
 	})
-	client := hcplugin.NewClient(&hcplugin.ClientConfig{
-		HandshakeConfig: shared.GetHandshakeConfig(),
-		Plugins:         map[string]hcplugin.Plugin{shared.PluginName: &shared.Plugin{}},
-		Cmd:             pluginCmd,
-		Logger:          logger,
-		SyncStdout:      os.Stdout,
-		SyncStderr:      os.Stderr,
-	})
+	client := hcplugin.NewClient(benchmarkClientConfig(pluginCmd, logger, pluginStdout))
 	defer client.Kill()
 
 	// brackets startup, handshake, and RPC — what the plugin-side total can't see
@@ -199,8 +295,21 @@ func runBenchmark(binPath, service, writeDir string, payloadOnly bool) (*plugink
 		return nil, InternalError, fmt.Errorf("dispensing plugin RPC client: %w", err)
 	}
 	plugin := rawPlugin.(shared.Pluginer)
+	// A cancel that came while the plugin was starting stops it here, before
+	// it runs anything; the deferred Kill ends the process.
+	if ctx.Err() != nil {
+		return nil, Aborted, &ExitCodeError{Code: Aborted, Err: errors.New("benchmark interrupted before the plugin started its run")}
+	}
+	// From here on a cancel interrupts the plugin rather than killing it, so
+	// it can revert its changes. Start returns once the plugin has stopped.
+	stopInterrupting := context.AfterFunc(ctx, func() { interruptBenchmarkPlugin(logger, pluginCmd) })
 	exitCode, startErr := plugin.Start()
+	stopInterrupting()
 	wallClock := time.Since(wallStart)
+	exitCode = settleBenchmarkStart(logger, exitCode, startErr)
+	if ctx.Err() != nil {
+		return nil, Aborted, &ExitCodeError{Code: Aborted, Err: fmt.Errorf("benchmark interrupted: the plugin stopped with exit code %d, so it has no complete timings to report", exitCode)}
+	}
 
 	data, readErr := os.ReadFile(reportPath)
 	report, err := parseBenchmarkReport(data, readErr, startErr, reportPath)
@@ -209,6 +318,23 @@ func runBenchmark(binPath, service, writeDir string, payloadOnly bool) (*plugink
 	}
 	report.WallClockNs = wallClock.Nanoseconds()
 	return report, exitCode, nil
+}
+
+// interruptBenchmarkPlugin asks the plugin to stop, as command.RunContext
+// does for pvtr run. A plugin built with this SDK finishes the control it is
+// on, reverts its changes and returns Aborted. One built before that ignores
+// the interrupt, as go-plugin servers do, and finishes its run. Windows cannot
+// send an interrupt to another process, so there the plugin finishes its run
+// too.
+func interruptBenchmarkPlugin(logger hclog.Logger, cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		logger.Debug(fmt.Sprintf("could not interrupt the plugin, so it finishes its run: %s", err))
+		return
+	}
+	logger.Error("asked the plugin to stop; it reverts its changes before it exits")
 }
 
 // parseBenchmarkReport returns the report or the best explanation of its absence.
@@ -229,18 +355,26 @@ func parseBenchmarkReport(data []byte, readErr, startErr error, reportPath strin
 
 // renderBenchmark prints the breakdown: every segment sorted by cost, with a
 // share-of-total column against the plugin-side total.
-func renderBenchmark(w Writer, report *pluginkit.BenchmarkReport, exitCode int, writeDir string) {
+func renderBenchmark(w Writer, report *pluginkit.BenchmarkReport, exitCode int, writeDir string) error {
 	version := report.PluginVersion
 	if version == "" {
 		version = "unversioned"
 	}
-	_, _ = fmt.Fprintf(w, "Benchmark: %s (%s) service=%s\n", report.PluginName, version, report.ServiceName)
-	_, _ = fmt.Fprintf(w, "Wall clock %v; plugin total %v; exit code %d; results in %s\n",
-		formatNs(report.WallClockNs), formatNs(report.TotalDurationNs), exitCode, writeDir)
-	if report.APICalls != nil {
-		_, _ = fmt.Fprintf(w, "API calls reported by payload: %d\n", *report.APICalls)
+	if _, err := fmt.Fprintf(w, "Benchmark: %s (%s) service=%s\n", report.PluginName, version, report.ServiceName); err != nil {
+		return err
 	}
-	_, _ = fmt.Fprintln(w)
+	if _, err := fmt.Fprintf(w, "Wall clock %v; plugin total %v; exit code %d; results in %s\n",
+		formatNs(report.WallClockNs), formatNs(report.TotalDurationNs), exitCode, writeDir); err != nil {
+		return err
+	}
+	if report.APICalls != nil {
+		if _, err := fmt.Fprintf(w, "API calls reported by payload: %d\n", *report.APICalls); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintln(w); err != nil {
+		return err
+	}
 
 	var rows []benchmarkRow
 	var attributedNs int64
@@ -293,10 +427,15 @@ func renderBenchmark(w Writer, report *pluginkit.BenchmarkReport, exitCode int, 
 		})
 	}
 
-	_, _ = fmt.Fprintln(w, "SEGMENT\tFUNCTION\tDURATION\tSHARE")
-	for _, row := range rows {
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%v\t%s\n", row.label, row.detail, formatNs(row.durationNs), share(row.durationNs, report.TotalDurationNs))
+	if _, err := fmt.Fprintln(w, "SEGMENT\tFUNCTION\tDURATION\tSHARE"); err != nil {
+		return err
 	}
+	for _, row := range rows {
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%v\t%s\n", row.label, row.detail, formatNs(row.durationNs), share(row.durationNs, report.TotalDurationNs)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // formatNs renders a duration human-readably, keeping precision proportional to

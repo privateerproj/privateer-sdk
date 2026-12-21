@@ -41,11 +41,13 @@ type Config struct {
 	Model string
 	// BaseURL overrides the adapter's default endpoint. Empty uses the default.
 	BaseURL string
-	// Timeout bounds a single Analyze call. Zero falls back to defaultTimeout.
+	// Timeout bounds a single Analyze call, reading the response included,
+	// whether or not HTTPClient is set. Zero falls back to defaultTimeout.
 	Timeout time.Duration
 	// MaxTokens caps the response length. Zero falls back to defaultMaxTokens.
 	MaxTokens int
 	// HTTPClient injects a custom transport. Nil builds a Timeout-honoring client.
+	// Timeout applies to an injected client too, alongside any Timeout it sets.
 	HTTPClient *http.Client
 }
 
@@ -105,7 +107,11 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.Model) == "" {
 		return fmt.Errorf("ai model is required")
 	}
-	if strings.TrimSpace(c.APIKey) == "" {
+	// A custom base URL may be a local model or a gateway that takes no
+	// credential. The vendor's own endpoint always needs one.
+	// The URL is normalized as NewBase does it, so that a value such as "/",
+	// which the adapter replaces with the vendor's URL, is not taken as custom.
+	if strings.TrimSpace(c.APIKey) == "" && normalizeBaseURL(c.BaseURL, "") == "" {
 		return fmt.Errorf("ai api key is required")
 	}
 	return nil

@@ -1,6 +1,7 @@
 // Package publish is the grc.store producer path: assemble a multi-platform OCI
-// plugin index from a GoReleaser dist directory, push it to the hub's registry,
-// keyless-sign it, and /sync so the hub ingests and verifies it. The command
+// plugin index from a GoReleaser dist directory, push it to the plugin's
+// staging repository on the hub's registry, keyless-sign it there, and /sync so
+// the hub verifies it and promotes it into the served repository. The command
 // package owns the `pvtr publish` CLI wiring and calls Publish; the logic and
 // its tests live here so command/ stays a thin layer over the internal packages.
 package publish
@@ -20,6 +21,7 @@ import (
 	"github.com/privateerproj/privateer-sdk/pluginkit"
 	"github.com/revanite-io/grc-store-protocol/pluginspec"
 	"github.com/revanite-io/grc-store-protocol/spdx"
+	"github.com/revanite-io/grc-store-protocol/staging"
 )
 
 // Params are the inputs to Publish.
@@ -41,6 +43,27 @@ type Params struct {
 	// catalogs overrides how a declared catalog is read. Nil pulls and verifies
 	// it from grc.store (catalog.Fetcher); tests inject a stub.
 	catalogs catalog.Source
+	// signingIdentity and signIndex override Fulcio identity acquisition and
+	// keyless signing in tests so the real-hub push -> sign -> sync path can run
+	// without contacting public-good Sigstore.
+	signingIdentity func(ctx context.Context, out io.Writer) (string, error)
+	signIndex       func(ctx context.Context, idx *oci.AssembledIndex, opts oci.PushOptions, token string) error
+}
+
+// ErrOutput marks a failure to write user-facing publish progress or results.
+var ErrOutput = errors.New("writing output")
+
+func writeLine(w io.Writer, format string, args ...any) error {
+	if _, err := fmt.Fprintf(w, format, args...); err != nil {
+		return fmt.Errorf("%w: %w", ErrOutput, err)
+	}
+	return nil
+}
+
+func recordWriteErr(first *error, err error) {
+	if err != nil && *first == nil {
+		*first = err
+	}
 }
 
 // Publish runs the complete producer flow. The plugin coordinate and the
@@ -51,6 +74,9 @@ type Params struct {
 func Publish(ctx context.Context, w io.Writer, p Params) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if w == nil {
+		w = io.Discard
 	}
 
 	// 1. Load the GoReleaser build (darwin universal re-expanded to amd64+arm64).
@@ -85,7 +111,9 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 	if coordinate == "" {
 		return fmt.Errorf("the plugin declared no publish coordinate — the author must set orchestrator.Publisher (coordinate = <publisher>/<plugin-name>)")
 	}
-	_, _ = fmt.Fprintf(w, "Loaded %s version %s (%d platforms)\n", coordinate, version, len(bins))
+	if err := writeLine(w, "Loaded %s version %s (%d platforms)\n", coordinate, version, len(bins)); err != nil {
+		return err
+	}
 
 	// Convert the plugin-declared evaluates (the public pluginkit type) into the
 	// shared protocol type at this boundary. Keeping pluginkit.EvaluatesDeclaration
@@ -171,24 +199,39 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 	if err != nil {
 		return fmt.Errorf("assembling index: %w", err)
 	}
-	_, _ = fmt.Fprintf(w, "Assembled index %s (%d child manifests)\n", idx.IndexDigest(), len(idx.Manifests))
+	if err := writeLine(w, "Assembled index %s (%d child manifests)\n", idx.IndexDigest(), len(idx.Manifests)); err != nil {
+		return err
+	}
+
+	// The hub's size and count caps, and the installer's cap on a binary, are
+	// known before anything leaves this machine. Checked here, a plugin over one
+	// fails with its numbers rather than after the push, and leaves nothing in
+	// the registry. --registry is exempt like the rest of the hub contract.
+	if p.Registry == "" {
+		if err := idx.CheckIngestLimits(oci.HubIngestLimits()); err != nil {
+			return fmt.Errorf("plugin is not publishable: %w", err)
+		}
+	}
 
 	// 6. --registry override: push to a non-hub host (a local zot / GHCR) for
 	//    testing. That path is anonymous and skips auth + sync — it's the escape
 	//    hatch, not the real publish.
 	if p.Registry != "" {
-		_, _ = fmt.Fprintf(w, "Pushing to %s (--registry override; anonymous, no sync)\n", overrideHost)
+		if err := writeLine(w, "Pushing to %s (--registry override; anonymous, no sync)\n", overrideHost); err != nil {
+			return err
+		}
 		digest, perr := oci.Push(ctx, idx, oci.PushOptions{RegistryHost: overrideHost, PlainHTTP: overridePlainHTTP})
 		if perr != nil {
 			return fmt.Errorf("pushing index: %w", perr)
 		}
-		_, _ = fmt.Fprintf(w, "Pushed %s:%s\nIndex digest: %s\n", coordinate, version, digest)
-		return nil
+		return writeLine(w, "Pushed %s:%s\nIndex digest: %s\n", coordinate, version, digest)
 	}
 
 	// 7. Real publish: discover the hub's registry + OIDC coordinates, get an
 	//    authenticated bearer (login store or PVTR_TOKEN), mint a push-scoped
-	//    registry token, authenticated push, then sync.
+	//    registry token for the STAGING repository, authenticated push there,
+	//    then sync. Only the hub writes the served <ns>/plugins/<id>: sync checks
+	//    the staged copy and promotes it.
 	hubURL := oci.HubURL()
 	disco, err := hub.Discover(ctx, hubURL)
 	if err != nil {
@@ -207,21 +250,26 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 	if err != nil {
 		return fmt.Errorf("authentication required to publish: %w", err)
 	}
+	served := hub.PluginRepository(ns, pid)
+	stagingRepo, ok := staging.Repository(served)
+	if !ok {
+		return fmt.Errorf("no staging repository for %q", served)
+	}
 	client := hub.New(hubURL, bearer)
-	regToken, err := client.RegistryToken(ctx, hub.PluginRepository(ns, pid), []string{"pull", "push"})
+	regToken, err := client.RegistryToken(ctx, stagingRepo, []string{"pull", "push"})
 	if err != nil {
 		if errors.Is(err, hub.ErrUnauthorized) {
 			return fmt.Errorf("minting registry push token: %w — %s again", err, auth.LoginHint())
 		}
 		return fmt.Errorf("minting registry push token: %w", err)
 	}
-	// Fail fast BEFORE push/sign: the hub grants pull-only (not an error) when the
+	// Fail fast BEFORE push/sign: the hub grants no push (not an error) when the
 	// caller doesn't own the namespace, so without this check we'd mint a
 	// pull-only token, prompt for a sigstore sign-in, and only then fail at the
 	// raw registry push. Detect the denied push from the minted token's scope.
 	if !regToken.GrantsPush() {
-		return fmt.Errorf("publishing to %s/%s/%s requires ownership of namespace %q — create or claim it first (e.g. at %s/%s, or POST %s/v1/orgs), then re-publish",
-			ns, oci.ReservedPluginSegment, pid,
+		return fmt.Errorf("publishing %s requires push on its staging repository %s, which the hub did not grant: you do not own namespace %q (create or claim it at %s/%s, or POST %s/v1/orgs, then re-publish)",
+			coordinate, stagingRepo,
 			ns, uiBase(disco.UIURL, disco.HubURL), ns, hubURL)
 	}
 
@@ -229,21 +277,28 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 		RegistryHost:  host,
 		PlainHTTP:     plainHTTP,
 		RegistryToken: regToken.Token,
+		Staging:       true,
 	}
 
-	_, _ = fmt.Fprintf(w, "Pushing to %s (hub %s)\n", host, hubURL)
+	if err := writeLine(w, "Pushing to %s/%s (hub %s)\n", host, stagingRepo, hubURL); err != nil {
+		return err
+	}
 	digest, err := oci.Push(ctx, idx, pushOpts)
 	if err != nil {
-		return fmt.Errorf("pushing index: %w", err)
+		return fmt.Errorf("pushing index to staging repository %s: %w", stagingRepo, err)
 	}
-	_, _ = fmt.Fprintf(w, "Pushed %s:%s (index %s)\n", coordinate, version, digest)
+	// Once the index is pushed to the registry, record any progress/summary write
+	// failure and finish signing + hub sync so a broken stdout does not leave an
+	// unsigned, unsynced index behind.
+	var writeErr error
+	recordWriteErr(&writeErr, writeLine(w, "Pushed %s:%s to %s (index %s)\n", coordinate, version, stagingRepo, digest))
 
 	// --no-sync is a push-only smoke mode: skip signing AND sync, so it needs no
 	//  signing identity. (A signed index that isn't synced is useless; signing is
 	//  bundled with the sync that ingests it.)
 	if p.NoSync {
-		_, _ = fmt.Fprintf(w, "Pushed only (--no-sync): skipped signing + sync.\n")
-		return nil
+		recordWriteErr(&writeErr, writeLine(w, "Pushed only (--no-sync): skipped signing + sync. Nothing is published until a sync promotes it; the hub removes an unsynced staged upload after about 24 hours.\n"))
+		return writeErr
 	}
 
 	// 8. Sign the index against PUBLIC-GOOD Fulcio and attach the bundle as the
@@ -251,26 +306,34 @@ func Publish(ctx context.Context, w io.Writer, p Params) error {
 	//    registry bearer above: Fulcio only trusts public OIDC issuers (GitHub
 	//    Actions / the interactive sigstore login), not the grc.store Keycloak.
 	//    In CI this is seamless; for a human it is a second browser sign-in.
-	signTok, err := keyless.Identity(ctx, keyless.PublicGoodAudience, w)
+	signingIdentity := p.signingIdentity
+	if signingIdentity == nil {
+		signingIdentity = func(ctx context.Context, out io.Writer) (string, error) {
+			return keyless.Identity(ctx, keyless.PublicGoodAudience, out)
+		}
+	}
+	signTok, err := signingIdentity(ctx, w)
 	if err != nil {
 		return fmt.Errorf("acquiring signing identity (public-good Fulcio; distinct from `pvtr login`): %w", err)
 	}
-	_, _ = fmt.Fprintf(w, "Signing %s:%s (keyless, public-good Sigstore)...\n", coordinate, version)
-	if err := oci.SignAndAttach(ctx, idx, pushOpts, signTok); err != nil {
+	recordWriteErr(&writeErr, writeLine(w, "Signing %s:%s (keyless, public-good Sigstore)...\n", coordinate, version))
+	signIndex := p.signIndex
+	if signIndex == nil {
+		signIndex = oci.SignAndAttach
+	}
+	if err := signIndex(ctx, idx, pushOpts, signTok); err != nil {
 		return fmt.Errorf("signing index: %w", err)
 	}
 
-	_, _ = fmt.Fprintf(w, "Syncing %s:%s to the hub...\n", coordinate, version)
+	// Sync names the served repository; the hub derives the staging one, checks
+	// the staged copy and copies it into the served repository. Promotion streams
+	// every new binary through the hub, so this call can take minutes.
+	recordWriteErr(&writeErr, writeLine(w, "Syncing %s:%s to the hub (verifies and promotes from staging; can take a few minutes)...\n", coordinate, version))
+	var ans syncAnswer
+	ans.watch(client)
 	if err := client.SyncPlugin(ctx, ns, pid, version); err != nil {
-		// A bearer that was good at the mint can expire during a large push, so
-		// the 401 gets the same login hint the mint gives.
-		if errors.Is(err, hub.ErrUnauthorized) {
-			return fmt.Errorf("hub sync: %w — %s again", err, auth.LoginHint())
-		}
-		// The hub verifies the signature at ingest; it surfaces actionable codes
-		// (plugin_signer_mismatch, registry_diverged, …) — pass them verbatim.
-		return fmt.Errorf("hub sync: %w", err)
+		return syncError(err, &ans, coordinate, version)
 	}
-	_, _ = fmt.Fprintf(w, "Published %s:%s\n", coordinate, version)
-	return nil
+	recordWriteErr(&writeErr, writeLine(w, "Published %s:%s\n", coordinate, version))
+	return writeErr
 }

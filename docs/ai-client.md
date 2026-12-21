@@ -17,11 +17,20 @@ the higher-level assessment accelerator built on top of this client, see
 Plugins should use **`ai.NewClient(sdkconfig.Config)`**. It reads the operator's
 `ai_*` settings (see the config table in
 [AI-assisted assessments](ai-assist.md)) and builds the client from them, and
-returns `(nil, nil)` when none are set — so a plugin can treat AI as an optional
+returns `(nil, nil)` when AI is off — so a plugin can treat AI as an optional
 capability without special-casing the unset path. Check the returned client, not
 just the error: a nil client means AI is disabled. This is deliberate — the
 provider, model, and credentials are the *operator's* choice, made in config,
 not something a plugin hardcodes.
+
+`ai_provider` alone turns AI on. When it is unset, empty or `none`, AI is off
+and the other `ai_*` settings are ignored, so a target can opt out of settings
+it inherits. An empty
+`PVTR_AI_PROVIDER=` counts as unset, and `PVTR_AI_PROVIDER=none` overrides only
+the top-level key. To turn AI off for every target from the environment, see
+[Turning AI off for one target](ai-assist.md#turning-ai-off-for-one-target).
+When AI is on and misconfigured, the run stops before
+evaluation begins.
 
 `ai.NewClientWithAIConfig(ai.Config)` is the lower-level primitive that `NewClient`
 builds on. Reach for it directly only when you already hold a hand-built
@@ -45,7 +54,7 @@ responsibility.
 | Field | Purpose | Zero value |
 | --- | --- | --- |
 | `Provider` | Selects which adapter is constructed. | required |
-| `APIKey` | Credential passed to the provider. | required for live calls |
+| `APIKey` | Credential passed to the provider. | required unless `BaseURL` is set |
 | `Model` | Provider model id (e.g. `gpt-4o-mini`). | required |
 | `BaseURL` | Overrides the adapter's default endpoint (proxies, gateways, self-hosted). | adapter default |
 | `Timeout` | Bounds a single `Analyze` call. | `30s` |
@@ -134,11 +143,24 @@ is preserved via `Unwrap`, so `errors.Is` / `errors.As` still reach it.
 | `rate_limited` | Provider asked us to back off. | Retry with backoff. |
 | `timeout` | Request exceeded `Timeout` or the context was cancelled. | Retry or raise `Timeout`. |
 | `invalid_request` | Provider rejected the request body or parameters (400, 422). | Fix the request. |
-| `invalid_response` | Provider returned data we could not parse (malformed JSON, missing choices). | Usually a provider hiccup; retry. |
+| `invalid_response` | Provider returned data we could not parse (malformed JSON, missing choices), or more than 8 MiB. | Usually a provider hiccup; retry. |
 | `unsupported_config` | Caller-side config problem (e.g. schema supplied without a `Name`). | Fix the `Config`/`Schema`. |
 | `provider_error` | Catch-all for upstream failures not in a more specific kind (5xx, unknown 4xx). | Retry or escalate. |
 
 <!-- markdownlint-enable MD013 -->
+
+### What the message holds
+
+`Message` is for people, and it may carry text from outside: the endpoint can be
+a custom `BaseURL` (a gateway or a local server), and a failing gateway answers
+with a whole HTML page. Adapters therefore clean whatever the endpoint said,
+including a model's refusal, so a `Message` taken from a response is one line of at
+most 512 bytes, ending in `…` when it was cut, with control characters, terminal
+escape sequences included, replaced by spaces. Branch on `Kind` and `StatusCode`,
+not on the wording.
+
+A response is read up to 8 MiB. A longer one is an `invalid_response` error, not a
+truncated answer.
 
 ## Adding a provider
 
@@ -147,4 +169,7 @@ Create a new subpackage next to `ai/openai` (e.g. `ai/mycloud`) that implements
 `Provider` constant, and offers a `NewClient(provider.Config)` constructor. Then
 register that constructor in the `clientFactories` map in the root `ai` package.
 No calling code changes. Adapters should reject malformed requests before any
-network call (see the OpenAI adapter's `validateRequest` for the pattern).
+network call (see the OpenAI adapter's `validateRequest` for the pattern), and
+should clean any text taken from a response with `aitext.ErrorText` (in
+`internal/aitext`, which is shared by the adapters in this module and is not
+public API) before it goes into an error message.

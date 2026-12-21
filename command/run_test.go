@@ -1,13 +1,19 @@
 package command
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	hclog "github.com/hashicorp/go-hclog"
 	"github.com/spf13/viper"
+
+	"github.com/privateerproj/privateer-sdk/internal/configfield"
 )
 
 // TestPlanRun covers Run's selection logic (which plugins execute and the
@@ -58,6 +64,42 @@ func TestPlanRun(t *testing.T) {
 			wantRun:    nil,
 			wantExit:   BadUsage,
 			wantErrMsg: "requested plugin that is not installed: acme/missing (required by targets: svc-a)",
+		},
+		{
+			name: "a version pin in the plugin field reports the config error, not not-installed",
+			plugins: []*PluginPkg{{
+				Name:          "acme/scanner@1.2.0",
+				ServiceTarget: "svc-a",
+				Requested:     true,
+				configError:   true,
+				Error:         configfield.ValidatePlugin("acme/scanner@1.2.0"),
+			}},
+			wantRun:    nil,
+			wantExit:   BadUsage,
+			wantErrMsg: `plugin "acme/scanner@1.2.0": put the version in version: 1.2.0`,
+		},
+		{
+			name: "an unreadable manifest reports the manifest error, not not-installed",
+			plugins: []*PluginPkg{{
+				Name:          "acme/scanner",
+				ServiceTarget: "svc-a",
+				Requested:     true,
+				manifestError: true,
+				Error:         errors.New("loading plugin manifest: parsing plugins.json: invalid character 'n'"),
+			}},
+			wantRun:    nil,
+			wantExit:   BadUsage,
+			wantErrMsg: "loading plugin manifest: parsing plugins.json: invalid character 'n' (required by targets: svc-a)",
+		},
+		{
+			name: "one manifest error is reported once with every target that needs it",
+			plugins: []*PluginPkg{
+				{Name: "acme/a", ServiceTarget: "z-svc", Requested: true, manifestError: true, Error: errors.New("loading plugin manifest: boom")},
+				{Name: "acme/b", ServiceTarget: "a-svc", Requested: true, manifestError: true, Error: errors.New("loading plugin manifest: boom")},
+			},
+			wantRun:    nil,
+			wantExit:   BadUsage,
+			wantErrMsg: "loading plugin manifest: boom (required by targets: a-svc, z-svc)",
 		},
 		{
 			name: "mixed list selects only requested-and-installed, in order",
@@ -112,6 +154,22 @@ func TestPlanRun(t *testing.T) {
 			plugins: []*PluginPkg{
 				pkg("acme/scanner", "svc-a", true, true),
 				pkg("acme/missing", "svc-b", false, true),
+			},
+			target:   "svc-a",
+			wantRun:  []string{"acme/scanner"},
+			wantExit: 0,
+		},
+		{
+			name: "target ignores another service's invalid plugin field",
+			plugins: []*PluginPkg{
+				pkg("acme/scanner", "svc-a", true, true),
+				{
+					Name:          "acme/other@1.2.0",
+					ServiceTarget: "svc-b",
+					Requested:     true,
+					configError:   true,
+					Error:         configfield.ValidatePlugin("acme/other@1.2.0"),
+				},
 			},
 			target:   "svc-a",
 			wantRun:  []string{"acme/scanner"},
@@ -217,7 +275,7 @@ func TestRunSequential(t *testing.T) {
 	t.Run("merges exit codes in order", func(t *testing.T) {
 		codes := []int{TestPass, TestFail, TestPass}
 		var ran []int
-		got := runSequential(pkgs(3), func(num int, _ *PluginPkg) (int, bool) {
+		got := runSequential(context.Background(), pkgs(3), func(num int, _ *PluginPkg) (int, bool) {
 			ran = append(ran, num)
 			return codes[num-1], false
 		})
@@ -231,7 +289,7 @@ func TestRunSequential(t *testing.T) {
 
 	t.Run("plugin internal error merges and the run continues", func(t *testing.T) {
 		var calls int
-		got := runSequential(pkgs(3), func(num int, _ *PluginPkg) (int, bool) {
+		got := runSequential(context.Background(), pkgs(3), func(num int, _ *PluginPkg) (int, bool) {
 			calls++
 			if num == 2 {
 				return InternalError, false
@@ -248,7 +306,7 @@ func TestRunSequential(t *testing.T) {
 
 	t.Run("host-level failure aborts", func(t *testing.T) {
 		var calls int
-		got := runSequential(pkgs(3), func(num int, _ *PluginPkg) (int, bool) {
+		got := runSequential(context.Background(), pkgs(3), func(num int, _ *PluginPkg) (int, bool) {
 			calls++
 			if num == 2 {
 				return InternalError, true
@@ -305,7 +363,7 @@ func TestConcurrencyLimit(t *testing.T) {
 func TestRunParallel(t *testing.T) {
 	t.Run("bounds concurrency and merges all results", func(t *testing.T) {
 		var inFlight, peak, calls atomic.Int32
-		got := runParallel(pkgs(6), 2, func(num int, _ *PluginPkg) (int, bool) {
+		got := runParallel(context.Background(), pkgs(6), 2, func(num int, _ *PluginPkg) (int, bool) {
 			calls.Add(1)
 			n := inFlight.Add(1)
 			for p := peak.Load(); n > p; p = peak.Load() {
@@ -335,7 +393,7 @@ func TestRunParallel(t *testing.T) {
 		n := runtime.NumCPU()
 		var barrier sync.WaitGroup
 		barrier.Add(n)
-		got := runParallel(pkgs(n), 0, func(int, *PluginPkg) (int, bool) {
+		got := runParallel(context.Background(), pkgs(n), 0, func(int, *PluginPkg) (int, bool) {
 			// Deadlocks (and fails the test by timeout) unless all NumCPU run
 			// simultaneously.
 			barrier.Done()
@@ -358,7 +416,7 @@ func TestRunParallel(t *testing.T) {
 		var inFlight, peak atomic.Int32
 		var once sync.Once
 		release := make(chan struct{})
-		runParallel(pkgs(n), n, func(int, *PluginPkg) (int, bool) {
+		runParallel(context.Background(), pkgs(n), n, func(int, *PluginPkg) (int, bool) {
 			cur := inFlight.Add(1)
 			for p := peak.Load(); cur > p; p = peak.Load() {
 				if peak.CompareAndSwap(p, cur) {
@@ -374,6 +432,137 @@ func TestRunParallel(t *testing.T) {
 		})
 		if int(peak.Load()) != cap {
 			t.Errorf("peak in-flight = %d, want exactly %d", peak.Load(), cap)
+		}
+	})
+}
+
+// TestSettleStart covers how runOne reads a plugin's Start result. The plugin
+// controls both the code and the error, so an unknown code or an error paired
+// with TestPass must never count as a success.
+func TestSettleStart(t *testing.T) {
+	tests := []struct {
+		name           string
+		code           int
+		err            error
+		wantCode       int
+		wantSuccessful bool
+		wantError      bool
+		wantLog        string
+	}{
+		{"pass", TestPass, nil, TestPass, true, false, ""},
+		{"fail", TestFail, nil, TestFail, false, false, ""},
+		{"no tests", NoTests, nil, NoTests, false, false, ""},
+		{"fail with error", TestFail, errors.New("boom"), TestFail, false, true, ""},
+		{"pass with error", TestPass, errors.New("boom"), InternalError, false, true, ""},
+		{"unknown code", 7, nil, InternalError, false, false, "unknown exit code 7"},
+		{"negative code", -1, nil, InternalError, false, false, "unknown exit code -1"},
+		{"unknown code with error", 42, errors.New("boom"), InternalError, false, true, "unknown exit code 42"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := hclog.New(&hclog.LoggerOptions{Output: &buf, Level: hclog.Error})
+			pkg := &PluginPkg{ServiceTarget: "svc"}
+			got := settleStart(logger, pkg, tt.code, tt.err)
+			if got != tt.wantCode {
+				t.Errorf("code = %d, want %d", got, tt.wantCode)
+			}
+			if pkg.Successful != tt.wantSuccessful {
+				t.Errorf("Successful = %v, want %v", pkg.Successful, tt.wantSuccessful)
+			}
+			if (pkg.Error != nil) != tt.wantError {
+				t.Errorf("Error = %v, want set: %v", pkg.Error, tt.wantError)
+			}
+			if tt.wantLog != "" && !strings.Contains(buf.String(), tt.wantLog) {
+				t.Errorf("log %q does not contain %q", buf.String(), tt.wantLog)
+			}
+		})
+	}
+}
+
+// TestRunSequential_UnknownCodeIsNotAPass is the end to end shape of the bug:
+// one plugin reporting a code outside the canonical set must not let the run
+// exit TestPass.
+func TestRunSequential_UnknownCodeIsNotAPass(t *testing.T) {
+	got := runSequential(context.Background(), pkgs(2), func(num int, _ *PluginPkg) (int, bool) {
+		if num == 2 {
+			return 42, false
+		}
+		return TestPass, false
+	})
+	if got != InternalError {
+		t.Errorf("exit = %d, want %d", got, InternalError)
+	}
+}
+
+// Once the run's context is done, no plugin starts and the run is Aborted.
+func TestRunSequential_StopsWhenCancelled(t *testing.T) {
+	t.Run("cancelled before the first plugin", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		got := runSequential(ctx, pkgs(2), func(int, *PluginPkg) (int, bool) {
+			t.Error("a plugin started after the run was cancelled")
+			return TestPass, false
+		})
+		if got != Aborted {
+			t.Errorf("exit = %d, want Aborted (%d)", got, Aborted)
+		}
+	})
+
+	t.Run("cancelled while a plugin runs", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var ran []int
+		got := runSequential(ctx, pkgs(3), func(num int, _ *PluginPkg) (int, bool) {
+			ran = append(ran, num)
+			cancel()
+			return TestPass, false
+		})
+		if got != Aborted {
+			t.Errorf("exit = %d, want Aborted (%d)", got, Aborted)
+		}
+		if len(ran) != 1 {
+			t.Errorf("ran = %v, want only the plugin that was running", ran)
+		}
+	})
+
+	t.Run("a worse outcome before the cancel still wins", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		got := runSequential(ctx, pkgs(2), func(int, *PluginPkg) (int, bool) {
+			cancel()
+			return InternalError, false
+		})
+		if got != InternalError {
+			t.Errorf("exit = %d, want InternalError (%d)", got, InternalError)
+		}
+	})
+}
+
+func TestRunParallel_StopsWhenCancelled(t *testing.T) {
+	t.Run("cancelled before the run", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		got := runParallel(ctx, pkgs(4), 2, func(int, *PluginPkg) (int, bool) {
+			t.Error("a plugin started after the run was cancelled")
+			return TestPass, false
+		})
+		if got != Aborted {
+			t.Errorf("exit = %d, want Aborted (%d)", got, Aborted)
+		}
+	})
+
+	t.Run("queued plugins do not start after a cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var calls atomic.Int32
+		got := runParallel(ctx, pkgs(5), 1, func(int, *PluginPkg) (int, bool) {
+			calls.Add(1)
+			cancel()
+			return TestPass, false
+		})
+		if got != Aborted {
+			t.Errorf("exit = %d, want Aborted (%d)", got, Aborted)
+		}
+		if n := calls.Load(); n != 1 {
+			t.Errorf("%d plugins started, want only the first", n)
 		}
 	})
 }

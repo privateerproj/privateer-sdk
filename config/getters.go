@@ -2,8 +2,11 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/pflag"
@@ -34,6 +37,17 @@ func GetBinariesPath() string {
 // It reads from the same viper state as NewConfig (e.g. after command.ReadConfig()).
 func AutoInstall() bool {
 	return viper.GetBool("autoinstall")
+}
+
+// RequireSignedPlugins reports whether only signature-verified plugins may be
+// installed and run (the "require-signed-plugins" config key, also settable via
+// the PVTR_REQUIRE_SIGNED_PLUGINS environment variable or the
+// --require-signed-plugins flag). When true, installing a local binary is
+// refused, and `pvtr run` refuses any plugin whose manifest entry lacks a
+// verified signer identity or a recorded binary digest. Failures are loud
+// errors, never silent skips.
+func RequireSignedPlugins() bool {
+	return viper.GetBool("require-signed-plugins")
 }
 
 // targetFlags holds the flag set registered by command.SetRunFlags so
@@ -135,6 +149,12 @@ func normalizeVersion(version string) string {
 // It returns the value as an interface{} and a string representing the type of the value.
 // Useful for debugging in the event that a value is not being retrieved as expected.
 //
+// A key that is not in Vars as given is looked up again in lower case, because
+// viper lowercases the keys it reads from a config file: GetVar("apiToken")
+// finds a var the config sets as apiToken. Every getter below reads through
+// GetVar, so the same holds for them. Code that reads Vars directly sees the
+// lower case keys.
+//
 // Parameters:
 //   - key: The key name in the config vars.
 //
@@ -142,7 +162,7 @@ func normalizeVersion(version string) string {
 //   - interface{}: The value associated with the key.
 //   - string: The type of the value associated with the key. If the key does not exist, it returns "missing".
 func (c *Config) GetVar(key string) (interface{}, string) {
-	val, ok := c.Vars[key]
+	val, ok := lookupVar(c.Vars, key)
 	if !ok {
 		return nil, "missing"
 	}
@@ -166,35 +186,118 @@ func (c *Config) GetString(key string) string {
 }
 
 // GetInt retrieves the value associated with the given key as an integer.
-// If the value is not of type int, it returns 0.
+// The type a number arrives as depends on where it was set: a YAML config
+// gives an int, a JSON config a float64, a TOML config an int64, and a var set
+// only through the environment (PVTR_VARS_<KEY> or
+// PVTR_TARGETS_<TARGET>_VARS_<KEY>) a string. GetInt reads a whole number from
+// any of them. If the value is not a whole number that fits in an int, it
+// returns 0.
 //
 // Parameters:
 //   - key: The key name in the config vars.
 //
 // Returns:
-//   - int: The value associated with the key, or 0 if the value is not of type int.
+//   - int: The value associated with the key, or 0 if it is missing or not a
+//     whole number that fits in an int.
 func (c *Config) GetInt(key string) int {
-	val, valType := c.GetVar(key)
-	if valType != "int" {
-		return 0
-	}
-	return val.(int)
+	i, _ := c.LookupInt(key)
+	return i
+}
+
+// LookupInt reads the value associated with the given key as an integer, the
+// way GetInt does, and reports whether it could: ok is false when the key is
+// missing or its value is not a whole number that fits in an int. Use it to
+// tell an explicit 0 from a missing or malformed value.
+func (c *Config) LookupInt(key string) (value int, ok bool) {
+	val, _ := c.GetVar(key)
+	return intValue(val)
 }
 
 // GetBool retrieves the value associated with the given key as a boolean.
-// If the value is not of type boolean, it returns false.
+// A var set only through the environment arrives as a string, so a string
+// that strconv.ParseBool accepts ("true", "false", "1", "0", "t", "f" and
+// their upper case forms) is read as the boolean it names. If the value is
+// neither, it returns false.
 //
 // Parameters:
 //   - key: The key name in the config vars.
 //
 // Returns:
-//   - bool: The boolean value associated with the key, or false if the value is not a boolean.
+//   - bool: The boolean value associated with the key, or false if it is
+//     missing or not a boolean.
 func (c *Config) GetBool(key string) bool {
-	val, valType := c.GetVar(key)
-	if valType != "bool" {
-		return false
+	b, _ := c.LookupBool(key)
+	return b
+}
+
+// LookupBool reads the value associated with the given key as a boolean, the
+// way GetBool does, and reports whether it could: ok is false when the key is
+// missing or its value is not a boolean. Use it to tell an explicit false from
+// a missing or malformed value.
+func (c *Config) LookupBool(key string) (value bool, ok bool) {
+	val, _ := c.GetVar(key)
+	return boolValue(val)
+}
+
+// intValue converts a var to an int. Every integer and floating point kind is
+// accepted when it holds a whole number in range, and a string when
+// strconv.Atoi parses it after trimming spaces. A fraction, an out of range
+// number, NaN, an infinity or any other type is refused, rather than rounded
+// or wrapped, so a malformed setting reads as missing instead of as a
+// different number.
+func intValue(val interface{}) (int, bool) {
+	if s, ok := val.(string); ok {
+		// Atoi returns the clamped bound along with a range error.
+		i, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil {
+			return 0, false
+		}
+		return i, true
 	}
-	return val.(bool)
+	v := reflect.ValueOf(val)
+	switch v.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n := v.Int()
+		if n < math.MinInt || n > math.MaxInt {
+			return 0, false
+		}
+		return int(n), true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		n := v.Uint()
+		if n > math.MaxInt {
+			return 0, false
+		}
+		return int(n), true
+	case reflect.Float32, reflect.Float64:
+		f := v.Float()
+		// -2^63 and 2^63 are exact in a float64, unlike math.MaxInt64, so the
+		// bounds are compared as floats before converting.
+		if f != math.Trunc(f) || f < -(1<<63) || f >= 1<<63 {
+			return 0, false
+		}
+		n := int64(f)
+		if n < math.MinInt || n > math.MaxInt {
+			return 0, false
+		}
+		return int(n), true
+	}
+	return 0, false
+}
+
+// boolValue converts a var to a bool: a bool, or a string strconv.ParseBool
+// accepts after trimming spaces.
+func boolValue(val interface{}) (bool, bool) {
+	switch v := val.(type) {
+	case bool:
+		return v, true
+	case string:
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return false, false
+		}
+		return b, true
+	}
+	return false, false
 }
 
 // GetMap retrieves a value from the configuration as a map[string]interface{}.
@@ -216,53 +319,92 @@ func (c *Config) GetMap(key string) map[string]interface{} {
 }
 
 // GetStringSlice retrieves the value associated with the given key as a slice of strings.
-// If the value is not of type []string, it returns nil.
+// Both typed []string values and decoded config lists (such as YAML, JSON, or TOML
+// arrays stored as []interface{}) are accepted when every element is a string.
 //
 // Parameters:
 //   - key: The key name in the config vars.
 //
 // Returns:
-//   - []string: The value associated with the key as a slice of strings
-//   - nil: If the value is not of type []string or the key does not exist.
+//   - []string: The list of strings, or an empty slice for an explicit empty list
+//   - nil: If the key is missing, not a slice, or contains any non-string element.
 func (c *Config) GetStringSlice(key string) []string {
-	val, valType := c.GetVar(key)
-	if valType != "[]string" {
-		return nil
-	}
-	return val.([]string)
+	val, _ := c.GetVar(key)
+	return sliceOf(val, stringValue)
 }
 
 // GetIntSlice retrieves the value associated with the given key as a slice of integers.
-// If the value is not of type []int, it returns nil.
+// Both typed []int values and decoded config number lists (YAML int, JSON float64,
+// TOML int64) are accepted when every element is a whole number that fits in an int.
 //
 // Parameters:
 //   - key: The key name in the config vars.
 //
 // Returns:
-//   - []int: The value associated with the key as a slice of integers
-//   - nil: If the value is not of type []int or the key does not exist.
+//   - []int: The list of integers, or an empty slice for an explicit empty list
+//   - nil: If the key is missing, not a slice, or contains any non-integer,
+//     fractional, or out-of-range element.
 func (c *Config) GetIntSlice(key string) []int {
-	val, valType := c.GetVar(key)
-	if valType != "[]int" {
-		return nil
-	}
-	return val.([]int)
+	val, _ := c.GetVar(key)
+	return sliceOf(val, intSliceValue)
 }
 
 // GetBoolSlice retrieves a slice of boolean values from the configuration
-// based on the provided key. If the key does not exist or the value is not
-// of type []bool, it returns nil.
+// based on the provided key. Both typed []bool values and decoded config lists
+// (such as YAML, JSON, or TOML arrays stored as []interface{}) are accepted when
+// every element is a boolean.
 //
 // Parameters:
 //   - key: The key name in the config vars.
 //
 // Returns:
-//   - []bool: A slice of boolean values if the key exists and the value is of type []bool.
-//   - nil: If the key does not exist or the value is not of type []bool.
+//   - []bool: The list of booleans, or an empty slice for an explicit empty list
+//   - nil: If the key is missing, not a slice, or contains any non-boolean element.
 func (c *Config) GetBoolSlice(key string) []bool {
-	val, valType := c.GetVar(key)
-	if valType != "[]bool" {
+	val, _ := c.GetVar(key)
+	return sliceOf(val, strictBoolValue)
+}
+
+// sliceOf converts val (either an existing []T or any non-nil slice whose
+// elements all satisfy convert) into a []T.
+func sliceOf[T any](val interface{}, convert func(interface{}) (T, bool)) []T {
+	if val == nil {
 		return nil
 	}
-	return val.([]bool)
+	if s, ok := val.([]T); ok {
+		return s
+	}
+	rv := reflect.ValueOf(val)
+	if rv.Kind() != reflect.Slice || rv.IsNil() {
+		return nil
+	}
+	n := rv.Len()
+	out := make([]T, n)
+	for i := range n {
+		elem, ok := convert(rv.Index(i).Interface())
+		if !ok {
+			return nil
+		}
+		out[i] = elem
+	}
+	return out
+}
+
+func stringValue(val interface{}) (string, bool) {
+	s, ok := val.(string)
+	return s, ok
+}
+
+func intSliceValue(val interface{}) (int, bool) {
+	// Scalar GetInt accepts numeric strings for PVTR_* env vars, which cannot
+	// represent config lists; reject strings here so mixed lists like [80, "443"] return nil.
+	if reflect.ValueOf(val).Kind() == reflect.String {
+		return 0, false
+	}
+	return intValue(val)
+}
+
+func strictBoolValue(val interface{}) (bool, bool) {
+	b, ok := val.(bool)
+	return b, ok
 }

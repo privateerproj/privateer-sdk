@@ -7,10 +7,10 @@ defaults.
 
 ## Harness keys
 
-These drive the harness (`pvtr install` / `publish` / `run` / `list`), not a
-plugin serving itself. Their flags sit on the CLI root, except `--concurrency`,
-which only affects `pvtr run` (the flag also appears on plugin binaries, which
-share the flag set, but a plugin serving itself ignores it).
+These drive the harness (`pvtr install` / `uninstall` / `publish` / `run` /
+`list`), not a plugin serving itself. Their flags sit on the CLI root, except
+`--concurrency`, which only affects `pvtr run` (the flag also appears on plugin
+binaries, which share the flag set, but a plugin serving itself ignores it).
 
 <!-- markdownlint-disable MD013 -->
 
@@ -18,12 +18,28 @@ share the flag set, but a plugin serving itself ignores it).
 | --- | --- | --- | --- | --- |
 | `hub-url` | `--hub-url` | `PVTR_HUB_URL` | `https://hub.grc.store` | Hub base URL. Registry host is discovered from it. |
 | `autoinstall` | `--autoinstall` | `PVTR_AUTOINSTALL` | `false` | Auto-install missing plugins before `pvtr run`. |
+| `require-signed-plugins` | `--require-signed-plugins` | `PVTR_REQUIRE_SIGNED_PLUGINS` | `false` | Refuse local installs, and have `pvtr run` and `pvtr benchmark` refuse plugins not recorded as signature-verified with a binary digest in `plugins.json`. Trusts `plugins.json`: anyone who can edit it can bypass this, so keep the binaries directory writable only by you. "Signed" means a valid signature from some identity: a first install where the hub declares no identity accepts any valid signer. With it on, `pvtr benchmark <path>` only accepts a binary installed in `plugins.json`. |
 | `concurrency` | `pvtr run --concurrency` | `PVTR_CONCURRENCY` | `1` | Max plugins to run at once. `1` is sequential; `0` means one per CPU. Explicit values are capped at `100` or the CPU count, whichever is larger. Negative or non-integer values are rejected as bad usage. Above `1`, plugin console output may interleave. |
 | `binaries-path` | -- | `PVTR_BINARIES_PATH` | -- | Plugin install directory. Config/env only. |
 | `benchmark` | -- | `PVTR_BENCHMARK` | `false` | Time the loader and every step; write `benchmark.json` next to results. Set by `pvtr benchmark`; env only for direct plugin runs. |
 | `benchmark-payload-only` | -- | `PVTR_BENCHMARK_PAYLOAD_ONLY` | `false` | Time the loader only and skip assessment steps. Ignored unless `benchmark` is set. |
 
 <!-- markdownlint-enable MD013 -->
+
+`pvtr benchmark --json` writes the benchmark report to stdout and sends plugin
+console output to stderr.
+
+Benchmarks with the same `--write-directory` and `--target` run in turn so each
+command reads its own report. The target directory keeps a `.benchmark.lock`
+file alongside `benchmark.json`. A benchmark waiting for the lock can be
+cancelled. Use an output filesystem that supports file locking.
+
+Install and uninstall commands that share a `binaries-path` take turns updating
+the manifest and its binaries. Privateer keeps a `.plugins.lock` file in that
+directory for these updates. The operating system releases the lock when the
+writer exits. An install or uninstall waiting for the lock can be cancelled.
+Install and uninstall stop if the filesystem cannot provide the required file
+lock, which can happen on some NFS mounts.
 
 Example `config.yml`:
 
@@ -36,6 +52,68 @@ targets:
     plugin: ossf/pvtr-github-repo-scanner
     version: 1.4.0   # optional; omit for the latest installed version
 ```
+
+## Plugin keys
+
+These are read by a plugin serving itself (`config.NewConfig`), not by the
+harness. Keys marked *per target* can also be set on a target entry: a
+non-empty target value wins over the top-level one. An explicit target
+`invasive` value (`true` or `false`) overrides the top-level setting, and
+`PVTR_INVASIVE` overrides both for every target. A `PVTR_INVASIVE` value that
+is not a boolean turns `invasive` off. `vars` merges the two instead (see
+[Plugin vars](#plugin-vars)).
+
+<!-- markdownlint-disable MD013 -->
+
+| Config key | Flag | Env var | Default | Purpose |
+| --- | --- | --- | --- | --- |
+| `write` | `--write` | `PVTR_WRITE` | `true` | Write result files. Disabling it does not disable log files. |
+| `output` | `-o`, `--output` | `PVTR_OUTPUT` | `yaml` | Result format: `yaml`, `json`, `sarif` or `gemara`. |
+| `include-payload` | `--include-payload` | `PVTR_INCLUDE_PAYLOAD` | `false` | Include the raw evaluated payload in the results (large; useful for tracing). A payload the output format cannot encode, such as one holding an HTTP client or a func, is left out with an error in the log, and the results are still written. |
+| `write-directory` | `-w`, `--write-directory` | `PVTR_WRITE_DIRECTORY` | `evaluation_results` | Directory for the run's logs and results, under a directory named for the target. |
+| `loglevel` | `-l`, `--loglevel` | `PVTR_LOGLEVEL` | `error` | `trace`, `debug`, `info`, `warn`, `error` or `off`. Per target. |
+| `invasive` | -- | `PVTR_INVASIVE` | `false` | Let assessment steps apply and revert changes to the target. Changes are reverted after each catalog, the latest first, and also when a step panics or the run is interrupted, before the plugin exits. Per target. |
+| `policy.catalogs` | -- | -- | -- | Control catalogs the target evaluates, in run order. Each entry is a full `<namespace>/<id>@<version>` coordinate, a bare `<namespace>/<id>` when the plugin declares one version of it, or a catalog id. Required for a target. Per target. |
+| `policy.applicability` | -- | -- | -- | Applicability values the target's requirements are matched against; a requirement listing none of them is not evaluated. Required for a target. Per target. |
+| `vars` | -- | `PVTR_VARS_<KEY>` | -- | Plugin settings. A target's `vars` override the top-level ones, and `PVTR_TARGETS_<TARGET>_VARS_<KEY>` overrides one target. See [Plugin vars](#plugin-vars). |
+
+<!-- markdownlint-enable MD013 -->
+
+The `ai_*` keys a plugin reads are listed in [AI-assisted assessments](ai-assist.md).
+
+If a plugin registers a nil step, `output: gemara` lists it as
+`Assessment step is nil`. An applicable assessment with a nil step reports
+`Unknown` with zero steps executed, including when benchmarking is enabled.
+
+When two controls use the same requirement ID, they share the steps registered
+for that ID. Each assessment reports its own catalog recommendation and any
+validation failure for its own requirement, including for imported controls.
+
+## Plugin vars
+
+A plugin's settings are the `vars` of its target, on top of the top-level
+`vars`. The environment overrides both: `PVTR_VARS_<KEY>` for every target and
+`PVTR_TARGETS_<TARGET>_VARS_<KEY>` for one, with the key in upper case and `-`
+and `.` written as `_`.
+
+Var names match without regard to case. Viper stores the keys of a config
+file in lower case, so a var written `apiToken` is kept as `apitoken`;
+`config.Config`'s getters and a plugin's required vars still find it as
+`apiToken`. A plugin that reads `Config.Vars` directly sees the lower case
+name.
+
+The type a value arrives as depends on where it was set. A YAML config gives
+`2` as an int, a JSON config as a float64, a TOML config as an int64, and a
+var set only in the environment gives the string `"2"`. Plugins read vars
+through `config.Config`, whose `GetInt` reads a whole number from any of
+these, and whose `GetBool` reads a bool or a string such as `true` or `0`. A
+value that is not one of those, such as `2.5` for `GetInt`, reads as `0` or
+`false`. `LookupInt` and `LookupBool` also report whether the value was there
+and well formed, to tell an explicit `0` or `false` from a missing one.
+`GetStringSlice`, `GetIntSlice`, and `GetBoolSlice` read lists decoded from
+YAML, JSON, or TOML configs, returning `nil` if the key is missing, not a
+slice, or contains any element of an unexpected type. A list can't come from
+the environment: an env var that overrides a list var makes these return `nil`.
 
 ## Targets and the legacy `services` alias
 
@@ -51,8 +129,9 @@ Resolution rules:
 - A non-empty `targets:` map replaces `services:` entirely; the two maps are
   never merged. An empty or absent `targets:` falls back to `services:`.
 
-Prefer `targets:` and `--target` in new configs; `--target` has no shorthand
-because `-t` belongs to `--test-suites`.
+Prefer `targets:` and `--target` in new configs. `--target` has no shorthand:
+`-t` is the shorthand of the deprecated `--test-suites`, which has no effect,
+so `-t my-target` prints a warning and does not choose a target.
 
 ### Targeted runs
 
@@ -71,6 +150,40 @@ requested but not installed are reported together in a single error; with
 that fails to install. `pvtr install --from-config` always installs the whole
 config regardless of any target setting.
 
+### Stopping a run
+
+`harness.Run` stops when its context is done. For Ctrl-C or another signal
+to stop a run this way, the harness has to cancel that context when the
+signal arrives; a harness that exits on the signal instead stops nothing
+here.
+
+Once the context is done, no target starts, and the run exits `2` (Aborted)
+unless it already had a worse result. A plugin that has not started its run
+yet is stopped before it evaluates anything. A running plugin built with
+this SDK is sent an interrupt: it finishes the control it is on, reverts its
+invasive changes, writes the results it has, and exits Aborted. A catalog it
+left partly evaluated is written with result `Unknown` (or `Failed`, if a
+control that ran failed), never as a pass. A plugin built with an older SDK
+ignores the interrupt and finishes its run. Windows cannot send the
+interrupt, so there a running plugin finishes its run too.
+
+A harness that is killed cannot send the interrupt. A plugin built with this
+SDK notices within about a second that the harness is gone, stops the same way,
+and its process exits. Its output is discarded from then on, but its log file
+is still written.
+
+When a terminal closes, it sends SIGHUP to the harness and its plugins. A plugin
+built with this SDK treats that as an interrupt, unless SIGHUP is ignored, as
+it is under `nohup`.
+
+A harness that cannot wait can kill every plugin with
+`hcplugin.CleanupClients`, but a killed plugin reverts nothing.
+
+The `benchmark` command stops the same way when its command's context is
+done: it starts no plugin run, or interrupts the running plugin and waits for
+it, then exits `2` (Aborted) without a report, since an interrupted run has
+no complete timings.
+
 ## Publishing from CI
 
 `pvtr publish` needs two independent tokens:
@@ -82,8 +195,72 @@ config regardless of any target setting.
    token with audience `sigstore` in `SIGSTORE_ID_TOKEN`, or auto-detected in
    GitHub Actions. Resolved by clientkit's `keyless.Identity`.
 
-GitHub Actions needs no extra config beyond `permissions: id-token: write` and
-a `PVTR_TOKEN` secret. CircleCI is unsupported for keyless signing: its OIDC
-audience is locked to the org and cannot be `sigstore`. Provider-specific
-guidance for GitLab, Buildkite and GCP is tracked in
+CircleCI is unsupported for keyless signing: its OIDC audience is locked to the
+org and cannot be `sigstore`. Provider-specific guidance for GitLab, Buildkite
+and GCP is tracked in
 [privateer-sdk#291](https://github.com/privateerproj/privateer-sdk/issues/291).
+
+### GitHub Actions
+
+In GitHub Actions both tokens come from the workflow's OIDC provider, so there
+is no secret to store. Grant `id-token: write` on the publish job only, not at
+the workflow level, so no other job in the workflow can mint tokens for your
+repository.
+
+- `PVTR_TOKEN` is a GitHub OIDC token minted for the hub's CI audience. The hub
+  lists that audience as `ci_audience` at
+  `<hub-url>/.well-known/grc-store-configuration`. The hub accepts the token
+  only if your repository is a trusted publisher for the plugin's namespace
+  (the `Publisher` set in the plugin's `main.go`).
+- The signing token needs no step. When `SIGSTORE_ID_TOKEN` is unset,
+  `pvtr publish` detects GitHub Actions and requests its own token with
+  audience `sigstore`.
+
+The publish job, trimmed to the parts that matter:
+
+```yaml
+permissions: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PVTR_HUB_URL: https://hub.grc.store
+    steps:
+      # checkout, setup-go, install pvtr, goreleaser build
+      - name: publish
+        run: |
+          set -euo pipefail
+          audience=$(curl -fsSL "${PVTR_HUB_URL}/.well-known/grc-store-configuration" | jq -er '.ci_audience // empty')
+          audience_uri=$(jq -rn --arg a "$audience" '$a|@uri')
+          PVTR_TOKEN=$(curl -fsSL \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${audience_uri}" | jq -er '.value // empty')
+          echo "::add-mask::${PVTR_TOKEN}"
+          export PVTR_TOKEN
+          pvtr publish
+```
+
+Generated plugins ship the full workflow as
+[`publish-plugin.yaml`](https://github.com/privateerproj/plugin-generator-templates/blob/main/.github/workflows/publish-plugin.yaml).
+It runs only on `workflow_dispatch` on purpose: the first successful publish
+pins the plugin's signer identity to that workflow file, so every later
+publish has to come from the same file.
+
+### Staging and sync
+
+`pvtr publish` pushes the plugin to its staging repository,
+`staging/<namespace>/plugins/<id>`, and then calls plugin sync. The hub checks
+the staged copy, copies it into the served `<namespace>/plugins/<id>` and
+lists the version; only the hub writes the served repository. Sync copies
+every new binary through the hub, so it can take a few minutes.
+
+| Sync answer | What happened | What to do |
+|---|---|---|
+| `413 body_too_large` | The version is over 512 MiB of distinct blobs or 64 blobs. The hub deleted the staged upload. | Shrink the build, then publish again. |
+| `409 plugin_version_immutable` | The version is already published with different content. The hub deleted the staged upload. | Publish a new version. |
+| `503` | No promotion slot is free, or the hub could not finish the copy. pvtr waits and retries a `503` that carries `Retry-After`, up to 12 times, before it stops. | Re-run the publish. The staged upload is kept for about 24 hours. |
+| No answer | The copy was cut off, for example by a hub restart. | Re-run the publish. |

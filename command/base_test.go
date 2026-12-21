@@ -1,6 +1,8 @@
 package command
 
 import (
+	"bytes"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -295,5 +297,100 @@ func TestReadConfig_HyphenatedKeyViaUnderscoredEnv(t *testing.T) {
 	ReadConfig()
 	if viper.GetString("write-directory") != "/tmp/test-output" {
 		t.Errorf("expected '/tmp/test-output', got %q", viper.GetString("write-directory"))
+	}
+}
+
+func TestReadConfig_MissingDefaultConfigDoesNotLogError(t *testing.T) {
+	resetViper()
+	emptyDir := t.TempDir()
+	origDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origDir) }()
+	if err := os.Chdir(emptyDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", emptyDir)
+	t.Setenv("USERPROFILE", emptyDir)
+
+	var logBuf bytes.Buffer
+	origWriter := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origWriter)
+
+	ReadConfig()
+
+	if logBuf.Len() > 0 {
+		t.Errorf("expected no log output when default config is missing, got: %s", logBuf.String())
+	}
+}
+
+func TestReadConfig_ExplicitMissingConfigLogsError(t *testing.T) {
+	resetViper()
+	var logBuf bytes.Buffer
+	origWriter := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origWriter)
+
+	viper.Set("config", filepath.Join(t.TempDir(), "nonexistent.yml"))
+	ReadConfig()
+
+	if !strings.Contains(logBuf.String(), "[ERROR]") {
+		t.Errorf("expected [ERROR] in log output for explicit missing config, got: %s", logBuf.String())
+	}
+}
+
+// --test-suites and --silent are accepted but read by nothing, so a run says
+// so when one is used, and help leaves them out.
+func TestSetRunFlags_DeprecatesFlagsWithNoEffect(t *testing.T) {
+	for _, tc := range []struct {
+		name, arg, replacement string
+	}{
+		{name: "test-suites", arg: "-t", replacement: "use --target"},
+		{name: "test-suites", arg: "--test-suites", replacement: "use --target"},
+		{name: "silent", arg: "--silent", replacement: "use --loglevel"},
+	} {
+		t.Run(tc.arg, func(t *testing.T) {
+			resetViper()
+			t.Cleanup(func() {
+				viper.Reset()
+				config.BindTargetFlags(nil)
+			})
+			ran := false
+			cmd := &cobra.Command{Use: "run", Run: func(*cobra.Command, []string) { ran = true }}
+			SetRunFlags(cmd)
+
+			flag := cmd.PersistentFlags().Lookup(tc.name)
+			if flag == nil {
+				t.Fatalf("expected --%s to stay registered, so existing scripts keep working", tc.name)
+			}
+			if !strings.Contains(flag.Deprecated, tc.replacement) {
+				t.Errorf("--%s deprecation = %q, want it to say %q", tc.name, flag.Deprecated, tc.replacement)
+			}
+
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+			args := []string{tc.arg}
+			if tc.name == "test-suites" {
+				args = append(args, "my-target")
+			}
+			cmd.SetArgs(args)
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("run with %s: %v", tc.arg, err)
+			}
+			if !ran {
+				t.Errorf("run with %s did not run", tc.arg)
+			}
+			want := "Flag --" + tc.name + " has been deprecated, " + flag.Deprecated
+			if !strings.Contains(errOut.String()+out.String(), want) {
+				t.Errorf("run with %s printed out=%q err=%q, want the warning %q", tc.arg, out.String(), errOut.String(), want)
+			}
+
+			if usage := cmd.UsageString(); strings.Contains(usage, "--"+tc.name) {
+				t.Errorf("help still lists --%s:\n%s", tc.name, usage)
+			}
+		})
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -11,6 +12,8 @@ import (
 	"github.com/hashicorp/go-hclog"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
+
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 )
 
 // cleanupTmpDir removes a temp dir used by a test. On Windows, log files may
@@ -646,6 +649,75 @@ services:
 	}
 }
 
+func TestNewConfig_ErrorListsDefinedTargetsWhenNameIsNotOne(t *testing.T) {
+	const cfgYAML = `
+targets:
+  myService1:
+    vars:
+      owner: example
+    policy:
+      catalogs: ["FINOS-CCC"]
+      applicability: ["tlp_green"]
+  other-target:
+    vars:
+      owner: example
+`
+	tests := []struct {
+		name     string
+		running  string
+		wantHint bool
+	}{
+		{name: "name not in targets", running: "my-target", wantHint: true},
+		// other-target has no policy, so these reach the invalid-policy
+		// branch where undefinedTargetHint runs.
+		{name: "name matches a policy-less target", running: "other-target"},
+		{name: "name matches a policy-less target ignoring case", running: "OTHER-TARGET"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			viper.SetConfigType("yaml")
+			if err := viper.ReadConfig(bytes.NewBufferString(cfgYAML)); err != nil {
+				t.Fatalf("failed to read config: %v", err)
+			}
+			viper.Set("target", tt.running)
+
+			cfg := NewConfig(nil)
+			if tt.wantHint {
+				want := `target "my-target" is not defined under targets (defined: myservice1, other-target)`
+				if cfg.Error == nil || !strings.Contains(cfg.Error.Error(), want) {
+					t.Fatalf("error = %v, want it to contain %q", cfg.Error, want)
+				}
+				return
+			}
+			if cfg.Error == nil {
+				t.Fatal("error = nil, want the invalid policy error for the policy-less target")
+			}
+			want := "invalid policy for service " + tt.running + ". applicability=0 catalogs=0"
+			if cfg.Error.Error() != want {
+				t.Errorf("error = %q, want %q", cfg.Error, want)
+			}
+		})
+	}
+}
+
+func TestNewConfig_NoTargetHintWhenConfigDefinesNoTargets(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	viper.SetConfigType("yaml")
+	if err := viper.ReadConfig(bytes.NewBufferString("loglevel: debug\n")); err != nil {
+		t.Fatalf("failed to read config: %v", err)
+	}
+	viper.Set("target", "my-target")
+
+	cfg := NewConfig(nil)
+	want := "invalid policy for service my-target. applicability=0 catalogs=0"
+	if cfg.Error == nil || cfg.Error.Error() != want {
+		t.Fatalf("error = %v, want %q", cfg.Error, want)
+	}
+}
+
 func TestNewConfig_DoesNotInheritBoundFlagDefaultIntoVars(t *testing.T) {
 	viper.Reset()
 	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
@@ -733,6 +805,86 @@ func TestSanitizeVars(t *testing.T) {
 				t.Errorf("sanitizeVars(%q) = %q, want %q", tc.key, result[tc.key], tc.expected)
 			}
 		})
+	}
+}
+
+func TestSanitizeVarsNested(t *testing.T) {
+	vars := map[string]interface{}{
+		"github": map[string]interface{}{
+			"token":    "gh-secret",
+			"username": "octocat",
+			"nested": map[string]interface{}{
+				"client_secret": "shh",
+			},
+		},
+		"endpoints": []interface{}{
+			map[string]interface{}{
+				"apikey":  "leaked-key",
+				"name":    "svc",
+				"headers": map[string]interface{}{"authorization": "Bearer abc123"},
+			},
+		},
+		"safe": "value",
+	}
+
+	result := sanitizeVars(vars)
+
+	// The sanitizer must copy, never mutate: callers keep using the live
+	// vars map after logging, and clobbering it would break config.Vars.
+	if vars["github"].(map[string]interface{})["token"] != "gh-secret" {
+		t.Error("sanitizeVars mutated its input")
+	}
+
+	github, ok := result["github"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected github to remain a map, got %T", result["github"])
+	}
+	if github["token"] != "REDACTED" {
+		t.Errorf("nested token = %v, want REDACTED", github["token"])
+	}
+	if github["username"] != "octocat" {
+		t.Errorf("nested username = %v, want octocat", github["username"])
+	}
+	nested, ok := github["nested"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected github.nested to remain a map, got %T", github["nested"])
+	}
+	if nested["client_secret"] != "REDACTED" {
+		t.Errorf("deeply nested client_secret = %v, want REDACTED", nested["client_secret"])
+	}
+
+	endpoints, ok := result["endpoints"].([]interface{})
+	if !ok {
+		t.Fatalf("expected endpoints to remain a slice, got %T", result["endpoints"])
+	}
+	ep, ok := endpoints[0].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected endpoints[0] to remain a map, got %T", endpoints[0])
+	}
+	if ep["apikey"] != "REDACTED" {
+		t.Errorf("apikey inside slice = %v, want REDACTED", ep["apikey"])
+	}
+	if ep["name"] != "svc" {
+		t.Errorf("name inside slice = %v, want svc", ep["name"])
+	}
+	headers, ok := ep["headers"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected endpoints[0].headers to remain a map, got %T", ep["headers"])
+	}
+	if headers["authorization"] != "REDACTED" {
+		t.Errorf("authorization header = %v, want REDACTED", headers["authorization"])
+	}
+
+	// A sensitive top-level key must redact its entire subtree
+	sensitiveSubtree := sanitizeVars(map[string]interface{}{
+		"github_token": map[string]interface{}{"user": "u", "value": "v"},
+	})
+	if sensitiveSubtree["github_token"] != "REDACTED" {
+		t.Errorf("value under sensitive key = %v, want REDACTED", sensitiveSubtree["github_token"])
+	}
+
+	if result["safe"] != "value" {
+		t.Errorf("safe = %v, want value", result["safe"])
 	}
 }
 
@@ -850,6 +1002,51 @@ func TestSetupLoggingFilesAndDirectories(t *testing.T) {
 
 	if writer == nil {
 		t.Error("expected writer to be set")
+	}
+}
+
+func TestSetupLoggingFilesAndDirectories_NoExtraFDLeak(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("/proc/self/fd is only available on Linux")
+	}
+
+	tmpDir := t.TempDir()
+	logFilePath := filepath.Join(tmpDir, "nested", "service.log")
+
+	c := Config{
+		WriteDirectory: tmpDir,
+		Write:          true,
+		LogLevel:       "Error",
+	}
+	writer := c.setupLoggingFilesAndDirectories(logFilePath)
+	if writer == nil {
+		t.Fatal("expected writer to be set")
+	}
+
+	resolvedLogPath, err := filepath.EvalSymlinks(logFilePath)
+	if err != nil {
+		t.Fatalf("failed to resolve log file path: %v", err)
+	}
+
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("failed to read /proc/self/fd: %v", err)
+	}
+
+	var openCount int
+	for _, entry := range entries {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if err != nil {
+			continue
+		}
+		if target == resolvedLogPath {
+			openCount++
+		}
+	}
+	runtime.KeepAlive(writer)
+
+	if openCount != 1 {
+		t.Errorf("expected exactly 1 open file descriptor pointing to %s, got %d", resolvedLogPath, openCount)
 	}
 }
 
@@ -1141,4 +1338,394 @@ targets:
 			t.Errorf("Vars[api_key] = %v, want 'secret-from-env'", got)
 		}
 	})
+}
+
+func TestNewConfig_MultipleValidationErrorsJoined(t *testing.T) {
+	t.Run("Combines policy error and missing required variables", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+
+		viper.Set("target", "service-a")
+		viper.Set("targets.service-a.policy.catalogs", []string{})
+		viper.Set("targets.service-a.policy.applicability", []string{})
+
+		cfg := NewConfig([]string{"missing-token"})
+		if cfg.Error == nil {
+			t.Fatal("expected error, got nil")
+		}
+
+		errMsg := cfg.Error.Error()
+		if !strings.Contains(errMsg, "invalid policy for service service-a") {
+			t.Errorf("expected error to contain policy validation failure, got: %q", errMsg)
+		}
+		if !strings.Contains(errMsg, "missing required variables: [missing-token]") {
+			t.Errorf("expected error to contain missing variables failure, got: %q", errMsg)
+		}
+	})
+
+	t.Run("Combines policy error, missing vars, and bad output type", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+
+		viper.Set("target", "service-b")
+		viper.Set("output", "unsupported-format")
+		viper.Set("targets.service-b.policy.catalogs", []string{})
+		viper.Set("targets.service-b.policy.applicability", []string{})
+
+		cfg := NewConfig([]string{"required-key"})
+		if cfg.Error == nil {
+			t.Fatal("expected error, got nil")
+		}
+
+		errMsg := cfg.Error.Error()
+		if !strings.Contains(errMsg, "invalid policy for service service-b") {
+			t.Errorf("expected error to contain policy validation failure, got: %q", errMsg)
+		}
+		if !strings.Contains(errMsg, "missing required variables: [required-key]") {
+			t.Errorf("expected error to contain missing variables failure, got: %q", errMsg)
+		}
+		if !strings.Contains(errMsg, "bad output type") {
+			t.Errorf("expected error to contain bad output type failure, got: %q", errMsg)
+		}
+	})
+}
+
+func TestNewConfig_LogLevelPrecedence(t *testing.T) {
+	baseYAML := `
+loglevel: info
+targets:
+  my-target:
+    loglevel: warn
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+	legacyYAML := `
+loglevel: info
+services:
+  my-service:
+    loglevel: warn
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+	topOnlyYAML := `
+loglevel: info
+targets:
+  my-target:
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+	noLevelYAML := `
+targets:
+  my-target:
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+
+	cases := []struct {
+		name        string
+		yaml        string
+		target      string
+		flagArgs    []string
+		env         string
+		magicCookie string
+		bindFlag    bool
+		want        string
+	}{
+		{
+			name:     "explicit --loglevel beats env, target, and top-level",
+			yaml:     baseYAML,
+			target:   "my-target",
+			flagArgs: []string{"--loglevel=debug"},
+			env:      "trace",
+			bindFlag: true,
+			want:     "debug",
+		},
+		{
+			name:     "whitespace-padded --loglevel is trimmed",
+			yaml:     baseYAML,
+			target:   "my-target",
+			flagArgs: []string{"--loglevel", " debug "},
+			bindFlag: true,
+			want:     "debug",
+		},
+		{
+			name:     "explicit --loglevel matching default still beats target",
+			yaml:     baseYAML,
+			target:   "my-target",
+			flagArgs: []string{"--loglevel=error"},
+			bindFlag: true,
+			want:     "error",
+		},
+		{
+			name:     "PVTR_LOGLEVEL beats target, top-level, and unbound flag default",
+			yaml:     baseYAML,
+			target:   "my-target",
+			env:      "debug",
+			bindFlag: true,
+			want:     "debug",
+		},
+		{
+			name:     "PVTR_LOGLEVEL beats legacy services target loglevel",
+			yaml:     legacyYAML,
+			target:   "my-service",
+			env:      "trace",
+			bindFlag: true,
+			want:     "trace",
+		},
+		{
+			name:     "target loglevel beats top-level and flag default when flag and env are unset",
+			yaml:     baseYAML,
+			target:   "my-target",
+			bindFlag: true,
+			want:     "warn",
+		},
+		{
+			name:     "top-level loglevel beats flag default when target loglevel is unset",
+			yaml:     topOnlyYAML,
+			target:   "my-target",
+			bindFlag: true,
+			want:     "info",
+		},
+		{
+			name:     "empty --loglevel flag falls through to PVTR_LOGLEVEL",
+			yaml:     baseYAML,
+			target:   "my-target",
+			flagArgs: []string{"--loglevel="},
+			env:      "debug",
+			bindFlag: true,
+			want:     "debug",
+		},
+		{
+			name:     "empty PVTR_LOGLEVEL falls through to target loglevel",
+			yaml:     baseYAML,
+			target:   "my-target",
+			env:      "   ",
+			bindFlag: true,
+			want:     "warn",
+		},
+		{
+			name:     "flag default applies when no loglevel is configured",
+			yaml:     noLevelYAML,
+			target:   "my-target",
+			bindFlag: true,
+			want:     "error",
+		},
+		{
+			name:   "fallback Error applies when no flag or config is set",
+			yaml:   noLevelYAML,
+			target: "my-target",
+			want:   "Error",
+		},
+		{
+			name:        "old pvtr forwarding --loglevel=error under magic cookie does not shadow target loglevel",
+			yaml:        baseYAML,
+			target:      "my-target",
+			flagArgs:    []string{"--loglevel=error"},
+			magicCookie: "privateer.plugin",
+			bindFlag:    true,
+			want:        "warn",
+		},
+		{
+			name:        "old pvtr forwarding --loglevel=debug under magic cookie applies when target has no loglevel",
+			yaml:        topOnlyYAML,
+			target:      "my-target",
+			flagArgs:    []string{"--loglevel=debug"},
+			magicCookie: "privateer.plugin",
+			bindFlag:    true,
+			want:        "debug",
+		},
+		{
+			name:        "new pvtr passing PVTR_LOGLEVEL under magic cookie beats target loglevel",
+			yaml:        baseYAML,
+			target:      "my-target",
+			env:         "debug",
+			magicCookie: "privateer.plugin",
+			bindFlag:    true,
+			want:        "debug",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Reset()
+			configload.BindBaseFlags(nil)
+			t.Cleanup(func() {
+				viper.Reset()
+				configload.BindBaseFlags(nil)
+			})
+
+			t.Setenv("PVTR_LOGLEVEL", tc.env)
+			t.Setenv(pluginMagicCookieKey, tc.magicCookie)
+
+			if tc.bindFlag {
+				fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+				fs.StringP("loglevel", "l", "error", "")
+				if err := fs.Parse(tc.flagArgs); err != nil {
+					t.Fatalf("parse flags: %v", err)
+				}
+				if err := viper.BindPFlag("loglevel", fs.Lookup("loglevel")); err != nil {
+					t.Fatalf("bind flag: %v", err)
+				}
+				configload.BindBaseFlags(fs)
+			}
+
+			viper.SetConfigType("yaml")
+			if err := viper.ReadConfig(bytes.NewBufferString(tc.yaml)); err != nil {
+				t.Fatalf("read config: %v", err)
+			}
+			viper.Set("target", tc.target)
+
+			cfg := NewConfig(nil)
+			if cfg.Error != nil {
+				t.Fatalf("unexpected config error: %v", cfg.Error)
+			}
+			if cfg.LogLevel != tc.want {
+				t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, tc.want)
+			}
+		})
+	}
+}
+
+func TestNewConfig_InvasivePrecedence(t *testing.T) {
+	topTrueTargetFalse := `
+invasive: true
+targets:
+  prod:
+    invasive: false
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+	legacyTopTrueTargetFalse := `
+invasive: true
+services:
+  prod:
+    invasive: false
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+	topTrueTargetOmitted := `
+invasive: true
+targets:
+  staging:
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+	topFalseTargetTrue := `
+invasive: false
+targets:
+  staging:
+    invasive: true
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+	neitherSet := `
+targets:
+  staging:
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+
+	cases := []struct {
+		name   string
+		yaml   string
+		target string
+		env    string
+		want   bool
+	}{
+		{
+			name:   "target invasive false overrides top-level invasive true",
+			yaml:   topTrueTargetFalse,
+			target: "prod",
+			want:   false,
+		},
+		{
+			name:   "legacy services target invasive false overrides top-level invasive true",
+			yaml:   legacyTopTrueTargetFalse,
+			target: "prod",
+			want:   false,
+		},
+		{
+			name:   "target omitting invasive inherits top-level invasive true",
+			yaml:   topTrueTargetOmitted,
+			target: "staging",
+			want:   true,
+		},
+		{
+			name:   "target invasive true overrides top-level invasive false",
+			yaml:   topFalseTargetTrue,
+			target: "staging",
+			want:   true,
+		},
+		{
+			name:   "defaults to false when neither top-level nor target sets invasive",
+			yaml:   neitherSet,
+			target: "staging",
+			want:   false,
+		},
+		{
+			name:   "PVTR_INVASIVE true overrides target invasive false",
+			yaml:   topTrueTargetFalse,
+			target: "prod",
+			env:    "true",
+			want:   true,
+		},
+		{
+			name:   "PVTR_INVASIVE false overrides target invasive true",
+			yaml:   topFalseTargetTrue,
+			target: "staging",
+			env:    "false",
+			want:   false,
+		},
+		{
+			name:   "blank PVTR_INVASIVE fails closed to false",
+			yaml:   topTrueTargetOmitted,
+			target: "staging",
+			env:    "   ",
+			want:   false,
+		},
+		{
+			name:   "invalid PVTR_INVASIVE fails closed to false",
+			yaml:   topFalseTargetTrue,
+			target: "staging",
+			env:    "notabool",
+			want:   false,
+		},
+		{
+			name:   "no target uses top-level invasive",
+			yaml:   topTrueTargetFalse,
+			target: "",
+			want:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withEnvAwareViper(t)
+
+			t.Setenv("PVTR_INVASIVE", tc.env)
+
+			viper.SetConfigType("yaml")
+			if err := viper.ReadConfig(bytes.NewBufferString(tc.yaml)); err != nil {
+				t.Fatalf("read config: %v", err)
+			}
+			viper.Set("target", tc.target)
+
+			cfg := NewConfig(nil)
+			if cfg.Error != nil {
+				t.Fatalf("unexpected config error: %v", cfg.Error)
+			}
+			if cfg.Invasive != tc.want {
+				t.Errorf("Invasive = %v, want %v", cfg.Invasive, tc.want)
+			}
+		})
+	}
 }
