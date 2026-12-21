@@ -305,6 +305,26 @@ func TestFromConfig_FailureStopsStartingTheRest(t *testing.T) {
 	}
 }
 
+// A sibling woken by the failing install's cancel can return "context canceled"
+// before the failing install returns its own error, and errgroup keeps the
+// first one. The run must still report the failure that caused the cancel.
+func TestFirstFailure_PrefersTheCauseOverASiblingsCancel(t *testing.T) {
+	boom := errors.New("signature does not verify")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(fmt.Errorf("installing acme/p00: %w", boom))
+	sibling := fmt.Errorf("installing acme/p01: %w", context.Canceled)
+
+	err := firstFailure(ctx, sibling)
+	if !errors.Is(err, boom) || !strings.Contains(err.Error(), "installing acme/p00: ") {
+		t.Errorf("firstFailure() = %v, want the failure of acme/p00", err)
+	}
+
+	// With nothing cancelled there is no cause, so the error passed in stands.
+	if got := firstFailure(context.Background(), sibling); got != sibling {
+		t.Errorf("firstFailure() with no cause = %v, want %v", got, sibling)
+	}
+}
+
 // The cap on concurrent installs holds however many are missing.
 func TestFromConfig_NeverRunsMoreThanTheLimitAtOnce(t *testing.T) {
 	configureServicesWithPlugins(t, 20)

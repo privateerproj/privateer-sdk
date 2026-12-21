@@ -131,7 +131,7 @@ func FromConfig(ctx context.Context, w io.Writer, target string) error {
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return err
+		return firstFailure(runCtx, err)
 	}
 	if started < len(args) {
 		// Nothing failed, so the caller's own context ended the run. Say so,
@@ -140,6 +140,18 @@ func FromConfig(ctx context.Context, w io.Writer, target string) error {
 			len(args)-started, len(args), context.Cause(runCtx))
 	}
 	return nil
+}
+
+// firstFailure returns the error that ended the run. The install that failed
+// first cancels runCtx with its own error as the cause before it returns, but a
+// sibling woken by that cancel can return "context canceled" and reach the
+// errgroup first, which keeps whichever error arrives first. The cause holds
+// the real failure, so prefer it to waitErr.
+func firstFailure(runCtx context.Context, waitErr error) error {
+	if cause := context.Cause(runCtx); cause != nil {
+		return cause
+	}
+	return waitErr
 }
 
 // missingFromConfig resolves the active config's services to the deduped list of
