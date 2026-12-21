@@ -353,8 +353,10 @@ func (v *EvaluationOrchestrator) resolveImports(suite *EvaluationSuite) {
 		return
 	}
 	imported := getImportedControls(suite.source, v.referenceCatalogs)
-	if len(imported.unmatched) > 0 {
-		v.config.Logger.Warn("catalog imports reference no loaded catalog; those controls will not be evaluated", "catalog", suite.CatalogId, "unmatched", imported.unmatched)
+	// Logged at error level: the default level is error, and a run that skips
+	// imported controls otherwise looks complete to the user.
+	if len(imported.dropped) > 0 {
+		v.config.Logger.Error("catalog imports controls that will not be evaluated", "catalog", suite.CatalogId, "controls", imported.dropped, "unmatched_catalogs", imported.unmatched)
 	}
 	if len(imported.shadowed) > 0 {
 		v.config.Logger.Warn("catalog imports control ids it also defines; its own controls are evaluated", "catalog", suite.CatalogId, "controls", imported.shadowed)
@@ -386,6 +388,7 @@ type importedControls struct {
 	from       map[string]string          // control id -> reference id of the catalog it came from
 	catalogs   map[string]importedCatalog // reference id -> that catalog
 	unmatched  []string                   // import reference ids that matched no loaded catalog
+	dropped    []string                   // imported control ids that will not be evaluated
 	shadowed   []string                   // imported ids the importing catalog also defines; its own control is kept
 	duplicates []string                   // ids imported more than once; the first copy is kept
 }
@@ -413,9 +416,16 @@ func getImportedControls(catalog *gemara.ControlCatalog, referenceCatalogs map[s
 		key, refCatalog := findReferenceCatalog(referenceCatalogs, importEntry.ReferenceId)
 		if refCatalog == nil {
 			result.unmatched = append(result.unmatched, importEntry.ReferenceId)
+			for _, mapping := range importEntry.Entries {
+				result.dropped = append(result.dropped, mapping.ReferenceId)
+			}
 			continue
 		}
 		for _, mapping := range importEntry.Entries {
+			if !slices.ContainsFunc(refCatalog.Controls, func(c gemara.Control) bool { return c.Id == mapping.ReferenceId }) {
+				result.dropped = append(result.dropped, mapping.ReferenceId)
+				continue
+			}
 			for i := range refCatalog.Controls {
 				c := refCatalog.Controls[i]
 				if c.Id != mapping.ReferenceId {
