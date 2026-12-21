@@ -11,6 +11,12 @@ import (
 	"strings"
 )
 
+// maxResponseBytes caps how much of a provider's response Do reads. A model's
+// answer is at most tens of KiB, and the endpoint can be a custom base URL (a
+// gateway, a local server), so an unbounded read lets a misbehaving one fill
+// memory within the request timeout.
+const maxResponseBytes int64 = 8 << 20 // 8 MiB
+
 // Base is the shared foundation embedded by each adapter. It owns the HTTP
 // client, resolved base URL, and provider identity used in normalized errors.
 type Base struct {
@@ -93,7 +99,13 @@ func (b Base) Do(req *http.Request) ([]byte, *http.Response, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(resp.Body)
+	// Read one byte past the cap so an over-long body is reported as one, not
+	// silently cut, which would surface later as a JSON decode error.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err == nil && int64(len(body)) > maxResponseBytes {
+		err = fmt.Errorf("response is larger than the %d byte limit", maxResponseBytes)
+		body = nil
+	}
 	if err != nil {
 		return nil, resp, &Error{
 			Kind:     ErrorKindInvalidResponse,

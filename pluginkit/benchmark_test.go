@@ -601,3 +601,59 @@ func TestBenchmark_SuiteLoaderPayloadsCounted(t *testing.T) {
 		}
 	})
 }
+
+func TestBenchmarkReportPath(t *testing.T) {
+	for _, tc := range []struct {
+		service, want string
+	}{
+		{"test-service", "out/test-service/benchmark.json"},
+		{"owner/repo", "out/owner_repo/benchmark.json"},
+		{"../escape", "out/.._escape/benchmark.json"},
+		{"my service-1.2", "out/my service-1.2/benchmark.json"},
+	} {
+		if got := BenchmarkReportPath("out", tc.service); got != tc.want {
+			t.Errorf("BenchmarkReportPath(%q) = %q, want %q", tc.service, got, tc.want)
+		}
+	}
+}
+
+// A target named "owner/repo" has its report where the harness looks for it,
+// and nothing is created outside the write directory.
+func TestBenchmark_TargetNamedWithASeparator(t *testing.T) {
+	base := t.TempDir()
+	dir := path.Join(base, "write")
+
+	cfg := setBasicConfig()
+	cfg.Policy.ControlCatalogs = []string{"CCC.ObjStor"}
+	cfg.Write = false
+	cfg.WriteDirectory = dir
+	cfg.Benchmark = true
+	cfg.ServiceName = "../owner/repo"
+
+	orchestrator := benchmarkOrchestrator(cfg, map[string][]gemara.AssessmentStep{
+		"CCC.Core.C01.TR01": {step_Pass},
+	})
+	if err := orchestrator.Mobilize(); err != nil {
+		t.Fatalf("Mobilize failed: %v", err)
+	}
+
+	reportPath := BenchmarkReportPath(dir, "../owner/repo")
+	data, err := os.ReadFile(reportPath)
+	if err != nil {
+		t.Fatalf("expected benchmark report at %s: %v", reportPath, err)
+	}
+	var report BenchmarkReport
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.ServiceName != "../owner/repo" {
+		t.Errorf("report names the service %q, want the name the user gave", report.ServiceName)
+	}
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "write" {
+		t.Errorf("%s holds %v, want only the write directory", base, entries)
+	}
+}
