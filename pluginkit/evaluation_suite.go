@@ -280,8 +280,23 @@ func (e *EvaluationSuite) restoreSteps() {
 	for _, evaluation := range e.EvaluationLog.Evaluations {
 		for _, assessment := range evaluation.AssessmentLogs {
 			assessment.Steps = e.steps[assessment.Requirement.EntryId]
+			if len(assessment.Steps) == 0 {
+				assessment.Steps = noSteps
+			}
 		}
 	}
+}
+
+// noSteps stands in for the steps of a requirement the plugin registered none
+// for. The Gemara schema requires every assessment to list at least one step,
+// so an empty list would make the evaluation log invalid.
+var noSteps = []gemara.AssessmentStep{noStepsRegistered}
+
+// noStepsRegistered reports a requirement with no steps as Unknown, so it
+// stays visible in the results and the run does not pass without it. Its name
+// is what the evaluation log lists as the step.
+func noStepsRegistered(interface{}) (gemara.Result, string, gemara.ConfidenceLevel) {
+	return gemara.Unknown, "no assessment steps are registered for this requirement", gemara.Undetermined
 }
 
 // timedSteps wraps each executed step in a closure that records its duration, name, and result.
@@ -372,6 +387,9 @@ func (e *EvaluationSuite) setupEvalLog(steps map[string][]gemara.AssessmentStep)
 			if e.config != nil && e.config.Benchmark {
 				reqSteps = e.timedSteps(control.Id, requirement.Id, reqSteps)
 			}
+			if len(reqSteps) == 0 {
+				reqSteps = noSteps
+			}
 
 			// NewAssessment rather than AddAssessment: AddAssessment also marks the
 			// control Failed when gemara's precheck rejects the assessment, and
@@ -392,8 +410,9 @@ func (e *EvaluationSuite) setupEvalLog(steps map[string][]gemara.AssessmentStep)
 				e.invalid[assessment] = reason
 			}
 
-			// Run's precheck reports an applicable requirement with no steps as
-			// Unknown; an inapplicable one is NotApplicable.
+			// The noStepsRegistered placeholder reports an applicable
+			// requirement with no steps as Unknown; an inapplicable one is
+			// NotApplicable.
 			if _, ok := steps[requirement.Id]; !ok {
 				if e.config != nil {
 					msg := fmt.Sprintf("requirement: %s, control %s+sel30", requirement.Id, control.Id)
