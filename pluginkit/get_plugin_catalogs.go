@@ -142,17 +142,19 @@ func checkAliases(data []byte) error {
 	if anchors.err != nil {
 		return anchors.err
 	}
-	for _, anchor := range anchors.nodes {
-		name := anchorName(anchor.Name)
-		finder := &aliasFinder{name: name}
-		ast.Walk(finder, anchor.Value)
-		if finder.found != nil {
-			return fmt.Errorf("malformed catalog YAML: alias *%q at line %d refers to the anchor that contains it",
-				name, finder.found.GetToken().Position.Line)
-		}
-	}
 	if len(anchors.nodes) == 0 {
 		return nil
+	}
+	if len(anchors.nodes) > maxAnchors {
+		return fmt.Errorf("malformed catalog YAML: more than %d anchors", maxAnchors)
+	}
+	var selfAlias error
+	finder := &selfAliasFinder{err: &selfAlias}
+	for _, doc := range file.Docs {
+		ast.Walk(finder, doc)
+	}
+	if selfAlias != nil {
+		return selfAlias
 	}
 	var extra int
 	counter := &aliasCounter{
@@ -210,18 +212,48 @@ func (c *anchorCollector) Visit(n ast.Node) ast.Visitor {
 	return c
 }
 
-type aliasFinder struct {
-	name  string
-	found ast.Node
+// maxAnchors bounds how many anchors a catalog may define. Sizing an anchor's
+// expanded subtree needs a walk of that subtree, so n nested anchors cost
+// O(n²) walks; real catalogs use few anchors, if any.
+const maxAnchors = 256
+
+// selfAliasFinder refuses an alias that refers to an anchor containing it: a
+// decoder follows that cycle until the goroutine stack overflows, which no
+// recover can catch. It carries the anchors open on the current path down the
+// walk (each Visit returns a child visitor), so one pass covers the document
+// instead of one walk per anchor.
+type selfAliasFinder struct {
+	scope *anchorScope
+	// err is shared by every visitor the walk derives, so the first match
+	// stops the rest and is seen by the caller.
+	err *error
 }
 
-func (f *aliasFinder) Visit(n ast.Node) ast.Visitor {
-	if f.found != nil {
+// anchorScope is one open anchor on the path, innermost first.
+type anchorScope struct {
+	name   string
+	parent *anchorScope
+}
+
+func (f *selfAliasFinder) Visit(n ast.Node) ast.Visitor {
+	if *f.err != nil {
 		return nil
 	}
-	if a, ok := n.(*ast.AliasNode); ok && a.Value != nil && anchorName(a.Value) == f.name {
-		f.found = a
-		return nil
+	switch n := n.(type) {
+	case *ast.AnchorNode:
+		return &selfAliasFinder{scope: &anchorScope{name: anchorName(n.Name), parent: f.scope}, err: f.err}
+	case *ast.AliasNode:
+		if n.Value == nil {
+			return f
+		}
+		name := anchorName(n.Value)
+		for s := f.scope; s != nil; s = s.parent {
+			if s.name == name {
+				*f.err = fmt.Errorf("malformed catalog YAML: alias *%q at line %d refers to the anchor that contains it",
+					name, n.GetToken().Position.Line)
+				return nil
+			}
+		}
 	}
 	return f
 }
