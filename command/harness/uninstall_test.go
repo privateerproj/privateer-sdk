@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/internal/configload"
+	"github.com/privateerproj/privateer-sdk/internal/install"
 )
 
 // uninstallBufWriter is a minimal Writer capturing output and recording Flush.
@@ -207,5 +208,18 @@ func TestUninstallCmd_PreservesErrorWhenFlushFails(t *testing.T) {
 	}
 	if _, err := os.Stat(binary); err != nil {
 		t.Errorf("failed uninstall changed the binary: %v", err)
+	}
+}
+
+// A plugin that is not installed is a usage error (exit 4), the same as for
+// outdated and update, not a generic failure (exit 1).
+func TestUninstallCmd_NotInstalledIsBadUsage(t *testing.T) {
+	installedPlugin(t)
+
+	for _, arg := range []string{"acme/missing", "acme/scanner@9.9.9"} {
+		_, err := runUninstallCmd(t, arg)
+		if !errors.Is(err, install.ErrNotInstalled) || ExitCode(err) != BadUsage {
+			t.Errorf("uninstall %s: got %v (exit %d), want ErrNotInstalled with BadUsage", arg, err, ExitCode(err))
+		}
 	}
 }
