@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -48,6 +50,10 @@ func (e *configUnreadableError) Unwrap() []error {
 // parallel pulls.
 const maxConcurrentInstalls = 4
 
+// installFromStore installs one grc.store coordinate. It is FromStore; tests
+// replace it so FromConfig's scheduling can be checked without a hub.
+var installFromStore = FromStore
+
 // FromConfig installs every plugin referenced by the active config that is not
 // already present in the local manifest. A non-empty target scopes that to the
 // single named service: other services' plugins are neither resolved nor
@@ -57,7 +63,8 @@ const maxConcurrentInstalls = 4
 // plugin field itself is refused. Missing plugins are resolved against
 // grc.store and installed concurrently, bounded by maxConcurrentInstalls. The
 // first failure cancels the remaining installs and is returned wrapped with its
-// coordinate.
+// coordinate. If ctx ends before every install has started, the plugins left
+// unstarted are reported with the context's error rather than as success.
 //
 // It is a no-op (returns nil) when no services are configured or every requested
 // plugin is already installed. Per-plugin progress is buffered and flushed to w
@@ -89,21 +96,62 @@ func FromConfig(ctx context.Context, w io.Writer, target string) error {
 	bufs := make([]bytes.Buffer, len(args))
 	var flushMu sync.Mutex
 
-	g, ctx := errgroup.WithContext(ctx)
-	g.SetLimit(maxConcurrentInstalls)
+	// A failed install cancels runCtx itself, before its slot is released. With
+	// errgroup.WithContext the cancel only happens after the function returns,
+	// and by then the slot is free: the loop could take it, see a live context
+	// and start one more install that could only fail. The slots are held here
+	// rather than by g.SetLimit for the same reason, so the context can be
+	// checked once a slot is held.
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var g errgroup.Group
+	slots := make(chan struct{}, maxConcurrentInstalls)
+	started := 0
 	for i, arg := range args {
+		select {
+		case slots <- struct{}{}:
+		case <-runCtx.Done():
+		}
+		if runCtx.Err() != nil {
+			break // leave the rest unstarted; Wait or the cause reports why
+		}
+		started++
 		g.Go(func() error {
-			err := FromStore(ctx, &bufs[i], arg)
+			defer func() { <-slots }()
+			err := installFromStore(runCtx, &bufs[i], arg)
 			flushMu.Lock()
 			_, _ = io.Copy(w, &bufs[i])
 			flushMu.Unlock()
 			if err != nil {
-				return fmt.Errorf("installing %s: %w", arg, err)
+				err = fmt.Errorf("installing %s: %w", arg, err)
+				cancel(err) // before the deferred release above
+				return err
 			}
 			return nil
 		})
 	}
-	return g.Wait()
+	if err := g.Wait(); err != nil {
+		return firstFailure(runCtx, err)
+	}
+	if started < len(args) {
+		// Nothing failed, so the caller's own context ended the run. Say so,
+		// rather than return nil as if every plugin had been installed.
+		return fmt.Errorf("installing from config: %d of %d plugins were not started: %w",
+			len(args)-started, len(args), context.Cause(runCtx))
+	}
+	return nil
+}
+
+// firstFailure returns the error that ended the run. The install that failed
+// first cancels runCtx with its own error as the cause before it returns, but a
+// sibling woken by that cancel can return "context canceled" and reach the
+// errgroup first, which keeps whichever error arrives first. The cause holds
+// the real failure, so prefer it to waitErr.
+func firstFailure(runCtx context.Context, waitErr error) error {
+	if cause := context.Cause(runCtx); cause != nil {
+		return cause
+	}
+	return waitErr
 }
 
 // missingFromConfig resolves the active config's services to the deduped list of
@@ -123,9 +171,13 @@ func missingFromConfig(target string) ([]string, error) {
 
 	// Dedupe by name@version so two services pinning the same plugin+version
 	// install it once (mirrors the run-time resolver's dedupe key).
+	// Go ranges over a map in a different order every time. Sorted, the same
+	// config installs its plugins, prints them and reports a failure in the
+	// same order on every run.
+	serviceNames := slices.Sorted(maps.Keys(services))
 	seen := make(map[string]bool)
 	var args []string
-	for serviceName := range services {
+	for _, serviceName := range serviceNames {
 		// Fold case to match planRun's target scoping (command/run.go).
 		if target != "" && !strings.EqualFold(serviceName, target) {
 			continue
