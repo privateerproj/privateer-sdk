@@ -195,15 +195,8 @@ func NewConfig(requiredVars []string) Config {
 	if serviceName == "" {
 		serviceName = defaultServiceName
 	}
-	// The core binary has no target, and its logger writes to stderr only.
-	// SetupLogging tells the two apart by the name, so a target that is itself
-	// called "overview" is logged by setupTargetLogging, which always writes
-	// the target's log file.
-	if config.ServiceName == defaultServiceName {
-		config.setupTargetLogging(serviceName, output == "json")
-	} else {
-		config.SetupLogging(serviceName, output == "json")
-	}
+	// An empty ServiceName means the core binary, which logs to stderr only.
+	config.setupLogging(serviceName, output == "json", config.ServiceName == "")
 	printSanitizedVars(config.Logger, vars)
 	config.Logger.Trace("Creating a new config instance for service",
 		"serviceName", serviceName,
@@ -435,13 +428,6 @@ var defaultWritePath = sync.OnceValue(func() string {
 // SetupLogging configures logging for the plugin with the given name and format.
 func (c *Config) SetupLogging(name string, jsonFormat bool) {
 	c.setupLogging(name, jsonFormat, name == defaultServiceName)
-}
-
-// setupTargetLogging sets up logging for a plugin run of the target name, even
-// when the target is called "overview", the name SetupLogging reserves for the
-// core binary.
-func (c *Config) setupTargetLogging(name string, jsonFormat bool) {
-	c.setupLogging(name, jsonFormat, false)
 }
 
 func (c *Config) setupLogging(name string, jsonFormat bool, core bool) {
