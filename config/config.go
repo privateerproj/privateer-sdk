@@ -191,7 +191,8 @@ func NewConfig(requiredVars []string) Config {
 	if serviceName == "" {
 		serviceName = defaultServiceName
 	}
-	config.SetupLogging(serviceName, output == "json")
+	// An empty ServiceName means the core binary, which logs to stderr only.
+	config.setupLogging(serviceName, output == "json", config.ServiceName == "")
 	printSanitizedVars(config.Logger, vars)
 	config.Logger.Trace("Creating a new config instance for service",
 		"serviceName", serviceName,
@@ -438,13 +439,17 @@ var defaultWritePath = sync.OnceValue(func() string {
 
 // SetupLogging configures logging for the plugin with the given name and format.
 func (c *Config) SetupLogging(name string, jsonFormat bool) {
+	c.setupLogging(name, jsonFormat, name == defaultServiceName)
+}
+
+func (c *Config) setupLogging(name string, jsonFormat bool, core bool) {
 	var logFilePath string
 	// The name is a target's, chosen by the user, and becomes a directory and a
 	// file name: "owner/repo" must not become two directories, nor a name with
 	// ".." leave the write directory.
 	safeName := utils.SafeFileName(name)
 	logFile := safeName + ".log"
-	if name == defaultServiceName {
+	if core {
 		// if this is not a plugin, do not nest within a directory
 		logFilePath = filepath.Join(c.WriteDirectory, logFile)
 	} else {
@@ -453,7 +458,7 @@ func (c *Config) SetupLogging(name string, jsonFormat bool) {
 	}
 
 	writer := io.Writer(os.Stderr)
-	if c.Write && name != defaultServiceName {
+	if c.Write && !core {
 		writer = c.setupLoggingFilesAndDirectories(logFilePath)
 	}
 
