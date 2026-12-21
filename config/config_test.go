@@ -1686,11 +1686,11 @@ targets:
 			want:   false,
 		},
 		{
-			name:   "empty PVTR_INVASIVE falls through to config",
+			name:   "blank PVTR_INVASIVE fails closed to false",
 			yaml:   topTrueTargetOmitted,
 			target: "staging",
 			env:    "   ",
-			want:   true,
+			want:   false,
 		},
 		{
 			name:   "invalid PVTR_INVASIVE fails closed to false",
@@ -1709,8 +1709,7 @@ targets:
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			viper.Reset()
-			t.Cleanup(viper.Reset)
+			withEnvAwareViper(t)
 
 			t.Setenv("PVTR_INVASIVE", tc.env)
 

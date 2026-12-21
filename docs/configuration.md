@@ -57,9 +57,11 @@ targets:
 
 These are read by a plugin serving itself (`config.NewConfig`), not by the
 harness. Keys marked *per target* can also be set on a target entry: a
-non-empty target value wins over the top-level one, and an explicit target
-`invasive` value (`true` or `false`) overrides the top-level setting. `vars`
-merges the two instead (see [Plugin vars](#plugin-vars)).
+non-empty target value wins over the top-level one. An explicit target
+`invasive` value (`true` or `false`) overrides the top-level setting, and
+`PVTR_INVASIVE` overrides both for every target. A `PVTR_INVASIVE` value that
+is not a boolean turns `invasive` off. `vars` merges the two instead (see
+[Plugin vars](#plugin-vars)).
 
 <!-- markdownlint-disable MD013 -->
 
