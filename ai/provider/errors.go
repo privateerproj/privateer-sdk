@@ -99,3 +99,18 @@ func classifyTransportError(provider Provider, err error) error {
 
 	return &Error{Kind: ErrorKindProviderError, Provider: provider, Err: err, Message: err.Error()}
 }
+
+// isTimeout reports whether err, from reading a response body, came from the
+// request's deadline or cancellation. The default client's own Timeout fails a
+// body read with an error that says so but wraps no context error, so the
+// request's context is checked too.
+func isTimeout(ctx context.Context, err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr interface{ Timeout() bool }
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return ctx.Err() != nil
+}
