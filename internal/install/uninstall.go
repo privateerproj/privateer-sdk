@@ -219,16 +219,16 @@ func notInstalledError(m *manifest.Manifest, binDir, name, version string) error
 		if version != "" {
 			arg, suggest = name+"@"+version, local+"@"+version
 		}
-		return fmt.Errorf("%s is not installed in %s; did you mean %s?", arg, binDir, suggest)
+		return fmt.Errorf("%s is %w in %s; did you mean %s?", arg, ErrNotInstalled, binDir, suggest)
 	}
 	if version != "" {
 		if have := m.Versions(name); len(have) > 0 {
-			return fmt.Errorf("%s@%s is not installed in %s; installed versions: %s",
-				name, version, binDir, strings.Join(versionsOf(have), ", "))
+			return fmt.Errorf("%s@%s is %w in %s; installed versions: %s",
+				name, version, ErrNotInstalled, binDir, strings.Join(versionsOf(have), ", "))
 		}
-		return fmt.Errorf("%s@%s is not installed in %s", name, version, binDir)
+		return fmt.Errorf("%s@%s is %w in %s", name, version, ErrNotInstalled, binDir)
 	}
-	return fmt.Errorf("%s is not installed in %s", name, binDir)
+	return fmt.Errorf("%s is %w in %s", name, ErrNotInstalled, binDir)
 }
 
 // deletablePath checks a manifest binaryPath before anything changes: it

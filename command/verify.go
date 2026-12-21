@@ -102,6 +102,11 @@ func VerifyInstalledPlugins(w io.Writer, opts VerifyOptions) error {
 	}
 	entries, err := entriesToVerify(m, binDir, opts.Plugins)
 	if err != nil {
+		// A plugin named on the command line that is not installed is a
+		// usage error, as it is for outdated and update.
+		if errors.Is(err, install.ErrNotInstalled) {
+			return &ExitCodeError{Code: BadUsage, Err: err}
+		}
 		return err
 	}
 
@@ -170,9 +175,9 @@ func entriesToVerify(m *manifest.Manifest, binDir string, requested []string) ([
 					if pinned {
 						suggest += "@" + version
 					}
-					return nil, fmt.Errorf("%s is not installed in %s; did you mean %s?", arg, binDir, suggest)
+					return nil, fmt.Errorf("%s is %w in %s; did you mean %s?", arg, install.ErrNotInstalled, binDir, suggest)
 				}
-				return nil, fmt.Errorf("%s is not installed in %s", arg, binDir)
+				return nil, fmt.Errorf("%s is %w in %s", arg, install.ErrNotInstalled, binDir)
 			}
 			for _, p := range matches {
 				if key := p.Name + "@" + p.Version; !seen[key] {
