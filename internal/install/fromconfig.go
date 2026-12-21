@@ -66,14 +66,17 @@ var installFromStore = FromStore
 // coordinate. If ctx ends before every install has started, the plugins left
 // unstarted are reported with the context's error rather than as success.
 //
-// It is a no-op (returns nil) when no services are configured or every requested
-// plugin is already installed. Per-plugin progress is buffered and flushed to w
-// as a single block per plugin, so concurrent installs never interleave their
-// output mid-line; the caller owns flushing w.
+// It returns an error matching ErrConfigUnreadable when loading the active
+// config failed, or when no config file was loaded and no services are
+// configured. It is a no-op (returns nil) when a config file was loaded with
+// no services configured or every requested plugin is already installed.
+// Per-plugin progress is buffered and flushed to w as a single block per
+// plugin, so concurrent installs never interleave their output mid-line; the
+// caller owns flushing w.
 //
 // It reads the active config from the same viper state as the config getters, so
 // the caller must have loaded config (e.g. the CLI's PersistentPreRun) before
-// invoking it — otherwise no services are visible and it is a no-op.
+// invoking it.
 func FromConfig(ctx context.Context, w io.Writer, target string) error {
 	// ReadConfig logs a config it cannot read and carries on, so the viper
 	// state here may be empty because loading failed, not because the user
@@ -81,6 +84,9 @@ func FromConfig(ctx context.Context, w io.Writer, target string) error {
 	// exit 0, so refuse instead.
 	if err := configload.Err(); err != nil {
 		return &configUnreadableError{path: viper.ConfigFileUsed(), err: err}
+	}
+	if viper.ConfigFileUsed() == "" && len(config.GetServices()) == 0 {
+		return &configUnreadableError{err: errors.New("no config file found")}
 	}
 	args, err := missingFromConfig(target)
 	if err != nil {
