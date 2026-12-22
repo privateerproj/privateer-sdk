@@ -338,6 +338,9 @@ func coerceEnvValue(existing interface{}, val string) interface{} {
 // 3. PVTR_VARS_<KEY>
 // 4. PVTR_SERVICES_<TARGET>_VARS_<KEY> (legacy, only when config uses services)
 // 5. PVTR_TARGETS_<TARGET>_VARS_<KEY>
+//
+// An empty env var counts as unset, which is also how viper reads the other
+// PVTR_ settings. CI systems pass a secret that is not defined as "".
 func overlayEnvVars(vars map[string]interface{}, serviceName, svcKey string, requiredVars []string) {
 	globalPrefix := "PVTR_VARS_"
 	targetNorm := normalizeVarKey(serviceName)
@@ -377,6 +380,9 @@ func overlayEnvVars(vars map[string]interface{}, serviceName, svcKey string, req
 			continue
 		}
 		rawKey, val := parts[0], parts[1]
+		if val == "" {
+			continue
+		}
 		upperKey := strings.ToUpper(rawKey)
 
 		// Check most-specific prefixes first to avoid false matches

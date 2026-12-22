@@ -94,7 +94,8 @@ validation failure for its own requirement, including for imported controls.
 A plugin's settings are the `vars` of its target, on top of the top-level
 `vars`. The environment overrides both: `PVTR_VARS_<KEY>` for every target and
 `PVTR_TARGETS_<TARGET>_VARS_<KEY>` for one, with the key in upper case and `-`
-and `.` written as `_`.
+and `.` written as `_`. An empty variable counts as unset, so a CI secret that
+is not defined neither replaces a config value nor satisfies a required var.
 
 Var names match without regard to case. Viper stores the keys of a config
 file in lower case, so a var written `apiToken` is kept as `apitoken`;
