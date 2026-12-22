@@ -10,7 +10,9 @@ import (
 	"github.com/gemaraproj/go-gemara"
 	"github.com/goccy/go-yaml"
 	"github.com/goccy/go-yaml/ast"
+	"github.com/goccy/go-yaml/lexer"
 	"github.com/goccy/go-yaml/parser"
+	"github.com/goccy/go-yaml/token"
 )
 
 // TODO: When loading the catalogs, queue them all up
@@ -112,6 +114,118 @@ func ParseCatalog(data []byte) (catalog *gemara.ControlCatalog, err error) {
 // (a "billion laughs" document) cannot make the decoder allocate gigabytes.
 const maxAliasExpansion = 1 << 16
 
+// maxCatalogBytes and maxCatalogTokens bound the work one catalog can make the
+// lexer and parser do. The nesting limit alone only bounds the quadratic part:
+// a shallow document with millions of nodes still allocates hundreds of MB
+// (the lexer uses ~260 bytes per token, the AST about as much again). Real
+// catalogs are far smaller: the OSPS baseline is ~80 KB and ~6.4k tokens, so
+// both limits leave more than an order of magnitude of headroom. The token
+// limit stays above the literal-node counts the alias bound already admits.
+const (
+	maxCatalogBytes  = 1 << 20 // 1 MiB
+	maxCatalogTokens = 1 << 19 // 524288 tokens, ~270 MB of AST
+)
+
+// maxNesting bounds how deeply a catalog may nest YAML collections. The parser
+// builds the AST recursively and allocates quadratically in depth (a 128 KB
+// document of nested brackets allocates several GB), so without this a small
+// catalog pulled from a registry could get the process OOM-killed, which no
+// recover can catch. Real catalogs nest a handful of levels; this is far above
+// that and far below a depth that hurts.
+const maxNesting = 1000
+
+// blockLevel is one open block collection on the path to the current token.
+type blockLevel struct {
+	col int
+	seq bool // opened by a sequence entry rather than a mapping key
+}
+
+// checkLimits refuses a document that is too large, has too many tokens, or
+// nests collections more than maxNesting deep. It reads the token stream,
+// which is linear in the input, so the check itself costs nothing like the
+// tree it prevents the parser from building. Block nesting is tracked by the
+// column where each sequence or mapping entry starts, flow nesting by the open
+// [ and {.
+func checkLimits(data []byte) error {
+	if len(data) > maxCatalogBytes {
+		return fmt.Errorf("malformed catalog YAML: %d bytes is over the %d byte limit", len(data), maxCatalogBytes)
+	}
+	var block []blockLevel
+	flowDepth := 0
+	// entryCol is where the block entry being read starts: the first token
+	// on its line, or the token after a "- ". A mapping entry is opened at
+	// its key's start, not at the ':', because nested keys can be shorter
+	// than their parent's and put every colon in the same column.
+	entryCol := 1
+	entryPending := false
+	prevLine := 0
+	for i, tok := range lexer.Tokenize(string(data)) {
+		if i >= maxCatalogTokens {
+			return fmt.Errorf("malformed catalog YAML: more than %d tokens", maxCatalogTokens)
+		}
+		line := 0
+		if tok.Position != nil {
+			line = tok.Position.Line
+		}
+		if flowDepth == 0 {
+			switch {
+			case line != prevLine:
+				entryCol, entryPending = tokenColumn(tok), false
+			case entryPending:
+				entryCol, entryPending = tokenColumn(tok), false
+			}
+		}
+		prevLine = line
+		switch tok.Type {
+		case token.DocumentHeaderType:
+			block, flowDepth = nil, 0
+			entryCol, entryPending = 1, false
+		case token.SequenceStartType, token.MappingStartType:
+			flowDepth++
+		case token.SequenceEndType, token.MappingEndType:
+			if flowDepth > 0 {
+				flowDepth--
+			}
+		case token.SequenceEntryType:
+			if flowDepth == 0 {
+				block = openBlock(block, blockLevel{col: entryCol, seq: true})
+				entryPending = true
+			}
+		case token.MappingValueType:
+			if flowDepth == 0 {
+				block = openBlock(block, blockLevel{col: entryCol})
+			}
+		}
+		if depth := len(block) + flowDepth; depth > maxNesting {
+			return fmt.Errorf("malformed catalog YAML: nesting deeper than %d levels", maxNesting)
+		}
+	}
+	return nil
+}
+
+// openBlock closes every open level next is not nested under, then opens it.
+// A sequence entry at the same column as a mapping key is an indentless
+// sequence, which is a child of that key's value, so it keeps the mapping.
+func openBlock(levels []blockLevel, next blockLevel) []blockLevel {
+	for len(levels) > 0 {
+		top := levels[len(levels)-1]
+		if top.col > next.col || (top.col == next.col && (!next.seq || top.seq)) {
+			levels = levels[:len(levels)-1]
+			continue
+		}
+		break
+	}
+	return append(levels, next)
+}
+
+// tokenColumn returns the 1-based column tok starts at.
+func tokenColumn(tok *token.Token) int {
+	if tok.Position == nil {
+		return 1
+	}
+	return tok.Position.Column
+}
+
 // checkAliases refuses the alias shapes the decoder cannot survive. goccy
 // resolves an alias to the last anchor of that name anywhere in the document,
 // not to the nearest one before it, so it first refuses documents where those
@@ -131,6 +245,12 @@ const maxAliasExpansion = 1 << 16
 // Names come from the catalog, so errors quote them to keep control bytes
 // inert. Documents that do not parse are left for yaml.Unmarshal to report.
 func checkAliases(data []byte) error {
+	// Before the parser runs: it builds the AST recursively, allocating
+	// quadratically in nesting depth and linearly in the number of tokens, so
+	// a small document can exhaust memory before the decoder ever sees it.
+	if err := checkLimits(data); err != nil {
+		return err
+	}
 	file, err := parser.ParseBytes(data, 0)
 	if err != nil {
 		return nil
