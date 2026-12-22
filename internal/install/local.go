@@ -21,6 +21,11 @@ import (
 // satisfy the policy.
 var ErrUnsignedLocalInstall = errors.New("refusing to install a local plugin binary: require-signed-plugins is enabled and local binaries are not signed; publish the plugin to grc.store (or your internal mirror) and install it by coordinate")
 
+// maxLocalBinaryBytes caps the local plugin binary Local will read into memory,
+// matching the remote pull path's oci.MaxBinaryBytes. Tests lower it to
+// exercise the limit without allocating 500 MiB.
+var maxLocalBinaryBytes = oci.MaxBinaryBytes
+
 // Local installs a plugin from a local binary path: it copies the binary into
 // the SDK's binaries dir (atomically), registers it in the manifest as
 // local/<name> at version "local", then caches the grc.store catalogs it
@@ -43,9 +48,9 @@ func Local(ctx context.Context, w io.Writer, binaryPath string) error {
 
 	binDirPath := config.GetBinariesPath()
 	fileName := localFileName(runtime.GOOS, binaryName)
-	data, err := os.ReadFile(binaryPath)
+	data, err := readLocalBinary(binaryPath, maxLocalBinaryBytes)
 	if err != nil {
-		return fmt.Errorf("reading %s: %w", binaryPath, err)
+		return err
 	}
 	entry := manifest.Plugin{
 		Name:         "local/" + binaryName,
@@ -103,12 +108,47 @@ func getSourceName(binaryPath string) (string, error) {
 	if info.IsDir() {
 		return "", fmt.Errorf("%s is a directory, not a binary", binaryPath)
 	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", binaryPath)
+	}
+	if info.Size() > maxLocalBinaryBytes {
+		return "", fmt.Errorf("reading %s: binary exceeds maximum allowed size (%d bytes)", binaryPath, maxLocalBinaryBytes)
+	}
 
 	binaryName := filepath.Base(binaryPath)
 	if !validNameSegmentRegex.MatchString(binaryName) {
 		return "", fmt.Errorf("invalid binary name %q", binaryName)
 	}
 	return binaryName, err
+}
+
+// readLocalBinary opens binaryPath, re-checks on the open descriptor that it is
+// a regular file within limit, and reads at most limit+1 bytes so a file that
+// grows after stat fails explicitly instead of exhausting memory.
+func readLocalBinary(binaryPath string, limit int64) ([]byte, error) {
+	f, err := os.Open(binaryPath)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", binaryPath, err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", binaryPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", binaryPath)
+	}
+	if info.Size() > limit {
+		return nil, fmt.Errorf("reading %s: binary exceeds maximum allowed size (%d bytes)", binaryPath, limit)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", binaryPath, err)
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("reading %s: binary exceeds maximum allowed size (%d bytes)", binaryPath, limit)
+	}
+	return data, nil
 }
 
 // localFileName returns the file name a local plugin is installed under.
