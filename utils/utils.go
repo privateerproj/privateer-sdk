@@ -78,7 +78,11 @@ func CallerFileLine() (string, int) {
 }
 
 // ReformatError prefixes the error string ready for logging and/or output.
+// With no arguments the message is used as-is, so a literal % in it is kept.
 func ReformatError(e string, v ...interface{}) error {
+	if len(v) == 0 {
+		return errors.New("[ERROR] " + e)
+	}
 	var b strings.Builder
 	b.WriteString("[ERROR] ")
 	b.WriteString(e)
