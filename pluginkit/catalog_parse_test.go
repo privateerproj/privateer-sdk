@@ -39,6 +39,11 @@ func redefinedLadder(levels, width int) string {
 	return b.String()
 }
 
+// literalSeq returns a flow sequence body of n zero elements ("0,0,...").
+func literalSeq(n int) string {
+	return strings.TrimSuffix(strings.Repeat("0,", n), ",")
+}
+
 func TestParseCatalogRefusesMalformedAliases(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -58,6 +63,21 @@ func TestParseCatalogRefusesMalformedAliases(t *testing.T) {
 		{
 			name:    "aliases that expand past the bound",
 			yaml:    aliasLadder(9, 9),
+			wantErr: "aliases expand to more than",
+		},
+		{
+			name:    "aliases past the bound after >65536 literal nodes",
+			yaml:    "pad: [" + literalSeq(maxAliasExpansion+1) + "]\n" + aliasLadder(9, 9),
+			wantErr: "aliases expand to more than",
+		},
+		{
+			name:    "aliases past the bound after >131073 literal nodes",
+			yaml:    "pad: [" + literalSeq(2*maxAliasExpansion+2) + "]\n" + aliasLadder(9, 9),
+			wantErr: "aliases expand to more than",
+		},
+		{
+			name:    "single alias to anchor larger than bound",
+			yaml:    "big: &big [" + literalSeq(maxAliasExpansion+1) + "]\ncopy: *big\n",
 			wantErr: "aliases expand to more than",
 		},
 		{
@@ -118,10 +138,12 @@ func TestParseCatalogRefusesMalformedAliases(t *testing.T) {
 
 func TestParseCatalogAcceptsOrdinaryAliases(t *testing.T) {
 	cases := map[string]string{
-		"scalar alias":           "metadata: {id: &id cat-1, description: *id}\n",
-		"alias after its anchor": "x: &shared [a, b]\ny: *shared\nz: *shared\n",
-		"expansion under bound":  aliasLadder(4, 9),
-		"merge key":              "base: &base {id: x}\nctl:\n  <<: *base\n  title: y\n",
+		"scalar alias":                                "metadata: {id: &id cat-1, description: *id}\n",
+		"alias after its anchor":                      "x: &shared [a, b]\ny: *shared\nz: *shared\n",
+		"expansion under bound":                       aliasLadder(4, 9),
+		"ordinary aliases after >65536 literal nodes": "pad: [" + literalSeq(maxAliasExpansion+1) + "]\n" + aliasLadder(4, 9),
+		"unreferenced anchor larger than bound":       "big: &big [" + literalSeq(maxAliasExpansion+1) + "]\na: &a [x, y]\nb: *a\n",
+		"merge key":                                   "base: &base {id: x}\nctl:\n  <<: *base\n  title: y\n",
 	}
 	for name, doc := range cases {
 		t.Run(name, func(t *testing.T) {

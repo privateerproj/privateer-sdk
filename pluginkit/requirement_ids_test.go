@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gemaraproj/go-gemara"
 	"github.com/hashicorp/go-hclog"
@@ -23,6 +24,96 @@ func reqIdControl(controlId string, requirementIds ...string) gemara.Control {
 		})
 	}
 	return control
+}
+
+func TestMobilize_SharedRequirementIDKeepsPerControlMetadata(t *testing.T) {
+	const id = "SHARED.01"
+	for _, tc := range []struct {
+		name     string
+		imported bool
+	}{
+		{name: "local controls"},
+		{name: "imported control", imported: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			valid := reqIdControl("valid", id)
+			valid.AssessmentRequirements[0].Recommendation = "repair the valid control"
+			invalid := reqIdControl("invalid", id)
+			invalid.Objective = ""
+			invalid.AssessmentRequirements[0].Applicability = []string{"tlp-red"}
+			invalid.AssessmentRequirements[0].Recommendation = "repair the invalid catalog entry"
+			catalog := reqIdCatalog("main", valid, invalid)
+			refs := map[string]*gemara.ControlCatalog{"main": catalog}
+			if tc.imported {
+				catalog.Controls = []gemara.Control{valid}
+				catalog.Imports = []gemara.MultiEntryMapping{{
+					ReferenceId: "source", Entries: []gemara.ArtifactMapping{{ReferenceId: invalid.Id}},
+				}}
+				refs["source"] = reqIdCatalog("source", invalid)
+			}
+
+			cfg := setBasicConfig()
+			cfg.Write = false
+			cfg.Policy.ControlCatalogs = []string{"main"}
+			o := &EvaluationOrchestrator{PluginName: "test-plugin", config: cfg, referenceCatalogs: refs}
+			if err := o.AddEvaluationSuite("main", nil, map[string][]gemara.AssessmentStep{id: {step_Pass}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := o.Mobilize(); err != nil {
+				t.Fatal(err)
+			}
+			if got := ExitCodeFor(o, nil); got != shared.TestFail {
+				t.Errorf("exit code = %d, want %d", got, shared.TestFail)
+			}
+			evaluations := o.Evaluation_Suites[0].EvaluationLog.Evaluations
+			if len(evaluations) != 2 {
+				t.Fatalf("expected 2 controls, got %+v", evaluations)
+			}
+			passed, failed := evaluations[0].AssessmentLogs[0], evaluations[1].AssessmentLogs[0]
+			if passed.Result != gemara.Passed || evaluations[0].Result != gemara.Passed || passed.StepsExecuted != 1 {
+				t.Errorf("expected the valid control to pass one step, got %+v", passed)
+			}
+			if passed.Recommendation != valid.AssessmentRequirements[0].Recommendation {
+				t.Errorf("valid control recommendation = %q", passed.Recommendation)
+			}
+			if failed.Result != gemara.Failed || evaluations[1].Result != gemara.Failed || failed.StepsExecuted != 0 ||
+				!strings.Contains(failed.Message, `control "invalid"`) {
+				t.Errorf("expected only the invalid control to fail before running, got %+v", failed)
+			}
+			if failed.Recommendation != invalid.AssessmentRequirements[0].Recommendation {
+				t.Errorf("invalid control recommendation = %q", failed.Recommendation)
+			}
+			if _, err := time.Parse(time.RFC3339, string(failed.Start)); err != nil {
+				t.Errorf("expected a timestamp for the catalog check that failed the assessment: %v", err)
+			}
+		})
+	}
+}
+
+func TestEvaluate_UnrunControlKeepsItsRecommendation(t *testing.T) {
+	const id = "SHARED.01"
+	first, second := reqIdControl("first", id), reqIdControl("second", id)
+	second.AssessmentRequirements[0].Recommendation = "remediate the second control"
+	var calls int
+	step := func(any) (gemara.Result, string, gemara.ConfidenceLevel) {
+		calls++
+		return gemara.Passed, "ok", gemara.High
+	}
+	suite := &EvaluationSuite{
+		CatalogId: "main", catalog: reqIdCatalog("main", first, second), config: setBasicConfig(),
+		steps:         map[string][]gemara.AssessmentStep{id: {step}},
+		stopRequested: func() bool { return calls > 0 },
+	}
+	if err := suite.Evaluate("test-service"); err != nil {
+		t.Fatal(err)
+	}
+	unrun := suite.EvaluationLog.Evaluations[1].AssessmentLogs[0]
+	if unrun.Result != gemara.NotRun || calls != 1 || unrun.Start != "" {
+		t.Errorf("expected the second assessment to remain unrun, got %+v (calls=%d)", unrun, calls)
+	}
+	if unrun.Recommendation != second.AssessmentRequirements[0].Recommendation {
+		t.Errorf("unrun control recommendation = %q", unrun.Recommendation)
+	}
 }
 
 func reqIdCatalog(catalogId string, controls ...gemara.Control) *gemara.ControlCatalog {

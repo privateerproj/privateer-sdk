@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -117,11 +118,7 @@ func NewConfig(requiredVars []string) Config {
 		writeDir = defaultWritePath()
 	}
 
-	topInvasive := viper.GetBool("invasive") // make sure we're actually using this to block changes
-	invasive := viper.GetBool(fmt.Sprintf("%s.%s.invasive", svcKey, serviceName))
-	if !invasive && topInvasive {
-		invasive = topInvasive
-	}
+	invasive := resolveInvasive(svcKey, serviceName)
 
 	topCatalogs := viper.GetStringSlice("policy.catalogs")
 	catalogs := viper.GetStringSlice(fmt.Sprintf("%s.%s.policy.catalogs", svcKey, serviceName))
@@ -144,6 +141,16 @@ func NewConfig(requiredVars []string) Config {
 			msg += undefinedTargetHint(svcKey, serviceName)
 		}
 		errs = append(errs, errors.New(msg))
+	}
+
+	// A target's results and log go in a directory named after SafeFileName of
+	// its name, so "a/b", `a\b` and "a_b" would all share one and overwrite each
+	// other. Refuse that when files are written, rather than lose results.
+	if write && serviceName != "" {
+		if other := targetSharingDirectory(svcKey, serviceName); other != "" {
+			errs = append(errs, fmt.Errorf("target %q would write its results and log to the same directory as target %q (%q): rename one of them",
+				serviceName, other, utils.SafeFileName(serviceName)))
+		}
 	}
 
 	var missingVars []string
@@ -184,7 +191,8 @@ func NewConfig(requiredVars []string) Config {
 	if serviceName == "" {
 		serviceName = defaultServiceName
 	}
-	config.SetupLogging(serviceName, output == "json")
+	// An empty ServiceName means the core binary, which logs to stderr only.
+	config.setupLogging(serviceName, output == "json", config.ServiceName == "")
 	printSanitizedVars(config.Logger, vars)
 	config.Logger.Trace("Creating a new config instance for service",
 		"serviceName", serviceName,
@@ -197,6 +205,19 @@ func NewConfig(requiredVars []string) Config {
 		"output", output,
 	)
 	return config
+}
+
+// targetSharingDirectory returns another target in the config whose name maps to
+// the same directory as name under utils.SafeFileName, or "" when none does. The
+// first in sorted order is returned, so the message is the same on every run.
+func targetSharingDirectory(svcKey, name string) string {
+	safe := utils.SafeFileName(name)
+	for _, other := range slices.Sorted(maps.Keys(viper.GetStringMap(svcKey))) {
+		if other != name && utils.SafeFileName(other) == safe {
+			return other
+		}
+	}
+	return ""
 }
 
 // pluginMagicCookieKey is the handshake env var go-plugin sets when a harness
@@ -234,6 +255,22 @@ func resolveLogLevel(svcKey, serviceName string) string {
 		return lvl
 	}
 	return "Error"
+}
+
+// resolveInvasive resolves invasive following documented precedence:
+// PVTR_INVASIVE env var > target-level config > top-level config > false.
+func resolveInvasive(svcKey, serviceName string) bool {
+	if raw := strings.TrimSpace(os.Getenv("PVTR_INVASIVE")); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		return err == nil && v
+	}
+	if serviceName != "" {
+		key := fmt.Sprintf("%s.%s.invasive", svcKey, serviceName)
+		if viper.IsSet(key) {
+			return viper.GetBool(key)
+		}
+	}
+	return viper.GetBool("invasive")
 }
 
 // undefinedTargetHint explains a policy error that is really a wrong target
@@ -402,18 +439,26 @@ var defaultWritePath = sync.OnceValue(func() string {
 
 // SetupLogging configures logging for the plugin with the given name and format.
 func (c *Config) SetupLogging(name string, jsonFormat bool) {
+	c.setupLogging(name, jsonFormat, name == defaultServiceName)
+}
+
+func (c *Config) setupLogging(name string, jsonFormat bool, core bool) {
 	var logFilePath string
-	logFile := name + ".log"
-	if name == defaultServiceName {
+	// The name is a target's, chosen by the user, and becomes a directory and a
+	// file name: "owner/repo" must not become two directories, nor a name with
+	// ".." leave the write directory.
+	safeName := utils.SafeFileName(name)
+	logFile := safeName + ".log"
+	if core {
 		// if this is not a plugin, do not nest within a directory
 		logFilePath = filepath.Join(c.WriteDirectory, logFile)
 	} else {
 		// otherwise, nest within a directory with the same name as the plugin
-		logFilePath = filepath.Join(c.WriteDirectory, name, logFile)
+		logFilePath = filepath.Join(c.WriteDirectory, safeName, logFile)
 	}
 
 	writer := io.Writer(os.Stderr)
-	if c.Write && name != defaultServiceName {
+	if c.Write && !core {
 		writer = c.setupLoggingFilesAndDirectories(logFilePath)
 	}
 

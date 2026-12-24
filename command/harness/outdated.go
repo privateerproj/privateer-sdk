@@ -2,6 +2,7 @@ package harness
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/spf13/cobra"
 
@@ -26,8 +27,8 @@ func outdatedCmd(writerFn func() Writer) *cobra.Command {
 			"only with --local or from GitHub Releases (with no grc.store coordinate) are listed " +
 			"at their latest installed version and not checked.\n\n" +
 			"Exit status: 0 when the check completes, 1 when --exit-code is set and an update is " +
-			"available, 3 when a plugin could not be checked on grc.store or the manifest cannot be " +
-			"read, and 4 for a usage error such as naming a plugin that is not installed or an " +
+			"available, 3 when a plugin could not be checked on grc.store, the manifest cannot be " +
+			"read, or output cannot be written or flushed, and 4 for a usage error such as naming a plugin that is not installed or an " +
 			"unreadable config.",
 		Example: "  pvtr outdated\n" +
 			"  pvtr outdated openssf/github-repo\n" +
@@ -36,9 +37,12 @@ func outdatedCmd(writerFn func() Writer) *cobra.Command {
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			w := writerFn()
-			defer func() { _ = w.Flush() }()
 			opts.Plugins = args
-			return outdatedExitError(install.Outdated(cmd.Context(), w, opts))
+			err := install.Outdated(cmd.Context(), w, opts)
+			if flushErr := w.Flush(); flushErr != nil && err == nil {
+				err = fmt.Errorf("flushing output: %w", flushErr)
+			}
+			return outdatedExitError(err)
 		},
 	}
 	cmd.Flags().BoolVar(&opts.JSON, "json", false, "Print the comparison as JSON")

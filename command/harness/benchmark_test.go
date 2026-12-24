@@ -2,6 +2,7 @@ package harness
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -287,7 +288,7 @@ func TestRunBenchmark_ClearsStaleReport(t *testing.T) {
 	}
 
 	// The binary does not exist, so this run produces no report of its own.
-	report, _, err := runBenchmark(filepath.Join(writeDir, "no-such-plugin"), service, writeDir, false)
+	report, _, err := runBenchmark(context.Background(), filepath.Join(writeDir, "no-such-plugin"), service, writeDir, false, os.Stdout)
 	if err == nil {
 		t.Fatalf("expected an error for a failed run, got report %+v", report)
 	}
@@ -392,6 +393,36 @@ func TestBenchmarkCmd_RequireSignedRefusesUninstalledBinary(t *testing.T) {
 	}
 }
 
+// A config that failed to load leaves require-signed-plugins reading false, so
+// benchmark must refuse it instead of exec'ing a binary the policy would block.
+func TestBenchmarkCmd_RefusesAConfigThatDidNotLoad(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	t.Cleanup(func() { configload.Record(nil) })
+	viper.Set("binaries-path", t.TempDir())
+	loadErr := errors.New("parse error")
+	configload.Record(loadErr)
+
+	marker := filepath.Join(t.TempDir(), "ran")
+	bin := filepath.Join(t.TempDir(), "fresh-build")
+	script := "#!/bin/sh\ntouch " + marker + "\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := GetBenchmarkCmd(func() Writer { return &benchBufWriter{} })
+	cmd.SetArgs([]string{bin, "--target", "tgt1"})
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+	err := cmd.Execute()
+	if !errors.Is(err, loadErr) {
+		t.Fatalf("expected the config load error, got: %v", err)
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Error("benchmark executed the binary despite the unreadable config")
+	}
+}
+
 func TestBenchmarkPluginCmd_LogLevelForwarding(t *testing.T) {
 	t.Run("omits --loglevel arg and env override when not explicitly set", func(t *testing.T) {
 		viper.Reset()
@@ -447,7 +478,7 @@ func TestBenchmarkPluginCmd_LogLevelForwarding(t *testing.T) {
 
 	t.Run("benchmark client skips host env re-append", func(t *testing.T) {
 		cmd := benchmarkPluginCmd("/bin/true", "svc", "/tmp/out", false)
-		cfg := benchmarkClientConfig(cmd, hclog.NewNullLogger())
+		cfg := benchmarkClientConfig(cmd, hclog.NewNullLogger(), os.Stdout)
 		if !cfg.SkipHostEnv {
 			t.Error("expected SkipHostEnv=true so go-plugin does not re-append os.Environ() over PVTR_* overrides")
 		}
@@ -455,7 +486,7 @@ func TestBenchmarkPluginCmd_LogLevelForwarding(t *testing.T) {
 
 	t.Run("benchmark client can be stopped with CleanupClients", func(t *testing.T) {
 		cmd := benchmarkPluginCmd("/bin/true", "svc", "/tmp/out", false)
-		cfg := benchmarkClientConfig(cmd, hclog.NewNullLogger())
+		cfg := benchmarkClientConfig(cmd, hclog.NewNullLogger(), os.Stdout)
 		if !cfg.Managed {
 			t.Error("expected Managed=true so an interrupted harness can kill the plugin with hcplugin.CleanupClients")
 		}

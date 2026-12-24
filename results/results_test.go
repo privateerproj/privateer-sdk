@@ -46,15 +46,21 @@ func step(result gemara.Result, message string) gemara.AssessmentStep {
 // does, so these tests fail if the writer's format changes under the reader.
 func writeRun(t *testing.T, dir, output string, options ...func(*pluginkit.EvaluationOrchestrator, map[string][]gemara.AssessmentStep)) {
 	t.Helper()
+	writeRunFor(t, dir, "repo", output, options...)
+}
+
+// writeRunFor is writeRun for a target with the given name.
+func writeRunFor(t *testing.T, dir, service, output string, options ...func(*pluginkit.EvaluationOrchestrator, map[string][]gemara.AssessmentStep)) {
+	t.Helper()
 	viper.Reset()
 	t.Cleanup(viper.Reset)
-	viper.Set("service", "repo")
+	viper.Set("service", service)
 	viper.Set("write", true)
 	viper.Set("write-directory", dir)
 	viper.Set("output", output)
 	viper.Set("loglevel", "off")
-	viper.Set("targets.repo.policy.catalogs", []string{"test-catalog"})
-	viper.Set("targets.repo.policy.applicability", []string{"all"})
+	viper.Set("targets."+service+".policy.catalogs", []string{"test-catalog"})
+	viper.Set("targets."+service+".policy.applicability", []string{"all"})
 
 	orchestrator := &pluginkit.EvaluationOrchestrator{PluginName: "scanner", PluginVersion: "1.2.3"}
 	orchestrator.AddLoader(func(*config.Config) (any, error) { return "payload", nil })
@@ -266,6 +272,84 @@ func TestSummarize_UnknownResultIsNotAPass(t *testing.T) {
 	}
 }
 
+func TestSummarize_DistinguishesEmptyRunsFromUnrecognizedFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name, ext, content string
+		valid              bool
+	}{
+		{name: "empty Gemara list", ext: "yaml", content: "[]\n", valid: true},
+		{name: "empty YAML envelope", ext: "yaml", content: "evaluation-suites: []\n", valid: true},
+		{name: "null suites in YAML envelope", ext: "yaml", content: "evaluation-suites: null\n", valid: true},
+		{name: "empty JSON envelope", ext: "json", content: `{"evaluation-suites":[]}`, valid: true},
+		{name: "null suites in JSON envelope", ext: "json", content: `{"evaluation-suites":null}`, valid: true},
+		{name: "unrelated YAML mapping", ext: "yaml", content: "plugin-name: another-tool\n"},
+		{name: "unrelated JSON object", ext: "json", content: `{"other-results":[]}`},
+		{name: "null YAML document", ext: "yaml", content: "null\n"},
+		{name: "null JSON document", ext: "json", content: "null"},
+		{name: "empty YAML document", ext: "yaml", content: "# no document\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			file := write(t, dir, "repo", "repo."+tc.ext, tc.content)
+			report, err := results.Summarize(dir, "")
+			if len(report.Targets) != 1 {
+				t.Fatalf("expected one target, got %+v", report)
+			}
+			target := report.Targets[0]
+			if tc.valid {
+				if err != nil || target.Result != "Not Run" || target.Note != "" || len(report.Counts) != 0 {
+					t.Errorf("expected an empty run, got %+v (%v)", report, err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), file) {
+				t.Errorf("expected an error naming %s, got %v", file, err)
+			}
+			if target.Result != "Unknown" || target.Note == "" || report.Count("Unknown") != 1 {
+				t.Errorf("expected one Unknown finding, got %+v", report)
+			}
+		})
+	}
+}
+
+func TestSummarize_CorruptionMarkerMatchesWrittenStatus(t *testing.T) {
+	const suffix = "; corrupted-state: true (an invasive change failed to revert and the target may be in a bad state)"
+	for _, tc := range []struct {
+		name, description string
+		corrupted         bool
+	}{
+		{name: "generated marker", description: "Privateer evaluation of service 'repo' against control catalog 'policy'" + suffix, corrupted: true},
+		{name: "short marker", description: "Evaluation of repo; corrupted-state: true", corrupted: true},
+		{name: "quoted catalog name", description: "Privateer evaluation of service 'repo' against control catalog 'policy; corrupted-state: true'"},
+		{name: "quoted service name", description: "Privateer evaluation of service 'repo; corrupted-state: true' against control catalog 'policy'"},
+		{name: "embedded text", description: "The previous run reported corrupted-state: true but this run succeeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			write(t, dir, "repo", "repo.yaml", "- metadata:\n    description: |\n      "+tc.description+"\n"+
+				"  result: Passed\n  evaluations: [{name: C, result: Passed}]\n")
+			report, err := results.Summarize(dir, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := report.Targets[0]
+			suite := target.Suites[0]
+			want := "Passed"
+			wantFailed := 0
+			if tc.corrupted {
+				want = "Failed"
+				wantFailed = 1
+			}
+			if suite.Corrupted != tc.corrupted || suite.Result != want || target.Result != want {
+				t.Errorf("suite result = %s (corrupted=%t), target result = %s, want both %s", suite.Result, suite.Corrupted, target.Result, want)
+			}
+			if report.Count("Failed") != wantFailed || report.Count("Passed") != 1 {
+				t.Errorf("unexpected finding counts: %v", report.Counts)
+			}
+		})
+	}
+}
+
 func TestSummarize_NewestFileAndTargetFilter(t *testing.T) {
 	dir := t.TempDir()
 	stale := write(t, dir, "repo", "repo.json", "{")
@@ -342,5 +426,68 @@ func TestSummarize_AccessErrorKeepsLaterTargets(t *testing.T) {
 				t.Errorf("targets = %+v", report.Targets)
 			}
 		})
+	}
+}
+
+// A target is named by the user, and "owner/repo" is a natural name for a
+// GitHub one. Its results land in one directory, whose name Summarize accepts
+// the target's own name for.
+func TestSummarize_TargetNamedWithASeparator(t *testing.T) {
+	for _, output := range []string{"yaml", "json"} {
+		t.Run(output, func(t *testing.T) {
+			dir := t.TempDir()
+			writeRunFor(t, dir, "owner/repo", output)
+
+			if _, err := os.Stat(filepath.Join(dir, "owner_repo", "owner_repo."+output)); err != nil {
+				t.Fatalf("results are not in one directory named for the target: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "owner")); !os.IsNotExist(err) {
+				t.Errorf("a directory named owner was created (stat error %v)", err)
+			}
+
+			for _, target := range []string{"", "owner/repo", "OWNER/REPO", "owner_repo"} {
+				report, err := results.Summarize(dir, target)
+				if err != nil {
+					t.Fatalf("Summarize(%q): %v", target, err)
+				}
+				if len(report.Targets) != 1 || report.Targets[0].Target != "owner_repo" || report.Targets[0].Result != "Failed" {
+					t.Errorf("Summarize(%q) = %+v, want the one target owner_repo, Failed", target, report.Targets)
+				}
+			}
+			if _, err := results.Summarize(dir, "other/repo"); err == nil {
+				t.Error("Summarize of a different target found results")
+			}
+		})
+	}
+}
+
+// A name that leads out of the write directory must not write there.
+func TestSummarize_TargetNamedWithDotDotStaysInTheWriteDirectory(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "write")
+	writeRunFor(t, dir, "../escape", "yaml")
+
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "write" {
+		t.Fatalf("%s holds %v, want only the write directory", base, entries)
+	}
+	report, err := results.Summarize(dir, "../escape")
+	if err != nil {
+		t.Fatalf("Summarize: %v", err)
+	}
+	if len(report.Targets) != 1 || report.Targets[0].Target != ".._escape" {
+		t.Errorf("targets = %+v, want one named .._escape", report.Targets)
+	}
+}
+
+// A name that was already one path element keeps its directory.
+func TestSummarize_OrdinaryTargetNamesAreUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	writeRunFor(t, dir, "my service-1.2", "yaml")
+	if _, err := os.Stat(filepath.Join(dir, "my service-1.2", "my service-1.2.yaml")); err != nil {
+		t.Fatalf("results for an ordinary name moved: %v", err)
 	}
 }

@@ -79,7 +79,8 @@ type UpdateResult struct {
 	Pruned []string `json:"pruned,omitempty"`
 	// Kept lists the old versions --prune kept because a target pins them.
 	Kept []string `json:"kept,omitempty"`
-	// PruneErrors describes each old version that could not be removed.
+	// PruneErrors describes cleanup failures prefixed by the old version or
+	// comma-separated versions involved.
 	PruneErrors []string `json:"pruneErrors,omitempty"`
 	// ConfigPins lists the targets whose config pins a version older than To.
 	// pvtr run keeps using the pinned version until the config changes.
@@ -130,8 +131,6 @@ type updater struct {
 	// install installs "<coordinate>@<version>" the way `pvtr install` does,
 	// writing progress to w.
 	install func(ctx context.Context, w io.Writer, arg string) error
-	// uninstall removes "<name>@<version>" the way `pvtr uninstall` does.
-	uninstall func(w io.Writer, arg string, opts UninstallOptions) error
 }
 
 // Update installs the newest grc.store release of each installed plugin that
@@ -149,13 +148,14 @@ type updater struct {
 // It reads the active config for targets that pin a plugin version: pvtr run
 // keeps using a pinned version after an update, so those targets are named in
 // the report, and --prune keeps the versions they pin. --prune removes the
-// other replaced versions through Uninstall, after the new release is
-// installed.
+// other replaced versions after the new release is installed, rechecking the
+// entries under the store lock before removing them.
 //
 // One plugin failing does not stop the others. Update writes a report to w
-// and returns an error wrapping ErrUpdateFailed when any plugin failed.
+// and returns an error wrapping ErrUpdateFailed when any plugin failed. It
+// also returns any report write error, even when the updates succeeded.
 func Update(ctx context.Context, w io.Writer, opts UpdateOptions) error {
-	return update(ctx, w, updater{hub: oci.NewClient(), install: FromStore, uninstall: Uninstall}, opts)
+	return update(ctx, w, updater{hub: oci.NewClient(), install: FromStore}, opts)
 }
 
 func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) error {
@@ -179,7 +179,8 @@ func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) err
 	// parseable, so progress is captured there instead, and install's
 	// warnings are kept on the result.
 	var captured bytes.Buffer
-	progress := w
+	text := &updateReportWriter{out: w}
+	var progress io.Writer = text
 	if opts.JSON {
 		progress = &captured
 	}
@@ -195,24 +196,28 @@ func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) err
 		if r.Status == UpdateStatusUpdated || r.Status == UpdateStatusWouldUpdate {
 			r.ConfigPins = olderPins(pins[name], r.To)
 			if opts.Prune {
-				prune(u, m, &r, pins[name], opts.DryRun)
+				prune(ctx, binDir, m, &r, pins[name], opts.DryRun)
 			}
 			r.RetainedDefault = retainedOtherDefault(m, r.Name, r.coordinate, r.To, opts.DryRun)
 		}
 		if !opts.JSON {
-			writeUpdateResult(w, r)
+			writeUpdateResult(text, r)
 		}
 		results = append(results, r)
 	}
 
+	var outputErr error
 	if opts.JSON {
 		enc := json.NewEncoder(w)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(results); err != nil {
-			return fmt.Errorf("writing JSON: %w", err)
+			outputErr = fmt.Errorf("writing JSON: %w", err)
 		}
 	} else {
-		writeUpdateSummary(w, results, binDir, opts.DryRun)
+		writeUpdateSummary(text, results, binDir, opts.DryRun)
+		if text.err != nil {
+			outputErr = fmt.Errorf("writing update report: %w", text.err)
+		}
 	}
 
 	var failed []string
@@ -222,9 +227,24 @@ func update(ctx context.Context, w io.Writer, u updater, opts UpdateOptions) err
 		}
 	}
 	if len(failed) > 0 {
-		return fmt.Errorf("%w: %s", ErrUpdateFailed, strings.Join(failed, ", "))
+		return errors.Join(fmt.Errorf("%w: %s", ErrUpdateFailed, strings.Join(failed, ", ")), outputErr)
 	}
-	return nil
+	return outputErr
+}
+
+// updateReportWriter records the first text write error while allowing the
+// update loop and its best-effort progress reporting to continue.
+type updateReportWriter struct {
+	out io.Writer
+	err error
+}
+
+func (w *updateReportWriter) Write(p []byte) (int, error) {
+	n, err := w.out.Write(p)
+	if w.err == nil {
+		w.err = err
+	}
+	return n, err
 }
 
 // updateOne looks up one installed plugin and installs its newer release.
@@ -269,7 +289,7 @@ func updateOne(ctx context.Context, w io.Writer, u updater, entry *manifest.Plug
 	// --prune removes the old versions of entry.Name, and with them its
 	// signer pin, so a nil error is not enough: the new version must be in
 	// plugins.json under this name before the update counts.
-	if err := installRecorded(entry.Name, o.Latest); err != nil {
+	if err := installRecorded(entry.Name, o.coordinate, o.Latest); err != nil {
 		r.Status, r.Reason = UpdateStatusFailed, err.Error()
 		return r
 	}
@@ -279,18 +299,25 @@ func updateOne(ctx context.Context, w io.Writer, u updater, entry *manifest.Plug
 
 // installRecorded reloads plugins.json and reports an error unless it records
 // version of the plugin named name.
-func installRecorded(name, version string) error {
+func installRecorded(name, coordinate, version string) error {
 	binDir := config.GetBinariesPath()
 	m, err := manifest.Load(binDir)
 	if err != nil {
 		return fmt.Errorf("install finished, but plugins.json could not be read to confirm it: %w; old versions were left in place", err)
 	}
+	if recordedRelease(m, name, coordinate, version) {
+		return nil
+	}
+	return fmt.Errorf("install finished, but plugins.json in %s records no %s@%s from %s; old versions were left in place", binDir, name, version, coordinate)
+}
+
+func recordedRelease(m *manifest.Manifest, name, coordinate, version string) bool {
 	for _, p := range m.Versions(name) {
-		if manifest.CompareVersions(p.Version, version) == 0 {
-			return nil
+		if p.Coordinate == coordinate && manifest.CompareVersions(p.Version, version) == 0 {
+			return true
 		}
 	}
-	return fmt.Errorf("install finished, but plugins.json in %s records no %s@%s; old versions were left in place", binDir, name, version)
+	return false
 }
 
 // installWarnings returns the "Warning: " lines of install's progress output,
@@ -379,34 +406,6 @@ func retainedOtherDefault(m *manifest.Manifest, name, coordinate, to string, dry
 		Source:  source,
 		Note: fmt.Sprintf("version %s from %s %s selected by unversioned pvtr run (targets that pin a version keep using their pinned version)",
 			winner.Version, fromSource, verb),
-	}
-}
-
-// prune removes the versions of r's plugin that were installed before the
-// update (m is the manifest as loaded before any install), keeping the ones a
-// target pins. Only entries recorded from the same grc.store coordinate count:
-// a same-name install from another source (a GitHub Releases install, a legacy
-// entry, a local binary) is a different plugin to the hub, and the update did
-// not replace it. Each removal goes through Uninstall, so its manifest-first
-// ordering and symlink-safe deletes apply; with dryRun it goes through
-// Uninstall's dry run, so the same planning and containment checks decide
-// what would be pruned, and a version the real run would refuse is reported
-// as a prune error rather than listed. Uninstall's own output is dropped; the
-// result reports each version.
-func prune(u updater, m *manifest.Manifest, r *UpdateResult, pins []ConfigPin, dryRun bool) {
-	for _, old := range m.FromCoordinate(r.coordinate) {
-		switch {
-		case manifest.CompareVersions(old.Version, r.To) == 0:
-			// Already the new version; nothing to prune.
-		case pinsVersion(pins, old.Version):
-			r.Kept = append(r.Kept, old.Version)
-		default:
-			if err := u.uninstall(io.Discard, r.Name+"@"+old.Version, UninstallOptions{DryRun: dryRun}); err != nil {
-				r.PruneErrors = append(r.PruneErrors, fmt.Sprintf("%s: %v", old.Version, err))
-				continue
-			}
-			r.Pruned = append(r.Pruned, old.Version)
-		}
 	}
 }
 

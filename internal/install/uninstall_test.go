@@ -2,6 +2,8 @@ package install
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/spf13/viper"
 
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 )
 
@@ -87,6 +90,37 @@ func sortedStrings(s []string) []string {
 func exists(path string) bool {
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+// A config that failed to load leaves viper empty, so binaries-path falls back
+// to the default store and uninstall would remove a same-named plugin from the
+// wrong place. It must refuse instead, as install, update, verify and list do.
+func TestUninstall_RefusesAConfigThatDidNotLoad(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		opts UninstallOptions
+	}{
+		{name: "remove"},
+		{name: "dry run", opts: UninstallOptions{DryRun: true}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			binDir := setupInstalled(t, []manifest.Plugin{grcEntry("acme/scanner", "1.0.0")})
+			t.Cleanup(func() { configload.Record(nil) })
+			loadErr := errors.New("parse error")
+			configload.Record(loadErr)
+
+			err := Uninstall(io.Discard, "acme/scanner", tt.opts)
+			if err == nil {
+				t.Fatal("Uninstall accepted a config that did not load")
+			}
+			if !errors.Is(err, ErrConfigUnreadable) || !errors.Is(err, loadErr) {
+				t.Errorf("error = %v, want it to match ErrConfigUnreadable and the load error", err)
+			}
+			if got := installedKeys(t, binDir); strings.Join(got, ",") != "acme/scanner@1.0.0" {
+				t.Errorf("remaining entries = %v; nothing should have been removed", got)
+			}
+		})
+	}
 }
 
 func TestUninstall_SingleVersion(t *testing.T) {

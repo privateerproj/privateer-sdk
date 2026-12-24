@@ -1,6 +1,9 @@
 package harness
 
 import (
+	"errors"
+	"fmt"
+
 	"github.com/spf13/cobra"
 
 	"github.com/privateerproj/privateer-sdk/internal/install"
@@ -32,8 +35,16 @@ func uninstallCmd(writerFn func() Writer) *cobra.Command {
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			w := writerFn()
-			defer func() { _ = w.Flush() }()
-			return install.Uninstall(w, args[0], opts)
+			err := install.UninstallContext(cmd.Context(), w, args[0], opts)
+			if flushErr := w.Flush(); flushErr != nil && err == nil {
+				return &ExitCodeError{Code: InternalError, Err: fmt.Errorf("flushing output: %w", flushErr)}
+			}
+			// A plugin that is not installed is a usage error, as it is
+			// for outdated and update.
+			if errors.Is(err, install.ErrNotInstalled) {
+				return &ExitCodeError{Code: BadUsage, Err: err}
+			}
+			return err
 		},
 	}
 	cmd.Flags().BoolVar(&opts.All, "all", false, "Remove every installed version when no @<version> is given")

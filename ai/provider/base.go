@@ -11,6 +11,12 @@ import (
 	"strings"
 )
 
+// maxResponseBytes caps how much of a provider's response Do reads. A model's
+// answer is at most tens of KiB, and the endpoint can be a custom base URL (a
+// gateway, a local server), so an unbounded read lets a misbehaving one fill
+// memory within the request timeout.
+const maxResponseBytes int64 = 8 << 20 // 8 MiB
+
 // Base is the shared foundation embedded by each adapter. It owns the HTTP
 // client, resolved base URL, and provider identity used in normalized errors.
 type Base struct {
@@ -86,17 +92,40 @@ func (b Base) invalidRequest(action string, err error) error {
 // Do executes a prepared request and returns the body bytes with the response.
 // Transport failures are mapped through classifyTransportError so callers can
 // branch on ErrorKind (e.g. ErrorKindTimeout).
+//
+// Config.Timeout bounds the whole call, reading the body included, whichever
+// client sends it. An injected HTTPClient, such as one wrapped for tracing,
+// often has no Timeout of its own, so the deadline is set on the request's
+// context rather than left to the client.
 func (b Base) Do(req *http.Request) ([]byte, *http.Response, error) {
+	if b.Config.Timeout > 0 {
+		ctx, cancel := context.WithTimeout(req.Context(), b.Config.Timeout)
+		defer cancel()
+		req = req.WithContext(ctx)
+	}
+
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
 		return nil, nil, classifyTransportError(b.Provider, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(resp.Body)
+	// Read one byte past the cap so an over-long body is reported as one, not
+	// silently cut, which would surface later as a JSON decode error.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err == nil && int64(len(body)) > maxResponseBytes {
+		err = fmt.Errorf("response is larger than the %d byte limit", maxResponseBytes)
+		body = nil
+	}
 	if err != nil {
+		// A response still arriving when the deadline passes, or when the
+		// caller cancels, timed out: it is not a malformed response.
+		kind := ErrorKindInvalidResponse
+		if isTimeout(req.Context(), err) {
+			kind = ErrorKindTimeout
+		}
 		return nil, resp, &Error{
-			Kind:     ErrorKindInvalidResponse,
+			Kind:     kind,
 			Provider: b.Provider,
 			Err:      err,
 			Message:  fmt.Sprintf("read %s response: %v", b.Provider, err),

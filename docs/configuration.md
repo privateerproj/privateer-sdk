@@ -26,6 +26,21 @@ binaries, which share the flag set, but a plugin serving itself ignores it).
 
 <!-- markdownlint-enable MD013 -->
 
+`pvtr benchmark --json` writes the benchmark report to stdout and sends plugin
+console output to stderr.
+
+Benchmarks with the same `--write-directory` and `--target` run in turn so each
+command reads its own report. The target directory keeps a `.benchmark.lock`
+file alongside `benchmark.json`. A benchmark waiting for the lock can be
+cancelled. Use an output filesystem that supports file locking.
+
+Install and uninstall commands that share a `binaries-path` take turns updating
+the manifest and its binaries. Privateer keeps a `.plugins.lock` file in that
+directory for these updates. The operating system releases the lock when the
+writer exits. An install or uninstall waiting for the lock can be cancelled.
+Install and uninstall stop if the filesystem cannot provide the required file
+lock, which can happen on some NFS mounts.
+
 Example `config.yml`:
 
 ```yaml
@@ -42,8 +57,10 @@ targets:
 
 These are read by a plugin serving itself (`config.NewConfig`), not by the
 harness. Keys marked *per target* can also be set on a target entry: a
-non-empty target value wins over the top-level one, and `invasive` is on when
-either enables it. `vars` merges the two instead (see
+non-empty target value wins over the top-level one. An explicit target
+`invasive` value (`true` or `false`) overrides the top-level setting, and
+`PVTR_INVASIVE` overrides both for every target. A `PVTR_INVASIVE` value that
+is not a boolean turns `invasive` off. `vars` merges the two instead (see
 [Plugin vars](#plugin-vars)).
 
 <!-- markdownlint-disable MD013 -->
@@ -63,6 +80,14 @@ either enables it. `vars` merges the two instead (see
 <!-- markdownlint-enable MD013 -->
 
 The `ai_*` keys a plugin reads are listed in [AI-assisted assessments](ai-assist.md).
+
+If a plugin registers a nil step, `output: gemara` lists it as
+`Assessment step is nil`. An applicable assessment with a nil step reports
+`Unknown` with zero steps executed, including when benchmarking is enabled.
+
+When two controls use the same requirement ID, they share the steps registered
+for that ID. Each assessment reports its own catalog recommendation and any
+validation failure for its own requirement, including for imported controls.
 
 ## Plugin vars
 
@@ -104,8 +129,9 @@ Resolution rules:
 - A non-empty `targets:` map replaces `services:` entirely; the two maps are
   never merged. An empty or absent `targets:` falls back to `services:`.
 
-Prefer `targets:` and `--target` in new configs; `--target` has no shorthand
-because `-t` belongs to `--test-suites`.
+Prefer `targets:` and `--target` in new configs. `--target` has no shorthand:
+`-t` is the shorthand of the deprecated `--test-suites`, which has no effect,
+so `-t my-target` prints a warning and does not choose a target.
 
 ### Targeted runs
 
@@ -141,8 +167,22 @@ control that ran failed), never as a pass. A plugin built with an older SDK
 ignores the interrupt and finishes its run. Windows cannot send the
 interrupt, so there a running plugin finishes its run too.
 
+A harness that is killed cannot send the interrupt. A plugin built with this
+SDK notices within about a second that the harness is gone, stops the same way,
+and its process exits. Its output is discarded from then on, but its log file
+is still written.
+
+When a terminal closes, it sends SIGHUP to the harness and its plugins. A plugin
+built with this SDK treats that as an interrupt, unless SIGHUP is ignored, as
+it is under `nohup`.
+
 A harness that cannot wait can kill every plugin with
 `hcplugin.CleanupClients`, but a killed plugin reverts nothing.
+
+The `benchmark` command stops the same way when its command's context is
+done: it starts no plugin run, or interrupts the running plugin and waits for
+it, then exits `2` (Aborted) without a report, since an interrupted run has
+no complete timings.
 
 ## Results output
 
@@ -246,3 +286,18 @@ Generated plugins ship the full workflow as
 It runs only on `workflow_dispatch` on purpose: the first successful publish
 pins the plugin's signer identity to that workflow file, so every later
 publish has to come from the same file.
+
+### Staging and sync
+
+`pvtr publish` pushes the plugin to its staging repository,
+`staging/<namespace>/plugins/<id>`, and then calls plugin sync. The hub checks
+the staged copy, copies it into the served `<namespace>/plugins/<id>` and
+lists the version; only the hub writes the served repository. Sync copies
+every new binary through the hub, so it can take a few minutes.
+
+| Sync answer | What happened | What to do |
+|---|---|---|
+| `413 body_too_large` | The version is over 512 MiB of distinct blobs or 64 blobs. The hub deleted the staged upload. | Shrink the build, then publish again. |
+| `409 plugin_version_immutable` | The version is already published with different content. The hub deleted the staged upload. | Publish a new version. |
+| `503` | No promotion slot is free, or the hub could not finish the copy. pvtr waits and retries a `503` that carries `Retry-After`, up to 12 times, before it stops. | Re-run the publish. The staged upload is kept for about 24 hours. |
+| No answer | The copy was cut off, for example by a hub restart. | Re-run the publish. |
