@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/shared"
 )
 
@@ -240,6 +241,15 @@ func Run(logger hclog.Logger, getPlugins func() []*PluginPkg) (exitCode int) {
 // Deprecated: use harness.Run instead, which passes its context here. This
 // will be removed with Run.
 func RunContext(ctx context.Context, logger hclog.Logger, getPlugins func() []*PluginPkg) (exitCode int) {
+	if err := configload.Err(); err != nil {
+		if path := viper.ConfigFileUsed(); path != "" {
+			logger.Error(fmt.Sprintf("config %s could not be read: %s", path, err))
+		} else {
+			logger.Error(fmt.Sprintf("the active config could not be read: %s", err))
+		}
+		return BadUsage
+	}
+
 	logger.Trace(fmt.Sprintf(
 		"Using bin: %s", config.GetBinariesPath()))
 
