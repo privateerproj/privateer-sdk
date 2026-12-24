@@ -87,9 +87,11 @@ const junitCorrupted = "corrupted-state: an invasive change failed to apply or r
 // own, such as one that could not run, gets one more case, named after the
 // catalog, so the report is red exactly when the run fails.
 //
-// The case is named after the requirement and its classname is the control,
-// so report viewers group requirements under their control. Its details quote
-// the requirement's text from the catalog, as SARIF output does.
+// The case is named after the requirement and its classname is the target and
+// the control, as "target.control", so report viewers group requirements under
+// their control and a CI job that reads several targets' reports keeps their
+// cases apart. Its details quote the requirement's text from the catalog, as
+// SARIF output does.
 func (v *EvaluationOrchestrator) marshalJUnit() ([]byte, error) {
 	root := junitTestSuites{Name: v.ServiceName, Suites: []junitTestSuite{}}
 	var total time.Duration
@@ -135,15 +137,15 @@ func (v *EvaluationOrchestrator) junitSuite(suite *EvaluationSuite) (junitTestSu
 		if eval == nil {
 			continue
 		}
-		classname := eval.Control.EntryId
-		if classname == "" {
-			classname = eval.Name
+		controlID := eval.Control.EntryId
+		if controlID == "" {
+			controlID = eval.Name
 		}
 		for _, log := range eval.AssessmentLogs {
 			if log == nil {
 				continue
 			}
-			c := junitContext{classname: classname, control: eval.Name, requirementText: texts[log.Requirement.EntryId]}
+			c := junitContext{target: v.ServiceName, controlID: controlID, control: eval.Name, requirementText: texts[log.Requirement.EntryId]}
 			tc, elapsed := junitCase(c, log)
 			switch {
 			case tc.Failure != nil:
@@ -160,7 +162,7 @@ func (v *EvaluationOrchestrator) junitSuite(suite *EvaluationSuite) (junitTestSu
 	// A suite that could not run has no requirement results, yet its result
 	// fails the run, so the report must show that too.
 	if js.Failures+js.Errors == 0 {
-		if tc, ok := junitSuiteCase(suite); ok {
+		if tc, ok := junitSuiteCase(v.ServiceName, suite); ok {
 			if tc.Failure != nil {
 				js.Failures++
 			} else {
@@ -177,8 +179,8 @@ func (v *EvaluationOrchestrator) junitSuite(suite *EvaluationSuite) (junitTestSu
 // junitSuiteCase returns a testcase named after the catalog when the suite's
 // result fails the run: a <failure> for Failed and Needs Review, an <error>
 // for Unknown. It reports false for any other result.
-func junitSuiteCase(suite *EvaluationSuite) (junitTestCase, bool) {
-	tc := junitTestCase{Name: suite.CatalogId, Classname: suite.CatalogId, Time: junitSeconds(0)}
+func junitSuiteCase(target string, suite *EvaluationSuite) (junitTestCase, bool) {
+	tc := junitTestCase{Name: suite.CatalogId, Classname: junitClassname(target, suite.CatalogId), Time: junitSeconds(0)}
 	problem := &junitProblem{
 		Message: fmt.Sprintf("catalog %s ended %s with no requirement result that shows it; the plugin's log has the cause", suite.CatalogId, suite.Result),
 		Type:    suite.Result.String(),
@@ -194,9 +196,18 @@ func junitSuiteCase(suite *EvaluationSuite) (junitTestCase, bool) {
 	return tc, true
 }
 
+// junitClassname is a testcase's classname: the target, then the control or
+// catalog the case belongs to. The suite and case names are the same for every
+// target, and GitLab keeps one case per suite name, classname and case name
+// across all the reports of a job.
+func junitClassname(target, id string) string {
+	return target + "." + id
+}
+
 // junitContext is what a testcase takes from outside its assessment log.
 type junitContext struct {
-	classname       string // the control id, or its name when it has none
+	target          string // the target the run evaluated
+	controlID       string // the control id, or its name when it has none
 	control         string // the control's title, as the SDK names the evaluation
 	requirementText string // the requirement's text in the catalog
 }
@@ -222,7 +233,7 @@ func junitCase(c junitContext, log *gemara.AssessmentLog) (junitTestCase, time.D
 	elapsed := junitElapsed(log.Start, log.End)
 	tc := junitTestCase{
 		Name:      log.Requirement.EntryId,
-		Classname: c.classname,
+		Classname: junitClassname(c.target, c.controlID),
 		Time:      junitSeconds(elapsed),
 	}
 	switch log.Result {
@@ -254,7 +265,7 @@ func junitDetails(c junitContext, log *gemara.AssessmentLog) string {
 	}
 	line("Requirement", log.Requirement.EntryId)
 	line("Requirement text", c.requirementText)
-	if c.control != c.classname {
+	if c.control != c.controlID {
 		line("Control", c.control)
 	}
 	line("Description", log.Description)

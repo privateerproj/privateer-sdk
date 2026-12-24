@@ -66,8 +66,8 @@ func TestRun_PluginProcessJUnit(t *testing.T) {
 				t.Fatalf("want one suite for %s with one testcase:\n%s", processCatalog, data)
 			}
 			c := report.Suites[0].Cases[0]
-			if c.Name != "PROC.C01.TR01" || c.Classname != "PROC.C01" {
-				t.Errorf("testcase is %s / %s, want PROC.C01 / PROC.C01.TR01", c.Classname, c.Name)
+			if c.Name != "PROC.C01.TR01" || c.Classname != "svc.PROC.C01" {
+				t.Errorf("testcase is %s / %s, want svc.PROC.C01 / PROC.C01.TR01", c.Classname, c.Name)
 			}
 			got := ""
 			switch {

@@ -158,15 +158,17 @@ writes its results in, to `<write-directory>/<target>/<target>.<ext>`:
 | `junit` | `.xml` | JUnit XML, for CI systems that show test reports. |
 
 In `junit` output each catalog is a `<testsuite>` and each requirement a
-`<testcase>`, named after the requirement, with the control as its classname.
-Failed and Needs Review are a `<failure>`, Unknown is an `<error>`, Not
-Applicable and Not Run are `<skipped>`, and Passed is a plain testcase. A
-catalog that fails the run with no such case of its own, such as one that
-could not run, gets one more case named after the catalog. So the report shows
-a failure or an error exactly when the run exits with a test failure. Each case carries the requirement's text from the catalog, the step
-message, the steps that ran, the recommendation and any evidence. A catalog
-that left its target in a corrupted state gets a `corrupted-state` property
-and a `<system-err>` line.
+`<testcase>`, named after the requirement, with `<target>.<control>` as its
+classname, so a CI job that reads the reports of several targets keeps their
+cases apart. Failed and Needs Review are a `<failure>`, Unknown is an
+`<error>`, Not Applicable and Not Run are `<skipped>`, and Passed is a plain
+testcase. A catalog that fails the run with no such case of its own, such as
+one that could not run, gets one more case named after the catalog, with
+`<target>.<catalog>` as its classname. So the report shows a failure or an
+error exactly when the run exits with a test failure. Each case carries the
+requirement's text from the catalog, the step message, the steps that ran,
+the recommendation and any evidence. A catalog that left its target in a
+corrupted state gets a `corrupted-state` property and a `<system-err>` line.
 
 For example, GitLab reads the report with:
 

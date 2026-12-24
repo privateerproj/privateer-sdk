@@ -175,7 +175,7 @@ func TestMarshalJUnit_SuiteThatCannotRun(t *testing.T) {
 		t.Fatalf("a suite that could not run is not red:\n%s", raw)
 	}
 	c := s.Cases[0]
-	if c.Name != "cat" || c.Classname != "cat" || c.Error == nil || c.Error.Type != "Unknown" ||
+	if c.Name != "cat" || c.Classname != "test-service.cat" || c.Error == nil || c.Error.Type != "Unknown" ||
 		!strings.Contains(c.Error.Message, "catalog cat ended Unknown") {
 		t.Errorf("testcase = %+v:\n%s", c, raw)
 	}
@@ -282,7 +282,7 @@ func TestMarshalJUnit_NamesAndProperties(t *testing.T) {
 	for _, c := range s.Cases {
 		got = append(got, c.Classname+"/"+c.Name)
 	}
-	if strings.Join(got, " ") != "CCC.C01/CCC.C01.TR01 Unnamed Control/X.TR01" {
+	if strings.Join(got, " ") != "my-service.CCC.C01/CCC.C01.TR01 my-service.Unnamed Control/X.TR01" {
 		t.Errorf("testcases = %v:\n%s", got, raw)
 	}
 	props := map[string]string{}
@@ -329,7 +329,7 @@ func TestMarshalJUnit_Details(t *testing.T) {
 			{Id: "ev-2"},
 		},
 	}
-	c := junitContext{classname: "C01", control: "Encrypt Data for Transmission", requirementText: "Traffic MUST include a TLS handshake."}
+	c := junitContext{controlID: "C01", control: "Encrypt Data for Transmission", requirementText: "Traffic MUST include a TLS handshake."}
 	got := junitDetails(c, log)
 	want := "Requirement: C01.TR01\n" +
 		"Requirement text: Traffic MUST include a TLS handshake.\n" +
@@ -349,7 +349,7 @@ func TestMarshalJUnit_Details(t *testing.T) {
 	}
 
 	t.Run("empty fields are left out", func(t *testing.T) {
-		got := junitDetails(junitContext{classname: "C01", control: "C01"}, &gemara.AssessmentLog{Requirement: gemara.EntryMapping{EntryId: "C01.TR01"}, Result: gemara.Unknown})
+		got := junitDetails(junitContext{controlID: "C01", control: "C01"}, &gemara.AssessmentLog{Requirement: gemara.EntryMapping{EntryId: "C01.TR01"}, Result: gemara.Unknown})
 		if got != "Requirement: C01.TR01\nResult: Unknown\nConfidence: Undetermined\n" {
 			t.Errorf("details:\n%s", got)
 		}
@@ -377,7 +377,7 @@ func TestMarshalJUnit_Details(t *testing.T) {
 
 	t.Run("a skipped case without a message names its result", func(t *testing.T) {
 		for _, result := range []gemara.Result{gemara.NotApplicable, gemara.NotRun} {
-			tc, _ := junitCase(junitContext{classname: "C01"}, &gemara.AssessmentLog{Result: result})
+			tc, _ := junitCase(junitContext{controlID: "C01"}, &gemara.AssessmentLog{Result: result})
 			if tc.Skipped == nil || tc.Skipped.Message != result.String() {
 				t.Errorf("%v skipped = %+v", result, tc.Skipped)
 			}
@@ -390,7 +390,7 @@ func TestMarshalJUnit_Escaping(t *testing.T) {
 	o := junitFixture(map[string][]junitReq{"cat <&>": {{"C<01>", "C01.TR&01", gemara.Failed, message}}}, "cat <&>")
 	parsed, raw := parseJUnit(t, o)
 	c := parsed.Suites[0].Cases[0]
-	if parsed.Suites[0].Name != "cat <&>" || c.Classname != "C<01>" || c.Name != "C01.TR&01" {
+	if parsed.Suites[0].Name != "cat <&>" || c.Classname != "my-service.C<01>" || c.Name != "C01.TR&01" {
 		t.Errorf("names do not round trip: %q %q %q", parsed.Suites[0].Name, c.Classname, c.Name)
 	}
 	// Characters XML 1.0 cannot hold become U+FFFD; the rest round trips.
@@ -418,7 +418,7 @@ func TestMarshalJUnit_Times(t *testing.T) {
 		{"unreadable", "yesterday", "today", "0.000"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got, _ := junitCase(junitContext{classname: "C"}, timed(tc.start, tc.end)); got.Time != tc.want {
+			if got, _ := junitCase(junitContext{controlID: "C"}, timed(tc.start, tc.end)); got.Time != tc.want {
 				t.Errorf("time = %s, want %s", got.Time, tc.want)
 			}
 		})
@@ -495,13 +495,13 @@ func TestMarshalJUnit_Document(t *testing.T) {
       <property name="service" value="my-service"></property>
       <property name="result" value="Failed"></property>
     </properties>
-    <testcase name="C01.TR01" classname="C01" time="0.000">
+    <testcase name="C01.TR01" classname="my-service.C01" time="0.000">
       <system-out>Requirement: C01.TR01&#xA;Control: C01 name&#xA;Result: Passed&#xA;Message: ok&#xA;Confidence: Undetermined&#xA;</system-out>
     </testcase>
-    <testcase name="C01.TR02" classname="C01" time="0.000">
+    <testcase name="C01.TR02" classname="my-service.C01" time="0.000">
       <failure message="bad" type="Failed">Requirement: C01.TR02&#xA;Control: C01 name&#xA;Result: Failed&#xA;Message: bad&#xA;Confidence: Undetermined&#xA;</failure>
     </testcase>
-    <testcase name="C02.TR01" classname="C02" time="0.000">
+    <testcase name="C02.TR01" classname="my-service.C02" time="0.000">
       <skipped message="Not Applicable"></skipped>
     </testcase>
   </testsuite>
@@ -509,6 +509,55 @@ func TestMarshalJUnit_Document(t *testing.T) {
 `
 	if raw != want {
 		t.Errorf("document:\n%s\nwant:\n%s", raw, want)
+	}
+}
+
+// A CI system can read the reports of several targets in one job. GitLab
+// keeps one case per suite name, classname and name, so two targets that fail
+// the same requirement, or cannot run the same catalog, need distinct keys.
+func TestMarshalJUnit_TargetsStayDistinct(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		reqs []junitReq
+	}{
+		{"same requirement fails", []junitReq{
+			{"C01", "C01.TR01", gemara.Passed, "ok"},
+			{"C01", "C01.TR02", gemara.Failed, "bad"},
+			{"C02", "C02.TR01", gemara.NotApplicable, ""},
+		}},
+		{"same catalog cannot run", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			type key struct{ suite, classname, name string }
+			seen := map[key]string{}
+			for _, target := range []string{"api", "worker"} {
+				o := junitFixture(map[string][]junitReq{"cat": tc.reqs}, "cat")
+				o.ServiceName = target
+				o.Evaluation_Suites[0].Result = gemara.Failed
+				for _, eval := range o.Evaluation_Suites[0].EvaluationLog.Evaluations {
+					for _, log := range eval.AssessmentLogs {
+						log.Message = target + ": " + log.Message
+					}
+				}
+				parsed, raw := parseJUnit(t, o)
+				failures := 0
+				for _, s := range parsed.Suites {
+					for _, c := range s.Cases {
+						k := key{s.Name, c.Classname, c.Name}
+						if other, ok := seen[k]; ok {
+							t.Errorf("targets %s and %s share the key %+v", other, target, k)
+						}
+						seen[k] = target
+						if c.Failure != nil {
+							failures++
+						}
+					}
+				}
+				if failures != 1 {
+					t.Errorf("target %s has %d failures, want 1:\n%s", target, failures, raw)
+				}
+			}
+		})
 	}
 }
 
@@ -562,7 +611,7 @@ func TestMarshalJUnit_AfterMobilize(t *testing.T) {
 	}
 	parsed, raw := parseJUnit(t, o)
 	c := parsed.Suites[0].Cases[0]
-	if c.Name != "CCC.Core.C01.TR01" || c.Classname != "CCC.Core.C01" || c.Failure == nil {
+	if c.Name != "CCC.Core.C01.TR01" || c.Classname != "test-service.CCC.Core.C01" || c.Failure == nil {
 		t.Fatalf("testcase = %+v:\n%s", c, raw)
 	}
 	for _, want := range []string{
