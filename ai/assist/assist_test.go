@@ -185,6 +185,75 @@ func TestResponseSummary(t *testing.T) {
 	}
 }
 
+func TestResponseSummary_MessageBudget(t *testing.T) {
+	for _, char := range []string{"x", "é"} {
+		for _, messageRunes := range []int{145, 146, 147, 160} {
+			t.Run(fmt.Sprintf("%q/%d message runes", char, messageRunes), func(t *testing.T) {
+				message := strings.Repeat(char, messageRunes)
+				got := (Response{Message: message}).Summary()
+				want := aiAssistedPrefix + message
+				if messageRunes > 146 {
+					want = aiAssistedPrefix + strings.Repeat(char, 145) + "…"
+				}
+				if got != want {
+					t.Errorf("Summary() = %q, want %q", got, want)
+				}
+				if gotRunes := len([]rune(got)); gotRunes > 160 {
+					t.Errorf("Summary() has %d runes, want at most 160", gotRunes)
+				}
+			})
+		}
+	}
+}
+
+func TestResponseSchema_MessageBudget(t *testing.T) {
+	if maxRawMessageChars != 146 {
+		t.Fatalf("raw message budget = %d runes, want 146", maxRawMessageChars)
+	}
+	var schema struct {
+		Properties struct {
+			Message struct {
+				Description string `json:"description"`
+			} `json:"message"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(responseSchema(defaultMaxExplanationChars).Value, &schema); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(schema.Properties.Message.Description, "at most 146 characters") {
+		t.Errorf("message schema description = %q, want 146-character limit", schema.Properties.Message.Description)
+	}
+}
+
+func TestResponseNormalize_MessageBudget(t *testing.T) {
+	for _, char := range []string{"x", "é"} {
+		for _, messageRunes := range []int{145, 146, 147, 160} {
+			t.Run(fmt.Sprintf("%q/%d message runes", char, messageRunes), func(t *testing.T) {
+				message := strings.Repeat(char, messageRunes)
+				response := Response{Message: message}
+				response.normalize(defaultMaxExplanationChars)
+				want := message
+				if messageRunes > 146 {
+					want = strings.Repeat(char, 145) + "…"
+				}
+				if response.Message != want {
+					t.Errorf("normalized Message = %q, want %q", response.Message, want)
+				}
+				if got := response.Summary(); got != aiAssistedPrefix+want {
+					t.Errorf("Summary() = %q, want %q", got, aiAssistedPrefix+want)
+				}
+			})
+		}
+	}
+}
+
+func TestResponseSummary_LongFallback(t *testing.T) {
+	got := (Response{Result: strings.Repeat("é", 160)}).Summary()
+	if !strings.HasPrefix(got, aiAssistedPrefix+"verdict: ") || len([]rune(got)) != 160 || !strings.HasSuffix(got, "…") {
+		t.Errorf("Summary() = %q, want prefixed fallback capped at 160 runes", got)
+	}
+}
+
 // TestAssist_EnforcesTextBudgets covers the strict-shape mechanism: the char
 // budgets are requested via the schema but guaranteed in code, so a model that
 // ignores them still cannot produce a multi-line or oversized Message, and the
@@ -211,8 +280,14 @@ func TestAssist_EnforcesTextBudgets(t *testing.T) {
 	if strings.Contains(response.Message, "\n") {
 		t.Errorf("message must be single-line, got %q", response.Message)
 	}
-	if got := len([]rune(response.Message)); got > 160 {
-		t.Errorf("message length = %d runes, want <= 160", got)
+	if got := len([]rune(response.Message)); got != 146 {
+		t.Errorf("message length = %d runes, want 146", got)
+	}
+	if got := response.Summary(); got != aiAssistedPrefix+response.Message {
+		t.Errorf("Summary() = %q, want raw message with prefix and no further truncation", got)
+	}
+	if got := len([]rune(response.Summary())); got > 160 {
+		t.Errorf("summary length = %d runes, want <= 160", got)
 	}
 	if got := len([]rune(response.Explanation)); got > 100 {
 		t.Errorf("explanation length = %d runes, want <= 100", got)
