@@ -1590,3 +1590,142 @@ targets:
 	}
 }
 
+func TestNewConfig_InvasivePrecedence(t *testing.T) {
+	topTrueTargetFalse := `
+invasive: true
+targets:
+  prod:
+    invasive: false
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+	legacyTopTrueTargetFalse := `
+invasive: true
+services:
+  prod:
+    invasive: false
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+	topTrueTargetOmitted := `
+invasive: true
+targets:
+  staging:
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+	topFalseTargetTrue := `
+invasive: false
+targets:
+  staging:
+    invasive: true
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+	neitherSet := `
+targets:
+  staging:
+    policy:
+      catalogs: [osps-baseline]
+      applicability: [maturity-1]
+`
+
+	cases := []struct {
+		name   string
+		yaml   string
+		target string
+		env    string
+		want   bool
+	}{
+		{
+			name:   "target invasive false overrides top-level invasive true",
+			yaml:   topTrueTargetFalse,
+			target: "prod",
+			want:   false,
+		},
+		{
+			name:   "legacy services target invasive false overrides top-level invasive true",
+			yaml:   legacyTopTrueTargetFalse,
+			target: "prod",
+			want:   false,
+		},
+		{
+			name:   "target omitting invasive inherits top-level invasive true",
+			yaml:   topTrueTargetOmitted,
+			target: "staging",
+			want:   true,
+		},
+		{
+			name:   "target invasive true overrides top-level invasive false",
+			yaml:   topFalseTargetTrue,
+			target: "staging",
+			want:   true,
+		},
+		{
+			name:   "defaults to false when neither top-level nor target sets invasive",
+			yaml:   neitherSet,
+			target: "staging",
+			want:   false,
+		},
+		{
+			name:   "PVTR_INVASIVE true overrides target invasive false",
+			yaml:   topTrueTargetFalse,
+			target: "prod",
+			env:    "true",
+			want:   true,
+		},
+		{
+			name:   "PVTR_INVASIVE false overrides target invasive true",
+			yaml:   topFalseTargetTrue,
+			target: "staging",
+			env:    "false",
+			want:   false,
+		},
+		{
+			name:   "blank PVTR_INVASIVE fails closed to false",
+			yaml:   topTrueTargetOmitted,
+			target: "staging",
+			env:    "   ",
+			want:   false,
+		},
+		{
+			name:   "invalid PVTR_INVASIVE fails closed to false",
+			yaml:   topFalseTargetTrue,
+			target: "staging",
+			env:    "notabool",
+			want:   false,
+		},
+		{
+			name:   "no target uses top-level invasive",
+			yaml:   topTrueTargetFalse,
+			target: "",
+			want:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			withEnvAwareViper(t)
+
+			t.Setenv("PVTR_INVASIVE", tc.env)
+
+			viper.SetConfigType("yaml")
+			if err := viper.ReadConfig(bytes.NewBufferString(tc.yaml)); err != nil {
+				t.Fatalf("read config: %v", err)
+			}
+			viper.Set("target", tc.target)
+
+			cfg := NewConfig(nil)
+			if cfg.Error != nil {
+				t.Fatalf("unexpected config error: %v", cfg.Error)
+			}
+			if cfg.Invasive != tc.want {
+				t.Errorf("Invasive = %v, want %v", cfg.Invasive, tc.want)
+			}
+		})
+	}
+}

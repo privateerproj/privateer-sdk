@@ -18,6 +18,8 @@ import (
 
 	"github.com/gemaraproj/go-gemara"
 	"github.com/goccy/go-yaml"
+
+	"github.com/privateerproj/privateer-sdk/utils"
 )
 
 // order lists results from worst to best, with the precedence
@@ -134,7 +136,7 @@ func Summarize(dir, target string) (Report, error) {
 	var broken []error
 	for _, entry := range entries {
 		name := entry.Name()
-		if !entry.IsDir() || (target != "" && !strings.EqualFold(name, target)) {
+		if !entry.IsDir() || (target != "" && !strings.EqualFold(name, utils.SafeFileName(target))) {
 			continue
 		}
 		summary, found, err := summarizeTarget(filepath.Join(dir, name), name)

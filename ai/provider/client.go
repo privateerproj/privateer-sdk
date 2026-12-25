@@ -41,11 +41,13 @@ type Config struct {
 	Model string
 	// BaseURL overrides the adapter's default endpoint. Empty uses the default.
 	BaseURL string
-	// Timeout bounds a single Analyze call. Zero falls back to defaultTimeout.
+	// Timeout bounds a single Analyze call, reading the response included,
+	// whether or not HTTPClient is set. Zero falls back to defaultTimeout.
 	Timeout time.Duration
 	// MaxTokens caps the response length. Zero falls back to defaultMaxTokens.
 	MaxTokens int
 	// HTTPClient injects a custom transport. Nil builds a Timeout-honoring client.
+	// Timeout applies to an injected client too, alongside any Timeout it sets.
 	HTTPClient *http.Client
 }
 

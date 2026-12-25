@@ -45,6 +45,9 @@ func runLogin(ctx context.Context, writer Writer) (retErr error) {
 	if err := install.EnsureConfigLoaded(); err != nil {
 		return err
 	}
+	if err := oci.CheckHubURL(oci.HubURL()); err != nil {
+		return err
+	}
 	disco, err := hub.Discover(ctx, oci.HubURL())
 	if err != nil {
 		return fmt.Errorf("hub discovery (hub %s): %w", oci.HubURL(), err)
