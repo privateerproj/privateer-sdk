@@ -176,7 +176,7 @@ The parsed answer is `ai.Response`:
 | --- | --- | --- |
 | `Result` | `pass` / `fail` / `needs_review` | `GemaraResult()` maps to `Passed` / `Failed` / `NeedsReview`. |
 | `Confidence` | `low` / `medium` / `high` | `GemaraConfidence()` maps to the matching `gemara.ConfidenceLevel`. |
-| `Message` | one sentence | What was found or missing. Guaranteed single-line, at most 160 chars (SDK-owned). |
+| `Message` | one sentence | What was found or missing. Guaranteed single-line, at most 146 runes (SDK-owned). |
 | `Explanation` | free text | Verbose justification. Capped at `Question.MaxExplanationChars` (default 1500). |
 | `Citations` | strings | Optional pointers to where support was found. |
 
@@ -192,9 +192,9 @@ the assessment message and the long one lives only in the evidence:
 
 - `Message` is the step's message: use `response.Summary()`, which renders it
   as `[AI-Assisted] <message>` (e.g. `[AI-Assisted] No evidence found for when
-  tests are run.`). The SDK enforces the single-line shape and caps the final
-  prefixed message at 160 characters, including `[AI-Assisted] `. A long
-  message is shortened further so the prefix fits.
+  tests are run.`). The SDK requests and enforces a 146-rune raw message limit,
+  leaving 14 runes for `[AI-Assisted] ` in the 160-rune final summary.
+  `Summary()` also caps manually constructed responses at 160 runes.
 - `Explanation` and `Citations` are the verbose record. They are already inside
   the returned `Evidence` payload — do not restate them in the message. Plugins
   that want a longer or shorter explanation set `Question.MaxExplanationChars`.

@@ -87,8 +87,8 @@ func ExampleResponse_GemaraResult() {
 	// "" -> Needs Review
 }
 
-// The short message is capped at 160 characters and kept to one line, whatever
-// the model sent, so it reads like every other assessment message.
+// The raw message is capped at 146 runes and kept to one line, leaving room
+// for the 14-rune prefix in the 160-rune assessment summary.
 func ExampleAssist_messageBudget() {
 	long := ""
 	for i := 0; i < 40; i++ {
@@ -101,7 +101,7 @@ func ExampleAssist_messageBudget() {
 		panic(err)
 	}
 	fmt.Println(len([]rune(response.Message)), response.Message[:20])
-	// Output: 160 first line word word
+	// Output: 146 first line word word
 }
 
 // A missing client is an error, not a silent pass: the caller folds it into
