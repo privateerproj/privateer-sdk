@@ -353,8 +353,10 @@ func (v *EvaluationOrchestrator) resolveImports(suite *EvaluationSuite) {
 		return
 	}
 	imported := getImportedControls(suite.source, v.referenceCatalogs)
-	if len(imported.unmatched) > 0 {
-		v.config.Logger.Warn("catalog imports reference no loaded catalog; those controls will not be evaluated", "catalog", suite.CatalogId, "unmatched", imported.unmatched)
+	// Logged at error level: the default level is error, and a run that skips
+	// imported controls otherwise looks complete to the user.
+	if len(imported.dropped) > 0 {
+		v.config.Logger.Error("catalog imports controls that will not be evaluated", "catalog", suite.CatalogId, "controls", imported.dropped, "unmatched_catalogs", imported.unmatched)
 	}
 	if len(imported.shadowed) > 0 {
 		v.config.Logger.Warn("catalog imports control ids it also defines; its own controls are evaluated", "catalog", suite.CatalogId, "controls", imported.shadowed)
@@ -386,6 +388,7 @@ type importedControls struct {
 	from       map[string]string          // control id -> reference id of the catalog it came from
 	catalogs   map[string]importedCatalog // reference id -> that catalog
 	unmatched  []string                   // import reference ids that matched no loaded catalog
+	dropped    []string                   // imported control ids that will not be evaluated
 	shadowed   []string                   // imported ids the importing catalog also defines; its own control is kept
 	duplicates []string                   // ids imported more than once; the first copy is kept
 }
@@ -413,9 +416,16 @@ func getImportedControls(catalog *gemara.ControlCatalog, referenceCatalogs map[s
 		key, refCatalog := findReferenceCatalog(referenceCatalogs, importEntry.ReferenceId)
 		if refCatalog == nil {
 			result.unmatched = append(result.unmatched, importEntry.ReferenceId)
+			for _, mapping := range importEntry.Entries {
+				result.dropped = append(result.dropped, mapping.ReferenceId)
+			}
 			continue
 		}
 		for _, mapping := range importEntry.Entries {
+			if !slices.ContainsFunc(refCatalog.Controls, func(c gemara.Control) bool { return c.Id == mapping.ReferenceId }) {
+				result.dropped = append(result.dropped, mapping.ReferenceId)
+				continue
+			}
 			for i := range refCatalog.Controls {
 				c := refCatalog.Controls[i]
 				if c.Id != mapping.ReferenceId {
@@ -494,7 +504,7 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	}
 
 	if len(v.config.Policy.ControlCatalogs) == 0 {
-		return BAD_CONFIG(v.config.Error, "mob20")
+		return BAD_CONFIG(errors.New("no control catalogs configured"), "mob20")
 	}
 
 	if err := v.loadDeclaredCatalogs(); err != nil {
@@ -887,9 +897,38 @@ func mergeSARIF(docs [][]byte) ([]byte, error) {
 func (v *EvaluationOrchestrator) marshalGemara() ([]byte, error) {
 	logs := make([]gemara.EvaluationLog, 0, len(v.Evaluation_Suites))
 	for _, suite := range v.Evaluation_Suites {
-		logs = append(logs, suite.EvaluationLog)
+		log := suite.EvaluationLog
+		log.Evaluations = slices.Clone(log.Evaluations)
+		for i, source := range log.Evaluations {
+			if source == nil {
+				continue
+			}
+			evaluation := *source
+			evaluation.AssessmentLogs = slices.Clone(evaluation.AssessmentLogs)
+			for j, assessment := range evaluation.AssessmentLogs {
+				evaluation.AssessmentLogs[j] = gemaraOutputAssessment(assessment)
+			}
+			log.Evaluations[i] = &evaluation
+		}
+		logs = append(logs, log)
 	}
 	return yaml.Marshal(logs)
+}
+
+// Gemara requires strings in steps. Describe nil entries in a report-only copy
+// so the original assessment still reflects the registered steps.
+func gemaraOutputAssessment(assessment *gemara.AssessmentLog) *gemara.AssessmentLog {
+	if assessment == nil || !slices.ContainsFunc(assessment.Steps, func(step gemara.AssessmentStep) bool { return step == nil }) {
+		return assessment
+	}
+	output := *assessment
+	output.Steps = slices.Clone(assessment.Steps)
+	for i, step := range output.Steps {
+		if step == nil {
+			output.Steps[i] = gemara.NamedStep("Assessment step is nil", nil)
+		}
+	}
+	return &output
 }
 
 func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result []byte, extension string) error {
@@ -901,8 +940,12 @@ func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result [
 	if !strings.Contains(extension, ".") {
 		extension = fmt.Sprintf(".%s", extension)
 	}
-	dir := path.Join(v.config.WriteDirectory, serviceName)
-	filename := fmt.Sprintf("%s%s", v.ServiceName, extension)
+	// The target's name is the user's, and "owner/repo" is a natural one. It
+	// names one directory and one file, so a separator in it must not make
+	// either a path.
+	name := utils.SafeFileName(serviceName)
+	dir := path.Join(v.config.WriteDirectory, name)
+	filename := fmt.Sprintf("%s%s", name, extension)
 	filepath := path.Join(dir, filename)
 
 	v.config.Logger.Trace("Writing results", "filepath", filepath)
@@ -917,20 +960,14 @@ func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result [
 		v.config.Logger.Warn("write directory for this plugin created for results, but should have been created when initializing logs", "directory", dir)
 	}
 
-	file, err := os.OpenFile(filepath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640)
-	if err != nil {
-		v.config.Logger.Error("Error opening file", "filepath", filepath)
+	// A rewrite into a directory a previous run used must not destroy that run's
+	// results before the new ones exist: truncating in place leaves an empty or
+	// partial file if the run is killed or the disk fills mid-write, and a
+	// reader (CI, pvtr's summary) can see it. Write a temporary file and rename it.
+	if err := utils.ReplaceFileAtomic(filepath, result, 0o640); err != nil {
+		v.config.Logger.Error("Error writing results", "filepath", filepath)
 		return err
 	}
-	defer func() {
-		_ = file.Close()
-	}()
-
-	_, err = file.Write(result)
-	if err != nil {
-		return err
-	}
-
 	return nil
 }
 

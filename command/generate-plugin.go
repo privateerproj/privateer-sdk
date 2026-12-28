@@ -1,7 +1,6 @@
 package command
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,12 +8,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"text/template"
+	"unicode"
 
 	"github.com/go-git/go-git/v5"
 	hclog "github.com/hashicorp/go-hclog"
 	"github.com/spf13/viper"
-	"gopkg.in/yaml.v3"
 
 	"github.com/gemaraproj/go-gemara"
 	"github.com/gemaraproj/go-gemara/fetcher"
@@ -58,13 +56,32 @@ func GeneratePlugin(logger hclog.Logger) (exitCode int) {
 	if exitCode != TestPass {
 		return exitCode
 	}
+	if cfg.TemplatesDir == "" {
+		// Keep the checkout private to this invocation until it has finished
+		// rendering. A different generator can be cloning at the same time.
+		dir, err := os.MkdirTemp("", "privateer-templates-")
+		if err != nil {
+			logger.Error(fmt.Sprintf("creating temporary templates directory: %s", err))
+			return InternalError
+		}
+		defer func() {
+			if err := os.RemoveAll(dir); err != nil {
+				logger.Warn("could not remove temporary templates directory", "path", dir, "error", err)
+			}
+		}()
+		if err := setupTemplatesDir(dir, logger); err != nil {
+			logger.Error(fmt.Sprintf("error setting up templates directory: %s", err))
+			return InternalError
+		}
+		cfg.TemplatesDir = dir
+	}
 	return generatePlugin(logger, cfg)
 }
 
 // generatePlugin generates a plugin from a catalog file. Returns an exit code
-// from the run.go set: TestPass on success, TestFail if some templates failed
-// to render but the rest succeeded, InternalError for I/O / fetch / parse
-// failures.
+// from the run.go set: TestPass on success, TestFail when templates cannot be
+// rendered or have conflicting destinations, and InternalError for filesystem,
+// catalog, or dependency update failures.
 func generatePlugin(logger hclog.Logger, cfg PluginConfig) (exitCode int) {
 	data := CatalogData{}
 	data.ServiceName = cfg.ServiceName
@@ -84,38 +101,40 @@ func generatePlugin(logger hclog.Logger, cfg PluginConfig) (exitCode int) {
 		return InternalError
 	}
 
-	var renderFailures int
-	err := filepath.Walk(cfg.TemplatesDir,
-		func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				return err
-			}
-			if info.IsDir() {
-				if info.Name() == ".git" {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if genErr := generateFileFromTemplate(data, path, cfg.TemplatesDir, cfg.OutputDir, logger); genErr != nil {
-				logger.Error(fmt.Sprintf("Failed while writing in dir '%s': %s", cfg.OutputDir, genErr))
-				renderFailures++
-			}
-			return nil
-		},
-	)
+	files, err := planScaffold(cfg.TemplatesDir, &data.ControlCatalog)
 	if err != nil {
-		logger.Error(fmt.Sprintf("error walking through templates directory: %s", err))
+		logger.Error(err.Error())
 		return InternalError
 	}
-
-	if err := writeCatalogFile(&data.ControlCatalog, cfg.OutputDir); err != nil {
-		logger.Error(fmt.Sprintf("failed to write catalog to file: %s", err))
-		return InternalError
-	}
-
-	if renderFailures > 0 {
-		logger.Error(fmt.Sprintf("%d template(s) failed to render", renderFailures))
+	if err := checkScaffoldPaths(files); err != nil {
+		logger.Error(err.Error())
 		return TestFail
+	}
+	var renderFailures int
+	for i := range files {
+		if err := renderScaffoldFile(&files[i], data); err != nil {
+			logger.Error(err.Error())
+			if files[i].source == "" {
+				return InternalError
+			}
+			renderFailures++
+		}
+	}
+	if renderFailures > 0 {
+		logger.Error(fmt.Sprintf("%d scaffold file(s) failed to render", renderFailures))
+		return TestFail
+	}
+	if err := checkGeneratedGo(files); err != nil {
+		logger.Error(err.Error())
+		return TestFail
+	}
+	if err := checkScaffoldDestination(cfg.OutputDir, files); err != nil {
+		logger.Error(err.Error())
+		return InternalError
+	}
+	if err := writeScaffold(cfg.OutputDir, files); err != nil {
+		logger.Error(err.Error())
+		return InternalError
 	}
 
 	if err := updateGeneratedPluginDependencies(cfg.OutputDir, logger); err != nil {
@@ -159,10 +178,8 @@ func updateGeneratedPluginDependencies(outputDir string, logger hclog.Logger) er
 	return nil
 }
 
-// setupTemplatingEnvironment validates and sets up the environment for plugin
-// generation. Returns the same exit codes as GeneratePlugin: BadUsage when
-// a required flag is missing, InternalError for I/O failures, TestPass when
-// the config is ready.
+// setupTemplatingEnvironment reads the generator's flags. It returns BadUsage
+// when a required flag is missing, or TestPass when the config is ready.
 func setupTemplatingEnvironment(logger hclog.Logger) (PluginConfig, int) {
 	cfg := PluginConfig{}
 
@@ -184,118 +201,45 @@ func setupTemplatingEnvironment(logger hclog.Logger) (PluginConfig, int) {
 		return cfg, BadUsage
 	}
 
-	if viper.GetString("local-templates") != "" {
-		cfg.TemplatesDir = viper.GetString("local-templates")
-	} else {
-		cfg.TemplatesDir = filepath.Join(os.TempDir(), "privateer-templates")
-		if err := setupTemplatesDir(cfg.TemplatesDir, logger); err != nil {
-			logger.Error(fmt.Sprintf("error setting up templates directory: %s", err))
-			return cfg, InternalError
-		}
-	}
-
+	cfg.TemplatesDir = viper.GetString("local-templates")
 	cfg.OutputDir = viper.GetString("output-dir")
 	logger.Trace(fmt.Sprintf("Generated plugin will be stored in this directory: %s", cfg.OutputDir))
-
-	if err := os.MkdirAll(cfg.OutputDir, utils.DirPermissions); err != nil {
-		logger.Error(err.Error())
-		return cfg, InternalError
-	}
 
 	return cfg, TestPass
 }
 
 func setupTemplatesDir(templatesDir string, logger hclog.Logger) error {
-	// Remove any old templates
-	err := os.RemoveAll(templatesDir)
-	if err != nil {
-		logger.Error("Failed to remove templates directory: %s", err)
-	}
-
 	// Pull latest templates from git
 	logger.Trace(fmt.Sprintf("Cloning templates repo to: %s", templatesDir))
-	_, err = git.PlainClone(templatesDir, false, &git.CloneOptions{
+	_, err := git.PlainClone(templatesDir, false, &git.CloneOptions{
 		URL:      "https://github.com/privateerproj/plugin-generator-templates.git",
 		Progress: os.Stdout,
 	})
 	return err
 }
 
-func generateFileFromTemplate(data CatalogData, templatePath, templatesDir, outputDir string, logger hclog.Logger) error {
-	templateContent, err := os.ReadFile(templatePath)
-	if err != nil {
-		return fmt.Errorf("error reading template file %s: %w", templatePath, err)
-	}
-
-	// Determine relative path from templates dir so we can preserve subdirs in output
-	relativeFilepath, err := filepath.Rel(templatesDir, templatePath)
-	if err != nil {
-		return fmt.Errorf("error calculating relative path for %s: %w", templatePath, err)
-	}
-
-	// If the file is not a template, copy it over with placeholder replacement
-	if filepath.Ext(templatePath) != ".tmpl" {
-		return copyNonTemplateFile(data, templatePath, relativeFilepath, outputDir)
-	}
-
-	tmpl, err := template.New("plugin").Funcs(template.FuncMap{
-		"as_text": func(in string) string {
-			return strings.TrimSpace(
-				strings.ReplaceAll(in, "\n", " "))
-		},
-		"default": func(in string, out string) string {
-			if in != "" {
-				return in
-			}
-			return out
-		},
-		"snake_case": snakeCase,
-	}).Parse(string(templateContent))
-	if err != nil {
-		return fmt.Errorf("error parsing template file %s: %w", templatePath, err)
-	}
-
-	outputPath := filepath.Join(outputDir, strings.TrimSuffix(relativeFilepath, ".tmpl"))
-
-	err = os.MkdirAll(filepath.Dir(outputPath), utils.DirPermissions)
-	if err != nil {
-		return fmt.Errorf("error creating directories for %s: %w", outputPath, err)
-	}
-
-	outputFile, err := os.Create(outputPath)
-	if err != nil {
-		return fmt.Errorf("error creating output file %s: %w", outputPath, err)
-	}
-
-	defer func() {
-		err := outputFile.Close()
-		if err != nil {
-			logger.Error("error closing output file %s: %w", outputPath, err)
-		}
-	}()
-
-	err = tmpl.Execute(outputFile, data)
-	if err != nil {
-		return fmt.Errorf("error executing template for file %s: %w", outputPath, err)
-	}
-
-	return nil
-}
-
 func (c *CatalogData) getAssessmentRequirements() error {
+	seen := make(map[string]bool)
 	for _, control := range c.Controls {
 		for _, requirement := range control.AssessmentRequirements {
-			req := Req{
-				Id:   requirement.Id,
-				Text: requirement.Text,
-			}
-			c.Requirements = append(c.Requirements, req)
 			// Add applicability categories if unique
 			for _, a := range requirement.Applicability {
 				if !utils.StringSliceContains(c.ApplicabilityCategories, a) {
 					c.ApplicabilityCategories = append(c.ApplicabilityCategories, a)
 				}
 			}
+			// The template writes one step map entry per requirement id, so a
+			// requirement id reused by another control is listed once. A
+			// second entry would be a duplicate key, and the plugin would not
+			// compile.
+			if seen[requirement.Id] {
+				continue
+			}
+			seen[requirement.Id] = true
+			c.Requirements = append(c.Requirements, Req{
+				Id:   requirement.Id,
+				Text: commentSafe(requirement.Text),
+			})
 		}
 	}
 	if len(c.Requirements) == 0 {
@@ -304,63 +248,22 @@ func (c *CatalogData) getAssessmentRequirements() error {
 	return nil
 }
 
-func writeCatalogFile(catalog *gemara.ControlCatalog, outputDir string) error {
-	var b bytes.Buffer
-	yamlEncoder := yaml.NewEncoder(&b)
-	yamlEncoder.SetIndent(2) // this is the line that sets the indentation
-	err := yamlEncoder.Encode(catalog)
-	if err != nil {
-		return fmt.Errorf("error marshaling YAML: %w", err)
-	}
-
-	dirPath := filepath.Join(outputDir, "data", "catalogs")
-	id := snakeCase(catalog.Metadata.Id)
-	version := snakeCase(catalog.Metadata.Version)
-	fileName := fmt.Sprintf("catalog_%s_%s.yaml", id, version)
-	filePath := filepath.Join(dirPath, fileName)
-
-	err = os.MkdirAll(dirPath, utils.DirPermissions)
-	if err != nil {
-		return fmt.Errorf("error creating directories for %s: %w", filePath, err)
-	}
-
-	if err := os.WriteFile(filePath, b.Bytes(), 0644); err != nil {
-		return fmt.Errorf("error writing YAML file: %w", err)
-	}
-
-	return nil
+// commentSafe keeps text from ending a Go block comment early. The template
+// writes requirement text inside /* */, and a "*/" in it, as in the glob
+// "**/*.yml", would end the comment and break the generated code.
+func commentSafe(text string) string {
+	return strings.ReplaceAll(text, "*/", "* /")
 }
 
+// snakeCase turns in into a string that can be part of a Go identifier and a
+// file name: each character other than a letter, a digit or "_" becomes "_".
+// The template builds the suite's variable name from the catalog id with it,
+// so a space or a "/" in the id must not reach the generated code.
 func snakeCase(in string) string {
-	return strings.TrimSpace(
-		strings.ReplaceAll(
-			strings.ReplaceAll(in, ".", "_"), "-", "_"))
-}
-
-func copyNonTemplateFile(data CatalogData, templatePath, relativeFilepath, outputDir string) error {
-	outputPath := filepath.Join(outputDir, relativeFilepath)
-	if err := os.MkdirAll(filepath.Dir(outputPath), utils.DirPermissions); err != nil {
-		return fmt.Errorf("error creating directories for %s: %w", outputPath, err)
-	}
-
-	content, err := os.ReadFile(templatePath)
-	if err != nil {
-		return fmt.Errorf("error reading source file %s: %w", templatePath, err)
-	}
-
-	// Replace placeholders in non-template files
-	output := strings.ReplaceAll(string(content), "__SERVICE_NAME__", data.ServiceName)
-	output = strings.ReplaceAll(output, "__ORGANIZATION__", data.Organization)
-
-	// Try to preserve file mode from source
-	mode := os.FileMode(0644)
-	if fi, err := os.Stat(templatePath); err == nil {
-		mode = fi.Mode()
-	}
-
-	if err := os.WriteFile(outputPath, []byte(output), mode); err != nil {
-		return fmt.Errorf("error writing file %s: %w", outputPath, err)
-	}
-
-	return nil
+	return strings.Map(func(r rune) rune {
+		if r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return r
+		}
+		return '_'
+	}, strings.TrimSpace(in))
 }

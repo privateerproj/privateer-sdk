@@ -66,10 +66,10 @@ var (
 		return wrap(ErrRuntime, fmt.Sprintf("failed to setup config: %s", err), mod)
 	}
 	NO_MATCHING_CATALOGS = func(requested []string, available []string, mod string) error {
-		return wrap(ErrDevBug, fmt.Sprintf("no requested catalogs matched available suites. requested=%v available=%v", requested, available), mod)
+		return wrap(errPolicyConfig, fmt.Sprintf("no requested catalogs matched available suites. requested=%v available=%v", requested, available), mod)
 	}
 	UNKNOWN_APPLICABILITY = func(catalog string, configured []string, inUse []string, mod string) error {
-		return wrap(ErrDevBug, fmt.Sprintf("applicability %q matches no requirement in catalog %q; its requirements use %q", configured, catalog, inUse), mod)
+		return wrap(errPolicyConfig, fmt.Sprintf("applicability %q matches no requirement in catalog %q; its requirements use %q", configured, catalog, inUse), mod)
 	}
 	CATALOG_NOT_INSTALLED = func(coordinate string, mod string) error {
 		return wrap(ErrRuntime, fmt.Sprintf("catalog %s is not installed; run `pvtr install` for this plugin", coordinate), mod)
@@ -78,6 +78,17 @@ var (
 		return wrap(ErrRuntime, fmt.Sprintf("failed to write benchmark report: %s", err), mod)
 	}
 )
+
+// errPolicyConfig labels a failure caused by the policy config, such as a
+// typo in policy.catalogs or policy.applicability. It prints its own label but
+// unwraps to ErrDevBug, so ExitCodeFor still returns BadUsage and callers that
+// check for ErrDevBug keep working.
+var errPolicyConfig error = policyConfigError{}
+
+type policyConfigError struct{}
+
+func (policyConfigError) Error() string { return "privateer policy config error" }
+func (policyConfigError) Unwrap() error { return ErrDevBug }
 
 // errInterrupted classifies a run an interrupt stopped. ExitCodeFor maps it
 // to Aborted.

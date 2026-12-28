@@ -108,7 +108,7 @@ func renderToString(plugins []*PluginPkg) string {
 	var buf bytes.Buffer
 	w := tabwriter.NewWriter(&buf, 1, 1, 1, ' ', 0)
 	markRefused(plugins)
-	renderPluginDetails(w, plugins)
+	_ = renderPluginDetails(w, plugins)
 	_ = w.Flush()
 	return buf.String()
 }

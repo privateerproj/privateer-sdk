@@ -30,6 +30,13 @@ func declaring(catalog *gemara.ControlCatalog, groups ...string) *gemara.Control
 	return catalog
 }
 
+// titled adds one applicability group with a title distinct from its id, the
+// way OSPS Baseline declares id maturity-1 with title "Maturity Level 1".
+func titled(catalog *gemara.ControlCatalog, id, title string) *gemara.ControlCatalog {
+	catalog.Metadata.ApplicabilityGroups = append(catalog.Metadata.ApplicabilityGroups, gemara.Group{Id: id, Title: title})
+	return catalog
+}
+
 // orchestratorWith registers a suite for each catalog. requested is
 // policy.catalogs; nil requests every catalog.
 func orchestratorWith(applicability, requested []string, catalogs ...*gemara.ControlCatalog) *EvaluationOrchestrator {
@@ -64,9 +71,35 @@ func TestCheckApplicability(t *testing.T) {
 			catalogs:      []*gemara.ControlCatalog{catalogUsing("cat-a", "maturity-1", "maturity-2", "maturity-3")},
 		},
 		{
-			name:          "a title is not an id",
+			name:          "a value that is neither an id nor a declared title fails",
 			applicability: []string{"Maturity Level 1"},
 			catalogs:      []*gemara.ControlCatalog{declaring(catalogUsing("cat-a", "maturity-1"), "maturity-1")},
+			wantCatalog:   "cat-a",
+			wantInUse:     `["maturity-1"]`,
+		},
+		{
+			name:          "a declared group title resolves to its id",
+			applicability: []string{"Maturity Level 1"},
+			catalogs:      []*gemara.ControlCatalog{titled(catalogUsing("cat-a", "maturity-1"), "maturity-1", "Maturity Level 1")},
+		},
+		{
+			name:          "a title resolves beside an id",
+			applicability: []string{"Maturity Level 2", "maturity-1"},
+			catalogs: []*gemara.ControlCatalog{titled(titled(catalogUsing("cat-a", "maturity-2"),
+				"maturity-1", "Maturity Level 1"), "maturity-2", "Maturity Level 2")},
+		},
+		{
+			name:          "a title of a group no requirement uses still fails",
+			applicability: []string{"Maturity Level 2"},
+			catalogs: []*gemara.ControlCatalog{titled(titled(catalogUsing("cat-a", "maturity-1"),
+				"maturity-1", "Maturity Level 1"), "maturity-2", "Maturity Level 2")},
+			wantCatalog: "cat-a",
+			wantInUse:   `["maturity-1"]`,
+		},
+		{
+			name:          "titles match exactly, not case-insensitively",
+			applicability: []string{"maturity level 1"},
+			catalogs:      []*gemara.ControlCatalog{titled(catalogUsing("cat-a", "maturity-1"), "maturity-1", "Maturity Level 1")},
 			wantCatalog:   "cat-a",
 			wantInUse:     `["maturity-1"]`,
 		},
@@ -321,4 +354,127 @@ func TestMobilize_ApplicabilityComesFromRequirements(t *testing.T) {
 func plannedSuites(o *EvaluationOrchestrator) []*EvaluationSuite {
 	planned, _ := o.planSuites()
 	return planned
+}
+
+// TestResolveApplicability covers how configured values map to the values
+// requirements are matched against.
+func TestResolveApplicability(t *testing.T) {
+	suiteFor := func(catalog *gemara.ControlCatalog) *EvaluationSuite {
+		return &EvaluationSuite{CatalogId: catalog.Metadata.Id, catalog: catalog, source: catalog}
+	}
+	tests := []struct {
+		name       string
+		configured []string
+		suite      *EvaluationSuite
+		want       []string
+	}{
+		{
+			name:       "id kept",
+			configured: []string{"maturity-1"},
+			suite:      suiteFor(titled(catalogUsing("cat-a", "maturity-1"), "maturity-1", "Maturity Level 1")),
+			want:       []string{"maturity-1"},
+		},
+		{
+			name:       "title becomes id",
+			configured: []string{"Maturity Level 1"},
+			suite:      suiteFor(titled(catalogUsing("cat-a", "maturity-1"), "maturity-1", "Maturity Level 1")),
+			want:       []string{"maturity-1"},
+		},
+		{
+			name:       "unknown value kept as configured",
+			configured: []string{"nope"},
+			suite:      suiteFor(titled(catalogUsing("cat-a", "maturity-1"), "maturity-1", "Maturity Level 1")),
+			want:       []string{"nope"},
+		},
+		{
+			name:       "an id wins over a title that spells the same",
+			configured: []string{"tlp-red"},
+			suite: suiteFor(titled(titled(catalogUsing("cat-a", "tlp-red", "strict"),
+				"tlp-red", "TLP Red"), "strict", "tlp-red")),
+			want: []string{"tlp-red"},
+		},
+		{
+			name:       "a repeated title resolves to every group with it",
+			configured: []string{"High"},
+			suite: suiteFor(titled(titled(catalogUsing("cat-a", "a-high", "b-high"),
+				"a-high", "High"), "b-high", "High")),
+			want: []string{"a-high", "b-high"},
+		},
+		{
+			name:       "duplicates after resolution collapse, order kept",
+			configured: []string{"Maturity Level 1", "maturity-1", "tlp-green"},
+			suite:      suiteFor(titled(catalogUsing("cat-a", "maturity-1", "tlp-green"), "maturity-1", "Maturity Level 1")),
+			want:       []string{"maturity-1", "tlp-green"},
+		},
+		{
+			name:       "empty configuration resolves to an empty, non-nil list",
+			configured: nil,
+			suite:      suiteFor(catalogUsing("cat-a", "maturity-1")),
+			want:       []string{},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := resolveApplicability(tt.suite, tt.configured, usedApplicability(tt.suite))
+			if got == nil {
+				t.Fatal("resolveApplicability returned nil")
+			}
+			if fmt.Sprint(got) != fmt.Sprint(tt.want) {
+				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestMobilize_ApplicabilityTitleRunsSteps is the shape of #685: a config names
+// the group by its title. The check must pass and requirement matching must use
+// the resolved id too; fixing only the check would mark every requirement Not
+// Applicable and pass with no step run (#401).
+func TestMobilize_ApplicabilityTitleRunsSteps(t *testing.T) {
+	ids, _ := getAllRequirementIds()
+	catalog := func() *gemara.ControlCatalog {
+		return titled(catalogUsing("CCC.ObjStor", "maturity-1"), "maturity-1", "Maturity Level 1")
+	}
+
+	t.Run("title runs the steps", func(t *testing.T) {
+		steps, code, err := mobilizeCounting(t, "CCC.ObjStor", []string{"Maturity Level 1"}, nil, ids, catalog())
+		wantStepsRan(t, steps, code, err)
+	})
+
+	t.Run("id still runs the steps", func(t *testing.T) {
+		steps, code, err := mobilizeCounting(t, "CCC.ObjStor", []string{"maturity-1"}, nil, ids, catalog())
+		wantStepsRan(t, steps, code, err)
+	})
+
+	t.Run("title of an imported catalog's group runs the imported requirement", func(t *testing.T) {
+		primary := declaring(catalogUsing("primary", "tlp-green"), "tlp-green")
+		primary.Imports = []gemara.MultiEntryMapping{{ReferenceId: "imported", Entries: []gemara.ArtifactMapping{{ReferenceId: "I-1"}}}}
+		imported := titled(&gemara.ControlCatalog{
+			Metadata: gemara.Metadata{Id: "imported"},
+			Controls: []gemara.Control{{Id: "I-1", Objective: "imported objective", AssessmentRequirements: []gemara.AssessmentRequirement{
+				{Id: "I-1.TR01", Text: "imported requirement", Applicability: []string{"maturity-1"}},
+			}}},
+		}, "maturity-1", "Maturity Level 1")
+		refs := map[string]*gemara.ControlCatalog{"primary": primary, "imported": imported}
+		steps, code, err := mobilizeCounting(t, "primary", []string{"Maturity Level 1"}, refs, []string{"I-1.TR01"}, primary)
+		wantStepsRan(t, steps, code, err)
+		if steps != 1 {
+			t.Errorf("%d steps ran, want 1 from the imported requirement", steps)
+		}
+	})
+}
+
+// TestCheckApplicability_TitleIsNotReportedUnused: a title that resolves to a
+// used id is not logged as unused.
+func TestCheckApplicability_TitleIsNotReportedUnused(t *testing.T) {
+	var out bytes.Buffer
+	o := orchestratorWith([]string{"Maturity Level 1", "Maturity Level 9"}, nil,
+		titled(catalogUsing("cat-a", "maturity-1"), "maturity-1", "Maturity Level 1"))
+	o.config.Logger = hclog.New(&hclog.LoggerOptions{Output: &out, Level: hclog.Warn})
+	if err := o.checkApplicability(plannedSuites(o)); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := out.String(); !strings.Contains(got, `unused=["Maturity Level 9"]`) {
+		t.Errorf("warning %q should name only the value that matched nothing", got)
+	}
 }

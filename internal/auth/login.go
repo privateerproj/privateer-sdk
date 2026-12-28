@@ -42,7 +42,14 @@ func Login(ctx context.Context, issuer, clientID string, promptOut io.Writer) (s
 	if target == "" {
 		target = da.VerificationURI
 	}
-	_, _ = fmt.Fprintf(promptOut, "To authorize pvtr, open:\n  %s\nand enter code: %s\n\nWaiting for authorization...\n", target, da.UserCode)
+	if _, err := fmt.Fprintf(promptOut, "To authorize pvtr, open:\n  %s\nand enter code: %s\n\nWaiting for authorization...\n", target, da.UserCode); err != nil {
+		return "", fmt.Errorf("writing login prompt: %w", err)
+	}
+	if flusher, ok := promptOut.(interface{ Flush() error }); ok {
+		if err := flusher.Flush(); err != nil {
+			return "", fmt.Errorf("flushing login prompt: %w", err)
+		}
+	}
 
 	creds, err := clientauth.PollForToken(ctx, meta, clientID, da)
 	if err != nil {

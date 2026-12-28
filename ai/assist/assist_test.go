@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gemaraproj/go-gemara"
 	"github.com/privateerproj/privateer-sdk/ai/provider"
@@ -268,5 +270,75 @@ func TestAssist_FlowsIntoAssessmentLog(t *testing.T) {
 	}
 	if assessment.Evidence[0].Type != EvidenceType {
 		t.Errorf("harvested evidence type = %q, want %q", assessment.Evidence[0].Type, EvidenceType)
+	}
+}
+
+// A provider that reports no request id, such as a local model, must not give
+// every answer in a run the same evidence id.
+func TestAssist_EvidenceIDsAreUniqueWithoutARequestID(t *testing.T) {
+	const calls = 200
+	ids := make(map[string]bool, calls)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i := 0; i < calls; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client := &stubClient{resp: &provider.AnalyzeResponse{JSON: json.RawMessage(`{"result":"pass","confidence":"high","message":"m","explanation":"e","citations":null}`)}}
+			_, ev, err := Assist(context.Background(), client, Question{Prompt: "p", Material: "m"})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if ids[ev.Id] {
+				t.Errorf("evidence id %q was given twice", ev.Id)
+			}
+			ids[ev.Id] = true
+		}()
+	}
+	wg.Wait()
+	if len(ids) != calls {
+		t.Errorf("%d distinct ids for %d answers", len(ids), calls)
+	}
+}
+
+func TestEvidenceID_ProviderRequestIDWinsAndBlankFallsBack(t *testing.T) {
+	now := time.Date(2026, 12, 16, 1, 2, 3, 456789012, time.UTC)
+	withID := &provider.AnalyzeResponse{Metadata: provider.ResponseMetadata{RequestID: "  req-9 "}}
+	if got := evidenceID(withID, now); got != "req-9" {
+		t.Errorf("id = %q, want the trimmed request id", got)
+	}
+	for name, resp := range map[string]*provider.AnalyzeResponse{
+		"blank id": {Metadata: provider.ResponseMetadata{RequestID: " \t"}},
+		"no id":    {},
+		"no resp":  nil,
+	} {
+		got := evidenceID(resp, now)
+		if !strings.HasPrefix(got, "ai-20261216T010203.456789012Z-") {
+			t.Errorf("%s: id = %q, want ai-<time to the nanosecond>-<sequence>", name, got)
+		}
+	}
+}
+
+// CollectedAt is UTC, as the suite's own timestamps are, whatever the host's
+// zone is.
+func TestAssist_CollectedAtIsUTC(t *testing.T) {
+	old := time.Local
+	time.Local = time.FixedZone("IST", 5*3600+1800)
+	t.Cleanup(func() { time.Local = old })
+
+	client := &stubClient{resp: &provider.AnalyzeResponse{JSON: json.RawMessage(`{"result":"pass","confidence":"high","message":"m","explanation":"e","citations":null}`)}}
+	_, ev, err := Assist(context.Background(), client, Question{Prompt: "p", Material: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := time.Parse(time.RFC3339, string(ev.CollectedAt))
+	if err != nil {
+		t.Fatalf("CollectedAt %q is not RFC 3339: %v", ev.CollectedAt, err)
+	}
+	if _, offset := got.Zone(); offset != 0 || !strings.HasSuffix(string(ev.CollectedAt), "Z") {
+		t.Errorf("CollectedAt = %q, want UTC", ev.CollectedAt)
 	}
 }

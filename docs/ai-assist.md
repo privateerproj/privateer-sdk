@@ -208,6 +208,11 @@ self-describing `gemara.Evidence`:
   question asked (prompt and material), and provenance (provider, model,
   request id) — so a reviewer can see precisely what the model was shown and
   audit or reproduce the answer without provider-side request logs.
+- `Id` is the provider's request id when it reports one. A provider that does
+  not, as a local model or a gateway often does not, gets
+  `ai-<UTC time to the nanosecond>-<sequence>`, which is unique within a run, so
+  several AI-assisted steps never share an evidence id.
+- `CollectedAt` is the time the answer was recorded, in UTC.
 - `Description` is fixed to `"AI Assisted Review"`.
 
 If `Assist` never got a response at all — nil client, a provider error, a nil

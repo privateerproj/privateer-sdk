@@ -1,0 +1,27 @@
+title: Plugin Process Two Control Catalog
+metadata:
+  id: two-control-catalog
+  type: ControlCatalog
+  gemara-version: v1.0.0
+  description: Two controls, so a plugin process test can stop a run between them.
+  author:
+    id: privateerproj
+    name: Privateer Project
+    type: Human
+controls:
+  - id: TWO.C01
+    family: process
+    title: First Control
+    objective: Change the target and stay busy while the test kills the harness.
+    assessment-requirements:
+      - id: TWO.C01.TR01
+        text: The first step MUST finish and have its change reverted.
+        applicability: [default]
+  - id: TWO.C02
+    family: process
+    title: Second Control
+    objective: Show whether the run went on after the first control.
+    assessment-requirements:
+      - id: TWO.C02.TR01
+        text: The second step MUST NOT run once the harness is gone.
+        applicability: [default]

@@ -79,6 +79,29 @@ func TestPlanRun(t *testing.T) {
 			wantErrMsg: `plugin "acme/scanner@1.2.0": put the version in version: 1.2.0`,
 		},
 		{
+			name: "an unreadable manifest reports the manifest error, not not-installed",
+			plugins: []*PluginPkg{{
+				Name:          "acme/scanner",
+				ServiceTarget: "svc-a",
+				Requested:     true,
+				manifestError: true,
+				Error:         errors.New("loading plugin manifest: parsing plugins.json: invalid character 'n'"),
+			}},
+			wantRun:    nil,
+			wantExit:   BadUsage,
+			wantErrMsg: "loading plugin manifest: parsing plugins.json: invalid character 'n' (required by targets: svc-a)",
+		},
+		{
+			name: "one manifest error is reported once with every target that needs it",
+			plugins: []*PluginPkg{
+				{Name: "acme/a", ServiceTarget: "z-svc", Requested: true, manifestError: true, Error: errors.New("loading plugin manifest: boom")},
+				{Name: "acme/b", ServiceTarget: "a-svc", Requested: true, manifestError: true, Error: errors.New("loading plugin manifest: boom")},
+			},
+			wantRun:    nil,
+			wantExit:   BadUsage,
+			wantErrMsg: "loading plugin manifest: boom (required by targets: a-svc, z-svc)",
+		},
+		{
 			name: "mixed list selects only requested-and-installed, in order",
 			plugins: []*PluginPkg{
 				pkg("acme/local-only", "", true, false),

@@ -82,11 +82,13 @@ func planRun(plugins []*PluginPkg, target string) (toRun []*PluginPkg, earlyExit
 		requested = scoped
 	}
 
-	var invalid, missing, refused []*PluginPkg
+	var invalid, unreadable, missing, refused []*PluginPkg
 	for _, pluginPkg := range requested {
 		switch {
 		case pluginPkg.configError:
 			invalid = append(invalid, pluginPkg)
+		case pluginPkg.manifestError:
+			unreadable = append(unreadable, pluginPkg)
 		case errors.Is(pluginPkg.Error, ErrPluginVerification):
 			refused = append(refused, pluginPkg)
 		case !pluginPkg.Installed:
@@ -96,6 +98,9 @@ func planRun(plugins []*PluginPkg, target string) (toRun []*PluginPkg, earlyExit
 	var msgs []string
 	if len(invalid) > 0 {
 		msgs = append(msgs, invalidPluginsMsg(invalid))
+	}
+	if len(unreadable) > 0 {
+		msgs = append(msgs, unreadableManifestMsg(unreadable))
 	}
 	if len(refused) > 0 {
 		msgs = append(msgs, refusedPluginsMsg(refused))
@@ -126,6 +131,30 @@ func invalidPluginsMsg(invalid []*PluginPkg) string {
 	}
 	sort.Strings(msgs)
 	return strings.Join(msgs, "; ")
+}
+
+// unreadableManifestMsg reports plugins that could not be resolved because
+// plugins.json could not be read, with the targets that need them. The error is
+// the same for every target, so it is reported once; calling it "not installed"
+// would send the user to reinstall, which hits the same broken manifest.
+func unreadableManifestMsg(unreadable []*PluginPkg) string {
+	byErr := make(map[string][]string, len(unreadable))
+	for _, pluginPkg := range unreadable {
+		msg := pluginPkg.Error.Error()
+		byErr[msg] = append(byErr[msg], pluginPkg.ServiceTarget)
+	}
+	msgs := make([]string, 0, len(byErr))
+	for msg := range byErr {
+		msgs = append(msgs, msg)
+	}
+	sort.Strings(msgs)
+	parts := make([]string, 0, len(msgs))
+	for _, msg := range msgs {
+		targets := byErr[msg]
+		sort.Strings(targets)
+		parts = append(parts, fmt.Sprintf("%s (required by targets: %s)", msg, strings.Join(targets, ", ")))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // refusedPluginsMsg reports installed plugins that the check refused, each
