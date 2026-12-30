@@ -143,6 +143,9 @@ visible. Target names match config entries case-insensitively. Other entries
 in the config are ignored entirely, so a shared config with a broken or
 not-yet-installed entry does not block a targeted run. A target that names no
 configured entry fails with an error listing the targets the config defines.
+If writing the target announcement fails, or flushing the pre-execution output
+fails after a successful install preflight, the run exits 3 before starting a
+plugin. An install preflight error retains its existing exit status.
 
 Without a target, a run covers every configured entry. Any plugins that are
 requested but not installed are reported together in a single error; with
