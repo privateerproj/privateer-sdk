@@ -1,6 +1,7 @@
 package install
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -141,14 +142,30 @@ func readLocalBinary(binaryPath string, limit int64) ([]byte, error) {
 	if info.Size() > limit {
 		return nil, fmt.Errorf("reading %s: binary exceeds maximum allowed size (%d bytes)", binaryPath, limit)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	data, err := readBounded(f, info.Size(), limit)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", binaryPath, err)
 	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("reading %s: binary exceeds maximum allowed size (%d bytes)", binaryPath, limit)
-	}
 	return data, nil
+}
+
+// readBounded reads at most limit+1 bytes from r, preallocating from sizeHint
+// (clamped to [0, limit]) so a normal read does not double its buffer the way
+// io.ReadAll does. It returns an error if r produces more than limit bytes,
+// catching a file that grows after stat.
+func readBounded(r io.Reader, sizeHint, limit int64) ([]byte, error) {
+	var buf bytes.Buffer
+	if sizeHint > 0 {
+		grow := min(sizeHint, limit)
+		buf.Grow(int(grow) + 1)
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(r, limit+1)); err != nil {
+		return nil, err
+	}
+	if int64(buf.Len()) > limit {
+		return nil, fmt.Errorf("binary exceeds maximum allowed size (%d bytes)", limit)
+	}
+	return buf.Bytes(), nil
 }
 
 // localFileName returns the file name a local plugin is installed under.

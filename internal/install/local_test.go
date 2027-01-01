@@ -472,3 +472,34 @@ func TestReadLocalBinary_EnforcesLimitAndRegularFile(t *testing.T) {
 		}
 	}
 }
+
+func TestReadBounded(t *testing.T) {
+	t.Run("rejects reader that grows past limit after stat", func(t *testing.T) {
+		r := bytes.NewReader(bytes.Repeat([]byte("a"), 17))
+		if _, err := readBounded(r, 8, 16); err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+			t.Fatalf("readBounded(17 bytes, hint=8, limit=16) = %v, want size limit error", err)
+		}
+	})
+
+	t.Run("reads exact limit with matching size hint", func(t *testing.T) {
+		want := bytes.Repeat([]byte("b"), 16)
+		got, err := readBounded(bytes.NewReader(want), 16, 16)
+		if err != nil {
+			t.Fatalf("readBounded(16 bytes, hint=16, limit=16) = %v, want nil", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("readBounded returned %d bytes, want %d", len(got), len(want))
+		}
+	})
+
+	t.Run("handles negative size hint within limit", func(t *testing.T) {
+		want := []byte("small")
+		got, err := readBounded(bytes.NewReader(want), -1, 16)
+		if err != nil {
+			t.Fatalf("readBounded(hint=-1) = %v, want nil", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("readBounded returned %q, want %q", got, want)
+		}
+	})
+}
