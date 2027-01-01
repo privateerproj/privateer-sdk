@@ -81,7 +81,7 @@ is not a boolean turns `invasive` off. `vars` merges the two instead (see
 | Config key | Flag | Env var | Default | Purpose |
 | --- | --- | --- | --- | --- |
 | `write` | `--write` | `PVTR_WRITE` | `true` | Write result files. Disabling it does not disable log files. |
-| `output` | `-o`, `--output` | `PVTR_OUTPUT` | `yaml` | Result format: `yaml`, `json`, `sarif` or `gemara`. |
+| `output` | `-o`, `--output` | `PVTR_OUTPUT` | `yaml` | Result format: `yaml`, `json`, `sarif`, `gemara` or `markdown`. See [Results output](#results-output). |
 | `include-payload` | `--include-payload` | `PVTR_INCLUDE_PAYLOAD` | `false` | Include the raw evaluated payload in the results (large; useful for tracing). A payload the output format cannot encode, such as one holding an HTTP client or a func, is left out with an error in the log, and the results are still written. |
 | `write-directory` | `-w`, `--write-directory` | `PVTR_WRITE_DIRECTORY` | `evaluation_results` | Directory for the run's logs and results, under a directory named for the target. |
 | `loglevel` | `-l`, `--loglevel` | `PVTR_LOGLEVEL` | `error` | `trace`, `debug`, `info`, `warn`, `error` or `off`. Per target. |
@@ -199,6 +199,49 @@ The `benchmark` command stops the same way when its command's context is
 done: it starts no plugin run, or interrupts the running plugin and waits for
 it, then exits `2` (Aborted) without a report, since an interrupted run has
 no complete timings.
+
+## Results output
+
+`output` (`--output`, `PVTR_OUTPUT`, default `yaml`) picks the format a plugin
+writes its results in, to `<write-directory>/<target>/<target>.<ext>`:
+
+| `output` | File | Contents |
+| --- | --- | --- |
+| `yaml` | `.yaml` | The run's results, every catalog in one document. |
+| `json` | `.json` | The same, as JSON. |
+| `gemara` | `.yaml` | A list of gemara `EvaluationLog`s, one per catalog. |
+| `sarif` | `.sarif` | SARIF 2.1.0, one run per catalog. |
+| `markdown` | `.md` | A summary for people, in GitHub flavored Markdown. |
+
+The `markdown` summary opens with the plugin, the overall result, the
+applicability and the date, and a table with one row per catalog and a count
+per result. Each catalog then lists the requirements that fail the run
+(Failed, Unknown and Needs Review, worst first) with the requirement's text,
+the message and the recommendation, and folds the rest into a `<details>`
+block. A catalog that fails the run with no such requirement, such as one that
+could not run, says that it did not finish evaluating.
+
+Text from the plugin and the catalog is escaped, so a message cannot break a
+table, add markup, mention a user or team, or link to an issue with `#1`.
+Invisible control and format characters are left out. A web address in a
+message becomes a link to that address, unchanged.
+
+The summary stays just under 1 MiB, GitHub's limit for one step's job summary.
+When a run has more results than fit, the worst ones are kept and the last line
+says how many were left out. This output writes only the summary: for a file
+with every result, run with `yaml` or `json`. A pull request comment holds
+65,536 characters, so a large summary has to be cut before it is posted as one.
+
+For example, a GitHub Actions job can show it on the run's summary page:
+
+```yaml
+- run: pvtr run --output markdown
+- if: always()
+  run: cat evaluation_results/*/*.md >> "$GITHUB_STEP_SUMMARY"
+```
+
+The limit applies to everything a step writes, so a job with several large
+targets needs a step for each.
 
 ## Publishing from CI
 
