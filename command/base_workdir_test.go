@@ -135,6 +135,9 @@ func TestReadConfig_WorkingDirMayTurnRequireSignedOn(t *testing.T) {
 		{"no home config", "", "require-signed-plugins: true\n"},
 		{"string value", "", "require-signed-plugins: \"true\"\n"},
 		{"other key case", "", "Require-Signed-Plugins: true\n"},
+		{"yes", "require-signed-plugins: false\n", "require-signed-plugins: yes\n"},
+		{"on", "", "require-signed-plugins: on\n"},
+		{"typo", "", "require-signed-plugins: ture\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setupWorkDir(t, tc.home, tc.cwd)

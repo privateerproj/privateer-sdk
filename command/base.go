@@ -320,16 +320,25 @@ func sameDir(a, b string) bool {
 	return os.SameFile(ai, bi)
 }
 
-// isTrue reports whether a config value turns a boolean key on. Only a YAML
-// boolean or a string strconv.ParseBool reads as true counts; anything else,
-// including an unparsable value, leaves the key as it was.
+// isTrue reports whether a working-directory value turns
+// require-signed-plugins on. It reads the value the way
+// config.RequireSignedPlugins does, failing closed: only a null, a false
+// boolean, a string strconv.ParseBool reads as false, or a numeric zero is off.
 func isTrue(v any) bool {
 	switch v := v.(type) {
+	case nil:
+		return false
 	case bool:
 		return v
 	case string:
 		b, err := strconv.ParseBool(strings.TrimSpace(v))
-		return err == nil && b
+		return err != nil || b
+	case int:
+		return v != 0
+	case uint64:
+		return v != 0
+	case float64:
+		return v != 0
 	}
-	return false
+	return true
 }
