@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -310,6 +311,74 @@ func TestMarshalJUnit_CorruptedSuite(t *testing.T) {
 	}
 	if !corrupted || !strings.Contains(s.SystemErr, "the target may be in a bad state") {
 		t.Errorf("a corrupted suite is not marked:\n%s", raw)
+	}
+}
+
+// A corrupted target turns the report red whatever its requirements found,
+// with one error named after the catalog.
+func TestMarshalJUnit_CorruptedSuiteIsRed(t *testing.T) {
+	for _, tc := range []struct {
+		result           gemara.Result
+		reqs             []junitReq
+		failures, errors int
+	}{
+		{result: gemara.Passed, reqs: []junitReq{{"C01", "C01.TR01", gemara.Passed, ""}}, errors: 1},
+		{result: gemara.Failed, reqs: []junitReq{{"C01", "C01.TR01", gemara.Failed, ""}}, failures: 1, errors: 1},
+		// Without a requirement result, the corrupted case is the only one: a
+		// second one would have the same name and classname.
+		{result: gemara.Unknown, errors: 1},
+	} {
+		t.Run(fmt.Sprintf("%v with %d cases", tc.result, len(tc.reqs)), func(t *testing.T) {
+			o := junitFixture(map[string][]junitReq{"cat": tc.reqs}, "cat")
+			o.Evaluation_Suites[0].Result = tc.result
+			o.Evaluation_Suites[0].CorruptedState = true
+			parsed, raw := parseJUnit(t, o)
+			s := parsed.Suites[0]
+			if s.Failures != tc.failures || s.Errors != tc.errors || parsed.Errors != tc.errors || s.Tests != len(tc.reqs)+1 || len(s.Cases) != s.Tests {
+				t.Fatalf("failures, errors, tests = %d, %d, %d; want %d, %d, %d:\n%s",
+					s.Failures, s.Errors, s.Tests, tc.failures, tc.errors, len(tc.reqs)+1, raw)
+			}
+			c := s.Cases[len(s.Cases)-1]
+			if c.Name != "cat" || c.Classname != "my-service.cat" || c.Error == nil || c.Error.Type != "corrupted-state" ||
+				!strings.Contains(c.Error.Message, "catalog cat left its target in a corrupted state") {
+				t.Errorf("testcase = %+v:\n%s", c, raw)
+			}
+		})
+	}
+}
+
+// A run whose change fails to revert exits with an internal error although
+// every requirement passed, so its report must not be all green.
+func TestMarshalJUnit_FailedRevertIsRed(t *testing.T) {
+	cfg := setBasicConfig()
+	cfg.Write = false
+	cfg.Invasive = true
+	cfg.Policy.ControlCatalogs = []string{"cat"}
+	cat := getTestCatalogWithID("cat")
+	change := Change{Description: "a change that does not revert"}
+	change.AddFunctions(
+		func(any) (any, error) { return nil, nil },
+		func(any) error { return errors.New("revert failed") })
+	cm := &ChangeManager{}
+	cm.AddChange("change", change)
+	step := func(any) (gemara.Result, string, gemara.ConfidenceLevel) {
+		cm.Apply("change", "target", nil)
+		return gemara.Passed, "passed", gemara.High
+	}
+	o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
+		{CatalogId: "cat", catalog: cat, source: cat, config: cfg, steps: map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step}}},
+	}}
+	o.AddChangeManager(cm)
+	err := o.Mobilize()
+	if code := ExitCodeFor(o, err); code != shared.InternalError {
+		t.Fatalf("exit code = %d (%v), want InternalError", code, err)
+	}
+	if got := o.Evaluation_Suites[0].Result; got != gemara.Passed {
+		t.Fatalf("suite result = %v, want Passed", got)
+	}
+	parsed, raw := parseJUnit(t, o)
+	if parsed.Failures != 0 || parsed.Errors != 1 || parsed.Tests != 2 {
+		t.Errorf("a run with a corrupted target is not red:\n%s", raw)
 	}
 }
 
@@ -722,7 +791,7 @@ func TestRequirementTexts(t *testing.T) {
 		{Id: "C03", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "C03.TR01", Text: "three"}}},
 	}}
 	got := requirementTexts(cat)
-	if len(got) != 3 || got["C01.TR02"] != "two" || got["C03.TR01"] != "three" {
+	if len(got) != 3 || got[requirementKey{"C01", "C01.TR02"}] != "two" || got[requirementKey{"C03", "C03.TR01"}] != "three" {
 		t.Errorf("texts = %v", got)
 	}
 
@@ -736,6 +805,20 @@ func TestRequirementTexts(t *testing.T) {
 		}
 		if strings.Contains(cases[1].Failure.Text, "Requirement text") {
 			t.Errorf("a requirement missing from the catalog got a text:\n%s", raw)
+		}
+	})
+
+	t.Run("controls that share a requirement id keep their own text", func(t *testing.T) {
+		o := junitFixture(map[string][]junitReq{"cat": {{"C01", "TR01", gemara.Failed, ""}, {"C02", "TR01", gemara.Failed, ""}}}, "cat")
+		o.Evaluation_Suites[0].catalog = &gemara.ControlCatalog{Controls: []gemara.Control{
+			{Id: "C01", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "TR01", Text: "first"}}},
+			{Id: "C02", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "TR01", Text: "second"}}},
+		}}
+		parsed, raw := parseJUnit(t, o)
+		for i, want := range []string{"first", "second"} {
+			if c := parsed.Suites[0].Cases[i]; !strings.Contains(c.Failure.Text, "Requirement text: "+want+"\n") {
+				t.Errorf("%s/%s does not quote %q:\n%s", c.Classname, c.Name, want, raw)
+			}
 		}
 	})
 }

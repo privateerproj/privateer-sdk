@@ -72,7 +72,10 @@ const junitTimestampLayout = "2006-01-02T15:04:05"
 
 // junitCorrupted is the <system-err> of a suite that may have left its target
 // in a bad state.
-const junitCorrupted = "corrupted-state: an invasive change failed to apply or revert, and the target may be in a bad state"
+const junitCorrupted = "corrupted-state: " + corruptedExplanation
+
+// corruptedExplanation is what a corrupted state means.
+const corruptedExplanation = "an invasive change failed to apply or revert, and the target may be in a bad state"
 
 // marshalJUnit renders every suite as JUnit XML, one <testsuite> per catalog
 // and one <testcase> per requirement:
@@ -85,7 +88,10 @@ const junitCorrupted = "corrupted-state: an invasive change failed to apply or r
 //
 // A suite whose result fails the run but that has no failure or error of its
 // own, such as one that could not run, gets one more case, named after the
-// catalog, so the report is red exactly when the run fails.
+// catalog. So does a suite that left its target in a corrupted state, whatever
+// its requirements found: report viewers ignore the property and the
+// <system-err> that also say so. The report is then red exactly when a suite's
+// result fails the run or a target was left corrupted.
 //
 // The case is named after the requirement and its classname is the target and
 // the control, as "target.control", so report viewers group requirements under
@@ -145,7 +151,7 @@ func (v *EvaluationOrchestrator) junitSuite(suite *EvaluationSuite) (junitTestSu
 			if log == nil {
 				continue
 			}
-			c := junitContext{target: v.ServiceName, controlID: controlID, control: eval.Name, requirementText: texts[log.Requirement.EntryId]}
+			c := junitContext{target: v.ServiceName, controlID: controlID, control: eval.Name, requirementText: texts[requirementKey{eval.Control.EntryId, log.Requirement.EntryId}]}
 			tc, elapsed := junitCase(c, log)
 			switch {
 			case tc.Failure != nil:
@@ -159,28 +165,42 @@ func (v *EvaluationOrchestrator) junitSuite(suite *EvaluationSuite) (junitTestSu
 			js.Cases = append(js.Cases, tc)
 		}
 	}
-	// A suite that could not run has no requirement results, yet its result
-	// fails the run, so the report must show that too.
-	if js.Failures+js.Errors == 0 {
-		if tc, ok := junitSuiteCase(v.ServiceName, suite); ok {
-			if tc.Failure != nil {
-				js.Failures++
-			} else {
-				js.Errors++
-			}
-			js.Cases = append(js.Cases, tc)
+	if tc, ok := junitSuiteCase(v.ServiceName, suite, js.Failures+js.Errors > 0); ok {
+		if tc.Failure != nil {
+			js.Failures++
+		} else {
+			js.Errors++
 		}
+		js.Cases = append(js.Cases, tc)
 	}
 	js.Tests = len(js.Cases)
 	js.Time = junitSeconds(total)
 	return js, total
 }
 
-// junitSuiteCase returns a testcase named after the catalog when the suite's
-// result fails the run: a <failure> for Failed and Needs Review, an <error>
-// for Unknown. It reports false for any other result.
-func junitSuiteCase(target string, suite *EvaluationSuite) (junitTestCase, bool) {
+// junitSuiteCase returns a testcase named after the catalog for a problem that
+// no requirement's case shows, and reports false when there is none:
+//
+//   - an <error> for a suite that left its target in a corrupted state. The
+//     run then exits with an internal error even if every requirement passed;
+//   - otherwise, when red is false, a <failure> for a suite that ended Failed
+//     or Needs Review and an <error> for one that ended Unknown, such as one
+//     that could not run.
+//
+// red is whether the suite already has a failure or an error. A suite gets at
+// most one such case, since two would share their name and classname.
+func junitSuiteCase(target string, suite *EvaluationSuite, red bool) (junitTestCase, bool) {
 	tc := junitTestCase{Name: suite.CatalogId, Classname: junitClassname(target, suite.CatalogId), Time: junitSeconds(0)}
+	if suite.CorruptedState {
+		tc.Error = &junitProblem{
+			Message: fmt.Sprintf("catalog %s left its target in a corrupted state: %s; the plugin's log has the cause", suite.CatalogId, corruptedExplanation),
+			Type:    "corrupted-state",
+		}
+		return tc, true
+	}
+	if red {
+		return tc, false
+	}
 	problem := &junitProblem{
 		Message: fmt.Sprintf("catalog %s ended %s with no requirement result that shows it; the plugin's log has the cause", suite.CatalogId, suite.Result),
 		Type:    suite.Result.String(),
@@ -212,17 +232,22 @@ type junitContext struct {
 	requirementText string // the requirement's text in the catalog
 }
 
-// requirementTexts maps each requirement id in catalog to its text. The
-// catalog is the suite's, with imports resolved; it is nil for a suite that
-// never ran.
-func requirementTexts(catalog *gemara.ControlCatalog) map[string]string {
-	texts := map[string]string{}
+// requirementKey names a requirement within a catalog. Two controls can use
+// the same requirement id, so the id alone is not enough.
+type requirementKey struct {
+	control, requirement string
+}
+
+// requirementTexts maps each requirement in catalog to its text. The catalog
+// is the suite's, with imports resolved; it is nil for a suite that never ran.
+func requirementTexts(catalog *gemara.ControlCatalog) map[requirementKey]string {
+	texts := map[requirementKey]string{}
 	if catalog == nil {
 		return texts
 	}
 	for _, control := range catalog.Controls {
 		for _, req := range control.AssessmentRequirements {
-			texts[req.Id] = req.Text
+			texts[requirementKey{control.Id, req.Id}] = req.Text
 		}
 	}
 	return texts
