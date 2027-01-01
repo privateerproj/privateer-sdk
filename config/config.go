@@ -157,7 +157,7 @@ func NewConfig(requiredVars []string) Config {
 
 	var missingVars []string
 	for _, key := range requiredVars {
-		if _, ok := lookupVar(vars, key); !ok {
+		if val, ok := lookupVar(vars, key); !ok || isBlankRequiredVar(val) {
 			missingVars = append(missingVars, key)
 		}
 	}
@@ -497,6 +497,17 @@ func lookupVar(vars map[string]interface{}, key string) (interface{}, bool) {
 	}
 	val, ok := vars[strings.ToLower(key)]
 	return val, ok
+}
+
+// isBlankRequiredVar treats nil and whitespace-only strings as unset.
+func isBlankRequiredVar(val interface{}) bool {
+	if val == nil {
+		return true
+	}
+	if s, ok := val.(string); ok {
+		return strings.TrimSpace(s) == ""
+	}
+	return false
 }
 
 // cloneVars returns a deep copy of vars, so the Config owns its vars and
