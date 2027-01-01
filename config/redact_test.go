@@ -82,15 +82,19 @@ func TestNameWords(t *testing.T) {
 
 func TestRedactURL(t *testing.T) {
 	for name, tc := range map[string]struct{ value, want string }{
-		"user and password": {"https://bot:s3cret@example.com/r.git", "https://REDACTED@example.com/r.git"},
-		"token as the user": {"https://s3cret@github.com/o/r", "https://REDACTED@github.com/o/r"},
-		"another scheme":    {"postgres://app:s3cret@db:5432/x", "postgres://REDACTED@db:5432/x"},
-		"token parameter":   {"https://h/p?access_token=s3cret&page=2", "https://h/p?access_token=REDACTED&page=2"},
-		"Azure SAS":         {"https://a.blob.core.windows.net/c?sv=1&sig=s3cret", "https://a.blob.core.windows.net/c?sig=REDACTED&sv=1"},
-		"S3 signature":      {"https://b.s3.amazonaws.com/k?X-Amz-Signature=s3cret", "https://b.s3.amazonaws.com/k?X-Amz-Signature=REDACTED"},
-		"unparsable":        {"https://bot:s3cret@exa mple.com", redacted},
-		"unparsable, query": {"https://exa mple.com/p?access_token=s3cret", redacted},
-		"bad escape, query": {"https://example.com/%zz?access_token=s3cret", redacted},
+		"user and password":         {"https://bot:s3cret@example.com/r.git", "https://REDACTED@example.com/r.git"},
+		"token as the user":         {"https://s3cret@github.com/o/r", "https://REDACTED@github.com/o/r"},
+		"another scheme":            {"postgres://app:s3cret@db:5432/x", "postgres://REDACTED@db:5432/x"},
+		"token parameter":           {"https://h/p?access_token=s3cret&page=2", "https://h/p?access_token=REDACTED&page=2"},
+		"Azure SAS":                 {"https://a.blob.core.windows.net/c?sv=1&sig=s3cret", "https://a.blob.core.windows.net/c?sig=REDACTED&sv=1"},
+		"S3 signature":              {"https://b.s3.amazonaws.com/k?X-Amz-Signature=s3cret", "https://b.s3.amazonaws.com/k?X-Amz-Signature=REDACTED"},
+		"unparsable":                {"https://bot:s3cret@exa mple.com", redacted},
+		"unparsable, query":         {"https://exa mple.com/p?access_token=s3cret", redacted},
+		"bad escape, query":         {"https://example.com/%zz?access_token=s3cret", redacted},
+		"semicolon in query":        {"https://api.example.com/v1?foo=1;access_token=s3cret", "https://api.example.com/v1?REDACTED"},
+		"semicolon in value":        {"https://api.example.com/v1?password=p@ss;word", "https://api.example.com/v1?REDACTED"},
+		"bad escape in query":       {"https://api.example.com/v1?access_token=ghp_100%real", "https://api.example.com/v1?REDACTED"},
+		"user and unparsable query": {"https://bot:s3cret@api.example.com/v1?foo=1;access_token=s3cret", "https://REDACTED@api.example.com/v1?REDACTED"},
 
 		// Left as written.
 		"plain URL":           {"https://example.com/path?page=2", "https://example.com/path?page=2"},
