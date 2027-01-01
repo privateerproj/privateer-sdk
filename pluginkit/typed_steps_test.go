@@ -104,6 +104,24 @@ func TestAdaptTypedSteps_PayloadMismatch(t *testing.T) {
 	}
 }
 
+func TestAdaptTypedSteps_PreservesEmptyRegistration(t *testing.T) {
+	const requirementID = "CCC.Core.C01.TR01"
+	steps := map[string][]pluginTypedStep{requirementID: {}}
+	adapted := adaptTypedSteps(steps)
+	if registered, ok := adapted[requirementID]; !ok || len(registered) != 0 {
+		t.Fatalf("expected an empty registration for %s, got %v", requirementID, adapted)
+	}
+
+	suite := benchmarkOrchestrator(setBasicConfig(), adapted).possibleSuites[0]
+	if err := suite.Evaluate("test-service"); err != nil {
+		t.Fatalf("Evaluate rejected an explicit empty registration: %v", err)
+	}
+	assessment := suite.EvaluationLog.Evaluations[0].AssessmentLogs[0]
+	if assessment.Result != gemara.Unknown || assessment.StepsExecuted != 0 {
+		t.Errorf("expected Unknown and zero steps executed, got %v and %d", assessment.Result, assessment.StepsExecuted)
+	}
+}
+
 // TestBenchmark_TypedSteps_ReportsRealNames is the end-to-end assertion: a
 // benchmark run of typed steps names each step by its own function.
 func TestBenchmark_TypedSteps_ReportsRealNames(t *testing.T) {

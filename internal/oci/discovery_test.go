@@ -1,6 +1,7 @@
 package oci
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -102,3 +103,90 @@ func TestNewClient_UsesConfiguredHub(t *testing.T) {
 }
 
 // Hub-URL resolution: the viper key, the PVTR_ env prefix, and the default.
+
+func TestHubURL_TrimsSurroundingSpace(t *testing.T) {
+	t.Setenv(hubURLEnv, "  https://hub.example.com/ \n")
+	if got := HubURL(); got != "https://hub.example.com" {
+		t.Errorf("HubURL() = %q, want the URL without the stray space", got)
+	}
+}
+
+func TestCheckHubURL(t *testing.T) {
+	for _, tc := range []struct {
+		url  string
+		want string // a substring of the error, "" when accepted
+	}{
+		{"https://hub.grc.store", ""},
+		{"http://localhost:8088", ""},
+		{"https://hub.example.com:8443/prefix", ""},
+		{"HTTPS://hub.grc.store", ""},
+		{"hub.grc.store", "must start with http:// or https://"},
+		{"//hub.grc.store", "must start with http:// or https://"},
+		{"ftp://hub.grc.store", "must start with http:// or https://"},
+		{"localhost:8088", "must start with http:// or https://"},
+		{"", "must start with http:// or https://"},
+		{"https://", "has no host"},
+		{"https:///v1", "has no host"},
+		{"https://hub.grc.store?x=1", "query or fragment"},
+		{"https://hub.grc.store#top", "query or fragment"},
+		{"https://hub grc.store", "is not a URL"},
+		{"https://hub.grc.store?x=1", "for https://hub.grc.store must not"},
+	} {
+		err := CheckHubURL(tc.url)
+		switch {
+		case tc.want == "" && err != nil:
+			t.Errorf("CheckHubURL(%q) = %v, want it accepted", tc.url, err)
+		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+			t.Errorf("CheckHubURL(%q) = %v, want an error containing %q", tc.url, err, tc.want)
+		}
+	}
+}
+
+// A bad hub URL is named for what it is, before any request is built, whichever
+// hub call is made.
+func TestClient_BadHubURLIsNamedBeforeAnyRequest(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	t.Setenv(hubURLEnv, "hub.grc.store")
+	c := NewClient()
+	ctx := context.Background()
+
+	_, errBrowse := c.Browse(ctx)
+	_, errPlugin := c.GetPluginDetails(ctx, "ns", "id")
+	_, errCatalog := c.GetCatalogDetails(ctx, "ns", "id")
+	_, _, errRegistry := c.Registry(ctx)
+	for name, err := range map[string]error{"Browse": errBrowse, "GetPluginDetails": errPlugin, "GetCatalogDetails": errCatalog, "Registry": errRegistry} {
+		if err == nil || !strings.Contains(err.Error(), "hub-url must start with http:// or https://") {
+			t.Errorf("%s: got %v, want the hub-url named", name, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "unsupported protocol scheme") {
+			t.Errorf("%s: %q still shows the transport error", name, err)
+		}
+	}
+}
+
+// The hub URL can hold a credential, so a refusal must name the setting and the
+// problem without quoting the value, including through url.Parse's own error.
+func TestCheckHubURL_NeverEchoesCredentials(t *testing.T) {
+	for _, raw := range []string{
+		"user:s3cret@hub.example.com",
+		"https://user:s3cret@hub.example.com?token=s3cret",
+		"https://user:s3cret@hub.example.com#s3cret",
+		"https://user:s3cret@",
+		"https://user:s3cret@hub.example.com:bad",
+		"https://user:s3cret@hub exam.ple",
+		"ftp://user:s3cret@hub.example.com",
+	} {
+		err := CheckHubURL(raw)
+		if err == nil {
+			t.Errorf("CheckHubURL(%q) = nil, want a refusal", raw)
+			continue
+		}
+		if strings.Contains(err.Error(), "s3cret") || strings.Contains(err.Error(), "user") {
+			t.Errorf("CheckHubURL(%q) = %q, which echoes the credential", raw, err)
+		}
+		if !strings.HasPrefix(err.Error(), "hub-url") {
+			t.Errorf("CheckHubURL(%q) = %q, want it to name the hub-url setting", raw, err)
+		}
+	}
+}

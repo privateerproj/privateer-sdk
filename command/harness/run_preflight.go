@@ -25,5 +25,11 @@ func ensureRequestedInstalled(ctx context.Context, w io.Writer) error {
 	if !config.AutoInstall() {
 		return nil
 	}
+	if err := install.EnsureConfigLoaded(); err != nil {
+		return err
+	}
+	if len(config.GetServices()) == 0 {
+		return nil
+	}
 	return install.FromConfig(ctx, w, config.TargetName())
 }

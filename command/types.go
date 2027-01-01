@@ -55,6 +55,10 @@ type PluginPkg struct {
 	// configError marks an invalid config entry (a version pinned in the
 	// plugin field) so the run reports the config error, not "not installed".
 	configError bool
+	// manifestError marks a plugin that could not be resolved because
+	// plugins.json could not be read, so the run reports that instead of
+	// "not installed" (reinstalling cannot fix a broken manifest).
+	manifestError bool
 }
 
 // getBinary resolves the on-disk path of the plugin binary from the manifest.
@@ -70,6 +74,7 @@ func (p *PluginPkg) getBinary() (binaryPath string, err error) {
 	binariesPath := config.GetBinariesPath()
 	m, err := manifest.Load(binariesPath)
 	if err != nil {
+		p.manifestError = true
 		return "", fmt.Errorf("loading plugin manifest: %w", err)
 	}
 

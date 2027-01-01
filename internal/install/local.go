@@ -1,6 +1,7 @@
 package install
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,13 +15,17 @@ import (
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 	"github.com/privateerproj/privateer-sdk/internal/oci"
 	"github.com/privateerproj/privateer-sdk/pluginkit"
-	"github.com/privateerproj/privateer-sdk/utils"
 )
 
 // ErrUnsignedLocalInstall is returned by Local when require-signed-plugins is
 // enabled: a local binary carries no signature to verify, so it can never
 // satisfy the policy.
 var ErrUnsignedLocalInstall = errors.New("refusing to install a local plugin binary: require-signed-plugins is enabled and local binaries are not signed; publish the plugin to grc.store (or your internal mirror) and install it by coordinate")
+
+// maxLocalBinaryBytes caps the local plugin binary Local will read into memory,
+// matching the remote pull path's oci.MaxBinaryBytes. Tests lower it to
+// exercise the limit without allocating 500 MiB.
+var maxLocalBinaryBytes = oci.MaxBinaryBytes
 
 // Local installs a plugin from a local binary path: it copies the binary into
 // the SDK's binaries dir (atomically), registers it in the manifest as
@@ -43,26 +48,23 @@ func Local(ctx context.Context, w io.Writer, binaryPath string) error {
 	}
 
 	binDirPath := config.GetBinariesPath()
-	destDir := filepath.Join(binDirPath, "local")
-
-	err = os.MkdirAll(destDir, 0o755)
-	if err != nil {
-		return fmt.Errorf("creating local plugin directory: %w", err)
-	}
-
 	fileName := localFileName(runtime.GOOS, binaryName)
-	digest, err := moveFileWithCrashProtection(binaryPath, destDir, fileName)
+	data, err := readLocalBinary(binaryPath, maxLocalBinaryBytes)
 	if err != nil {
 		return err
 	}
-
-	err = saveManifestInMem(binDirPath, binaryName, fileName, digest)
-	if err != nil {
+	entry := manifest.Plugin{
+		Name:         "local/" + binaryName,
+		Version:      "local",
+		BinaryPath:   filepath.Join("local", fileName),
+		BinaryDigest: manifest.DigestBytes(data),
+	}
+	if err := installStoreBinary(ctx, binDirPath, entry, data); err != nil {
 		return err
 	}
 	_, _ = fmt.Fprintf(w, "Installed local plugin %s as local/%s\n", binaryName, binaryName)
 
-	declared, err := ReadDeclaredCatalogs(ctx, filepath.Join(destDir, fileName))
+	declared, err := ReadDeclaredCatalogs(ctx, filepath.Join(binDirPath, entry.BinaryPath))
 	if err != nil {
 		// Any failure to ASK the plugin is non-fatal: it may predate the
 		// publish-manifest command (older SDK, embeds its catalogs and needs
@@ -107,12 +109,63 @@ func getSourceName(binaryPath string) (string, error) {
 	if info.IsDir() {
 		return "", fmt.Errorf("%s is a directory, not a binary", binaryPath)
 	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", binaryPath)
+	}
+	if info.Size() > maxLocalBinaryBytes {
+		return "", fmt.Errorf("reading %s: binary exceeds maximum allowed size (%d bytes)", binaryPath, maxLocalBinaryBytes)
+	}
 
 	binaryName := filepath.Base(binaryPath)
 	if !validNameSegmentRegex.MatchString(binaryName) {
 		return "", fmt.Errorf("invalid binary name %q", binaryName)
 	}
 	return binaryName, err
+}
+
+// readLocalBinary opens binaryPath, re-checks on the open descriptor that it is
+// a regular file within limit, and reads at most limit+1 bytes so a file that
+// grows after stat fails explicitly instead of exhausting memory.
+func readLocalBinary(binaryPath string, limit int64) ([]byte, error) {
+	f, err := os.Open(binaryPath)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", binaryPath, err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", binaryPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", binaryPath)
+	}
+	if info.Size() > limit {
+		return nil, fmt.Errorf("reading %s: binary exceeds maximum allowed size (%d bytes)", binaryPath, limit)
+	}
+	data, err := readBounded(f, info.Size(), limit)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", binaryPath, err)
+	}
+	return data, nil
+}
+
+// readBounded reads at most limit+1 bytes from r, preallocating from sizeHint
+// (clamped to [0, limit]) so a normal read does not double its buffer the way
+// io.ReadAll does. It returns an error if r produces more than limit bytes,
+// catching a file that grows after stat.
+func readBounded(r io.Reader, sizeHint, limit int64) ([]byte, error) {
+	var buf bytes.Buffer
+	if sizeHint > 0 {
+		grow := min(sizeHint, limit)
+		buf.Grow(int(grow) + bytes.MinRead)
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(r, limit+1)); err != nil {
+		return nil, err
+	}
+	if int64(buf.Len()) > limit {
+		return nil, fmt.Errorf("binary exceeds maximum allowed size (%d bytes)", limit)
+	}
+	return buf.Bytes(), nil
 }
 
 // localFileName returns the file name a local plugin is installed under.
@@ -124,45 +177,4 @@ func localFileName(goos, binaryName string) string {
 		return binaryName + ".exe"
 	}
 	return binaryName
-}
-
-// Read file and then write it to the new location with atomic write
-// (temp + rename) so a crash mid-copy can't leave a partial binary
-// that would be detected as if it were a complete plugin. It returns the
-// digest of the bytes written, recorded so `pvtr run` can detect later tampering.
-func moveFileWithCrashProtection(binaryPath, destDir, binaryName string) (string, error) {
-	src, err := os.ReadFile(binaryPath)
-	if err != nil {
-		return "", fmt.Errorf("reading %s: %w", binaryPath, err)
-	}
-
-	destPath := filepath.Join(destDir, binaryName)
-	err = utils.WriteFileAtomic(destPath, src, 0o755)
-	if err != nil {
-		return "", fmt.Errorf("writing %s: %w", destPath, err)
-	}
-	return manifest.DigestBytes(src), nil
-}
-
-func saveManifestInMem(binDirPath, binaryName, fileName, digest string) error {
-	manifestBinaryPath := filepath.Join("local", fileName)
-	if err := manifest.Update(binDirPath, func(m *manifest.Manifest) error {
-		// On Windows my-plugin and my-plugin.exe are the same file. Drop the
-		// other name, since its digest is for the binary just replaced.
-		for _, p := range m.Plugins {
-			if p.BinaryPath == manifestBinaryPath {
-				m.RemoveVersion(p.Name, p.Version)
-			}
-		}
-		m.Add(manifest.Plugin{
-			Name:         "local/" + binaryName,
-			Version:      "local",
-			BinaryPath:   manifestBinaryPath,
-			BinaryDigest: digest,
-		})
-		return nil
-	}); err != nil {
-		return fmt.Errorf("saving plugin manifest: %w", err)
-	}
-	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -143,6 +144,73 @@ func TestUpdateCmd_JSON(t *testing.T) {
 	}
 	if len(results) != 1 || results[0].Status != install.UpdateStatusUpToDate {
 		t.Errorf("unexpected results %+v", results)
+	}
+}
+
+type updateOutputWriter struct {
+	queryOutputWriter
+	failAt int
+	writes int
+}
+
+func (w *updateOutputWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes < w.failAt {
+		return len(p), nil
+	}
+	return w.queryOutputWriter.Write(p)
+}
+
+func TestUpdateCmd_OutputErrors(t *testing.T) {
+	writeErr := errors.New("cannot write update report")
+	flushErr := errors.New("cannot flush update report")
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		latest    string
+		writeErr  error
+		failAt    int
+		flushErr  error
+		updateErr error
+		message   string
+		code      int
+	}{
+		{name: "plugin line", latest: "1.0.0", writeErr: writeErr, message: "writing update report", code: InternalError},
+		{name: "summary line", latest: "1.0.0", writeErr: writeErr, failAt: 2, message: "writing update report", code: InternalError},
+		{name: "JSON", args: []string{"--json"}, latest: "1.0.0", writeErr: writeErr, message: "writing JSON", code: InternalError},
+		{name: "flush text", latest: "1.0.0", flushErr: flushErr, message: "flushing update output", code: InternalError},
+		{name: "flush JSON", args: []string{"--json"}, latest: "1.0.0", flushErr: flushErr, message: "flushing update output", code: InternalError},
+		{name: "failed install and text write", latest: "1.2.0", writeErr: writeErr, updateErr: install.ErrUpdateFailed, code: InternalError},
+		{name: "failed install and JSON write", args: []string{"--json"}, latest: "1.2.0", writeErr: writeErr, updateErr: install.ErrUpdateFailed, code: InternalError},
+		{name: "failed install and flush", latest: "1.2.0", flushErr: flushErr, updateErr: install.ErrUpdateFailed, code: InternalError},
+		{name: "invalid plugin and flush", args: []string{"acme/missing"}, latest: "1.0.0", flushErr: flushErr, updateErr: install.ErrNotInstalled, code: BadUsage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outdatedFixture(t, tc.latest)
+			w := &updateOutputWriter{
+				queryOutputWriter: queryOutputWriter{writeErr: tc.writeErr, flushErr: tc.flushErr},
+				failAt:            tc.failAt,
+			}
+			cmd := GetUpdateCmd(func() Writer { return w })
+			cmd.SetArgs(append([]string{}, tc.args...))
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			err := cmd.Execute()
+			if ExitCode(err) != tc.code {
+				t.Errorf("exit = %d, want %d, error = %v", ExitCode(err), tc.code, err)
+			}
+			for _, cause := range []error{tc.writeErr, tc.flushErr, tc.updateErr} {
+				if cause != nil && !errors.Is(err, cause) {
+					t.Errorf("error = %v, want cause %v", err, cause)
+				}
+			}
+			if tc.message != "" && (err == nil || !strings.Contains(err.Error(), tc.message)) {
+				t.Errorf("error = %v, want message %q", err, tc.message)
+			}
+			if w.flushes != 1 {
+				t.Errorf("flushed %d times, want 1", w.flushes)
+			}
+		})
 	}
 }
 

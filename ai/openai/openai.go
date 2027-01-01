@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/privateerproj/privateer-sdk/ai/provider"
+	"github.com/privateerproj/privateer-sdk/internal/aitext"
 )
 
 const (
@@ -18,6 +20,10 @@ const (
 	Provider provider.Provider = "openai"
 
 	defaultBaseURL = "https://api.openai.com/v1"
+
+	// apiHost is the host of OpenAI's own API. Regional endpoints are
+	// subdomains of it, such as eu.api.openai.com.
+	apiHost = "api.openai.com"
 )
 
 // Client is the provider.Client implementation for OpenAI, embedding the shared
@@ -27,12 +33,42 @@ type Client struct {
 }
 
 // chatCompletionsRequest is the JSON body POSTed to /v1/chat/completions.
-// Only the fields this adapter populates are modeled.
+// Only the fields this adapter populates are modeled. The response cap goes in
+// exactly one of MaxTokens and MaxCompletionTokens; see setTokenLimit.
 type chatCompletionsRequest struct {
-	Model          string          `json:"model"`
-	Messages       []message       `json:"messages"`
-	MaxTokens      int             `json:"max_tokens,omitempty"`
-	ResponseFormat *responseFormat `json:"response_format,omitempty"`
+	Model               string          `json:"model"`
+	Messages            []message       `json:"messages"`
+	MaxTokens           int             `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int             `json:"max_completion_tokens,omitempty"`
+	ResponseFormat      *responseFormat `json:"response_format,omitempty"`
+}
+
+// setTokenLimit caps the response length with the field the endpoint takes.
+// OpenAI replaced max_tokens with max_completion_tokens, and its reasoning
+// models (GPT-5, the o-series) answer 400 to the old one. Other servers that
+// speak this API, such as a local model or a gateway, may know only max_tokens,
+// so they keep getting that.
+func (r *chatCompletionsRequest) setTokenLimit(baseURL string, limit int) {
+	if isOpenAIAPI(baseURL) {
+		r.MaxCompletionTokens = limit
+		return
+	}
+	r.MaxTokens = limit
+}
+
+// isOpenAIAPI reports whether baseURL, as configured, reaches OpenAI's own API:
+// it is blank, so the adapter uses defaultBaseURL, or it names an OpenAI host.
+func isOpenAIAPI(baseURL string) bool {
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if baseURL == "" {
+		return true
+	}
+	parsed, err := url.Parse(baseURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	return host == apiHost || strings.HasSuffix(host, "."+apiHost)
 }
 
 // message is one entry in the "messages" array. The adapter sends a
@@ -121,8 +157,8 @@ func (c *Client) Analyze(ctx context.Context, prompt, content string, schema *pr
 			{Role: "system", Content: prompt},
 			{Role: "user", Content: content},
 		},
-		MaxTokens: c.Config.MaxTokens,
 	}
+	reqBody.setTokenLimit(c.Config.BaseURL, c.Config.MaxTokens)
 
 	if schema != nil {
 		reqBody.ResponseFormat = &responseFormat{
@@ -155,10 +191,10 @@ func (c *Client) Analyze(ctx context.Context, prompt, content string, schema *pr
 	}
 
 	if httpResp.StatusCode != http.StatusOK {
-		message := strings.TrimSpace(string(respBody))
+		message := aitext.ErrorText(string(respBody))
 		var failure chatCompletionsResponse
-		if err := json.Unmarshal(respBody, &failure); err == nil && failure.Error != nil && strings.TrimSpace(failure.Error.Message) != "" {
-			message = failure.Error.Message
+		if err := json.Unmarshal(respBody, &failure); err == nil && failure.Error != nil && aitext.ErrorText(failure.Error.Message) != "" {
+			message = aitext.ErrorText(failure.Error.Message)
 		}
 		if message == "" {
 			message = fmt.Sprintf("openai returned status %d", httpResp.StatusCode)
@@ -176,7 +212,7 @@ func (c *Client) Analyze(ctx context.Context, prompt, content string, schema *pr
 
 	// A model can decline with HTTP 200; there is no usable answer in that
 	// case, and an empty one must not read as the model's verdict.
-	if refusal := strings.TrimSpace(parsed.Choices[0].Message.Refusal); refusal != "" {
+	if refusal := aitext.ErrorText(parsed.Choices[0].Message.Refusal); refusal != "" {
 		return nil, &provider.Error{Kind: provider.ErrorKindProviderError, Provider: Provider, Message: "openai declined the request: " + refusal}
 	}
 
