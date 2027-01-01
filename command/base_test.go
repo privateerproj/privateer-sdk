@@ -13,10 +13,12 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 )
 
 func resetViper() {
 	viper.Reset()
+	configload.Record(nil)
 }
 
 // resolvedPath returns the symlink-resolved absolute path.
@@ -334,6 +336,7 @@ func TestReadConfig_MissingDefaultConfigDoesNotLogError(t *testing.T) {
 
 func TestReadConfig_ExplicitMissingConfigLogsError(t *testing.T) {
 	resetViper()
+	t.Cleanup(resetViper)
 	var logBuf bytes.Buffer
 	origWriter := log.Writer()
 	log.SetOutput(&logBuf)
