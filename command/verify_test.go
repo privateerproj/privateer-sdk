@@ -238,58 +238,154 @@ func TestVerify_RequireSignedPlugins(t *testing.T) {
 }
 
 func TestVerify_BinaryPathOutsideBinariesPath(t *testing.T) {
-	for _, path := range []string{"../elsewhere/bin", "/usr/bin/true"} {
-		t.Run(path, func(t *testing.T) {
-			setupVerifyDir(t, verifyPlugin{name: "acme/a", version: "1.0.0", content: []byte("a"), signed: true, binaryPath: path})
-			results, err := runVerifyJSON(t, VerifyOptions{})
-			if !errors.Is(err, ErrVerifyFailed) {
-				t.Fatalf("expected ErrVerifyFailed, got %v", err)
-			}
-			if r := results[0]; r.Status != VerifyStatusError || !strings.Contains(r.Message, "outside") || r.ActualDigest != "" {
-				t.Errorf("expected the path to be refused without hashing, got %+v", r)
-			}
+	t.Run("missing non-local path reports missing", func(t *testing.T) {
+		setupVerifyDir(t, verifyPlugin{name: "acme/a", version: "1.0.0", content: []byte("a"), signed: true, binaryPath: "../elsewhere/bin"})
+		results, err := runVerifyJSON(t, VerifyOptions{})
+		if !errors.Is(err, ErrVerifyFailed) {
+			t.Fatalf("expected ErrVerifyFailed, got %v", err)
+		}
+		if r := results[0]; r.Status != VerifyStatusMissing || r.ActualDigest != "" {
+			t.Errorf("expected VerifyStatusMissing without digest, got %+v", r)
+		}
+	})
+
+	t.Run("existing non-local path is hashed and verified or reported modified", func(t *testing.T) {
+		parent := t.TempDir()
+		binDir := filepath.Join(parent, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		outside := filepath.Join(parent, "outside-bin")
+		content := []byte("plugin")
+		if err := os.WriteFile(outside, content, 0o755); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		t.Cleanup(viper.Reset)
+		viper.Reset()
+		viper.Set("binaries-path", binDir)
+		viper.Set("require-signed-plugins", false)
+		m := &manifest.Manifest{}
+		m.Add(manifest.Plugin{
+			Name:           "acme/a",
+			Version:        "1.0.0",
+			Coordinate:     "acme/a",
+			BinaryPath:     "../outside-bin",
+			IndexDigest:    "sha256:index",
+			SignerIdentity: "keyless:test",
+			BinaryDigest:   manifest.DigestBytes(content),
 		})
-	}
+		if err := m.Save(binDir); err != nil {
+			t.Fatalf("save manifest: %v", err)
+		}
+
+		results, err := runVerifyJSON(t, VerifyOptions{})
+		if err != nil {
+			t.Fatalf("expected matching non-local binary to verify, got %v %+v", err, results)
+		}
+		if r := results[0]; r.Status != VerifyStatusVerified || r.ActualDigest != manifest.DigestBytes(content) {
+			t.Errorf("unexpected result for matching non-local binary: %+v", r)
+		}
+
+		if err := os.WriteFile(outside, []byte("tampered"), 0o755); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		results, err = runVerifyJSON(t, VerifyOptions{})
+		if !errors.Is(err, ErrVerifyFailed) {
+			t.Fatalf("expected ErrVerifyFailed for modified non-local binary, got %v", err)
+		}
+		if r := results[0]; r.Status != VerifyStatusModified || r.ActualDigest != manifest.DigestBytes([]byte("tampered")) {
+			t.Errorf("unexpected result for modified non-local binary: %+v", r)
+		}
+	})
 }
 
-// A binary reached through a symlink that leaves binaries-path is not
-// verified, even when its content matches the recorded digest: verify reads
-// every binary inside binaries-path.
+// A binary reached through a symlink that leaves binaries-path is hashed with
+// manifest.DigestFile, matching pvtr run.
 func TestVerify_SymlinkOutsideBinariesPath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("creating symlinks needs extra privileges on Windows")
 	}
 	outside := t.TempDir()
 	content := []byte("plugin")
-	if err := os.WriteFile(filepath.Join(outside, "bin"), content, 0o755); err != nil {
+	outsideBin := filepath.Join(outside, "bin")
+	if err := os.WriteFile(outsideBin, content, 0o755); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 
 	cases := map[string]struct {
-		noDigest bool
-		link     func(t *testing.T, binDir string)
+		noDigest   bool
+		modify     bool
+		unreadable bool
+		wantStatus string
+		wantErr    bool
+		link       func(t *testing.T, binDir string)
 	}{
-		"binary is a symlink": {link: func(t *testing.T, binDir string) {
-			linkAt(t, filepath.Join(outside, "bin"), filepath.Join(binDir, "acme/a/1.0.0/bin"))
-		}},
-		"binary is a symlink, no digest recorded": {noDigest: true, link: func(t *testing.T, binDir string) {
-			linkAt(t, filepath.Join(outside, "bin"), filepath.Join(binDir, "acme/a/1.0.0/bin"))
-		}},
-		"a parent directory is a symlink": {link: func(t *testing.T, binDir string) {
-			linkAt(t, outside, filepath.Join(binDir, "acme/a/1.0.0"))
-		}},
+		"binary is a symlink matching digest": {
+			wantStatus: VerifyStatusVerified,
+			link: func(t *testing.T, binDir string) {
+				linkAt(t, outsideBin, filepath.Join(binDir, "acme/a/1.0.0/bin"))
+			},
+		},
+		"binary is a symlink tampered": {
+			modify:     true,
+			wantStatus: VerifyStatusModified,
+			wantErr:    true,
+			link: func(t *testing.T, binDir string) {
+				linkAt(t, outsideBin, filepath.Join(binDir, "acme/a/1.0.0/bin"))
+			},
+		},
+		"binary is a symlink, no digest recorded": {
+			noDigest:   true,
+			wantStatus: VerifyStatusUnrecorded,
+			link: func(t *testing.T, binDir string) {
+				linkAt(t, outsideBin, filepath.Join(binDir, "acme/a/1.0.0/bin"))
+			},
+		},
+		"a parent directory is a symlink matching digest": {
+			wantStatus: VerifyStatusVerified,
+			link: func(t *testing.T, binDir string) {
+				linkAt(t, outside, filepath.Join(binDir, "acme/a/1.0.0"))
+			},
+		},
+		"binary is an unreadable symlink": {
+			unreadable: true,
+			wantStatus: VerifyStatusError,
+			wantErr:    true,
+			link: func(t *testing.T, binDir string) {
+				linkAt(t, outsideBin, filepath.Join(binDir, "acme/a/1.0.0/bin"))
+			},
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			if tc.unreadable && os.Geteuid() == 0 {
+				t.Skip("chmod 000 does not block reads as root")
+			}
+			targetContent := content
+			if tc.modify {
+				targetContent = []byte("tampered")
+			}
+			if err := os.WriteFile(outsideBin, targetContent, 0o755); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if tc.unreadable {
+				if err := os.Chmod(outsideBin, 0o000); err != nil {
+					t.Fatalf("chmod: %v", err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(outsideBin, 0o755) })
+			}
 			binDir := setupVerifyDir(t, verifyPlugin{name: "acme/a", version: "1.0.0", content: content, signed: true, skipBinary: true, noDigest: tc.noDigest})
 			tc.link(t, binDir)
 
 			results, err := runVerifyJSON(t, VerifyOptions{})
-			if !errors.Is(err, ErrVerifyFailed) {
-				t.Fatalf("expected ErrVerifyFailed for a binary outside binaries-path, got %v", err)
+			if tc.wantErr && !errors.Is(err, ErrVerifyFailed) {
+				t.Fatalf("expected ErrVerifyFailed, got %v", err)
 			}
-			if r := results[0]; r.Status != VerifyStatusError || !strings.Contains(r.Message, "resolves outside "+binDir) {
-				t.Errorf("unexpected result: %+v", r)
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v %+v", err, results)
+			}
+			if r := results[0]; r.Status != tc.wantStatus {
+				t.Errorf("status = %q, want %q: %+v", r.Status, tc.wantStatus, r)
 			}
 		})
 	}
