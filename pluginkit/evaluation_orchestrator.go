@@ -637,9 +637,10 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 // policy.catalogs order and each once. An entry that matches no suite is logged
 // and skipped, because a top-level policy may be shared by targets whose
 // plugins have different catalogs. An entry that matches more than one is an
-// error: the plugin has the catalog, and skipping it would let the other
-// entries pass a run that never evaluated it. It also returns every registered
-// suite id for the log message and the no-match error.
+// error unless other entries plan every match: the plugin has the catalog, and
+// skipping it would let the other entries pass a run that never evaluated it.
+// It also returns every registered suite id for the log message and the
+// no-match error.
 func (v *EvaluationOrchestrator) planSuites() (planned []*EvaluationSuite, available []string, err error) {
 	available = make([]string, 0, len(v.possibleSuites))
 	for _, suite := range v.possibleSuites {
@@ -647,6 +648,7 @@ func (v *EvaluationOrchestrator) planSuites() (planned []*EvaluationSuite, avail
 	}
 
 	seen := map[*EvaluationSuite]bool{}
+	var ambiguous []string
 	for _, catalog := range v.config.Policy.ControlCatalogs {
 		matches := v.matchSuites(catalog)
 		if len(matches) == 0 {
@@ -656,11 +658,8 @@ func (v *EvaluationOrchestrator) planSuites() (planned []*EvaluationSuite, avail
 			continue
 		}
 		if len(matches) > 1 {
-			ids := make([]string, len(matches))
-			for i, s := range matches {
-				ids[i] = s.CatalogId
-			}
-			return nil, available, ambiguousCatalog(catalog, ids, "mob61")
+			ambiguous = append(ambiguous, catalog)
+			continue
 		}
 		suite := matches[0]
 		if seen[suite] {
@@ -670,6 +669,19 @@ func (v *EvaluationOrchestrator) planSuites() (planned []*EvaluationSuite, avail
 		seen[suite] = true
 		planned = append(planned, suite)
 	}
+
+	// Checked last, because a later entry may plan one of the matches.
+	for _, catalog := range ambiguous {
+		matches := v.matchSuites(catalog)
+		if !slices.ContainsFunc(matches, func(s *EvaluationSuite) bool { return !seen[s] }) {
+			continue
+		}
+		ids := make([]string, len(matches))
+		for i, s := range matches {
+			ids[i] = s.CatalogId
+		}
+		return nil, available, ambiguousCatalog(catalog, ids, "mob61")
+	}
 	return planned, available, nil
 }
 
@@ -677,7 +689,7 @@ func (v *EvaluationOrchestrator) planSuites() (planned []*EvaluationSuite, avail
 // suite id (a catalog id, or a full <namespace>/<id>@<version> coordinate) is
 // the single match. Otherwise a bare <namespace>/<id> coordinate or a
 // catalog's own metadata id matches every declared version of that catalog,
-// and planSuites refuses more than one as ambiguous.
+// and planSuites refuses more than one unless other entries plan them all.
 func (v *EvaluationOrchestrator) matchSuites(requested string) []*EvaluationSuite {
 	var matches []*EvaluationSuite
 	for _, suite := range v.possibleSuites {

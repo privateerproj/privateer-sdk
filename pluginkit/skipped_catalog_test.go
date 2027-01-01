@@ -56,6 +56,8 @@ func TestMobilize_AmbiguousCatalogFailsTheRun(t *testing.T) {
 			{"acme/access@v1", ambiguous},
 			{ambiguous, "acme/access@v1"},
 			{ambiguous},
+			{"acme/network@v1", ambiguous},
+			{ambiguous, "acme/network@v2"},
 		} {
 			t.Run(strings.Join(requested, ","), func(t *testing.T) {
 				code, ran, _, err := mobilizeCatalogs(t, requested...)
@@ -104,5 +106,22 @@ func TestMobilize_FullCoordinateIsNotAmbiguous(t *testing.T) {
 	}
 	if log != "" {
 		t.Errorf("unexpected log: %s", log)
+	}
+}
+
+// A bare coordinate skips nothing when other entries name every version it
+// fits, wherever it stands in the list.
+func TestMobilize_CoveredAmbiguousCatalogRuns(t *testing.T) {
+	for _, requested := range [][]string{
+		{"acme/network@v1", "acme/network@v2", "acme/network"},
+		{"acme/network", "acme/network@v1", "acme/network@v2"},
+		{"acme/network@v1", "network", "acme/network@v2"},
+	} {
+		t.Run(strings.Join(requested, ","), func(t *testing.T) {
+			code, ran, _, err := mobilizeCatalogs(t, requested...)
+			if err != nil || code != shared.TestPass || strings.Join(ran, ",") != "acme/network@v1,acme/network@v2" {
+				t.Errorf("code = %d, err = %v, ran = %v; want both versions evaluated once", code, err, ran)
+			}
+		})
 	}
 }
