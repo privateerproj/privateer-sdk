@@ -215,7 +215,10 @@ func TestReadConfig_SearchesHomeDotPrivateer(t *testing.T) {
 	}
 }
 
-func TestReadConfig_CwdTakesPrecedenceOverHome(t *testing.T) {
+// The working-directory config wins over the home config for every key except
+// the restricted ones (binaries-path, hub-url, require-signed-plugins), which
+// come from the home config. base_workdir_test.go covers those in full.
+func TestReadConfig_CwdTakesPrecedenceOverHomeForUnrestrictedKeys(t *testing.T) {
 	resetViper()
 
 	tmpDir, err := os.MkdirTemp("", "privateer-sdk-test-*")
@@ -229,7 +232,7 @@ func TestReadConfig_CwdTakesPrecedenceOverHome(t *testing.T) {
 	if err := os.MkdirAll(privateerDir, 0755); err != nil {
 		t.Fatalf("failed to create .privateer dir: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(privateerDir, "config.yml"), []byte("loglevel: warn\n"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(privateerDir, "config.yml"), []byte("loglevel: warn\nhub-url: https://hub.home.test\n"), 0644); err != nil {
 		t.Fatalf("failed to write home config: %v", err)
 	}
 
@@ -241,7 +244,7 @@ func TestReadConfig_CwdTakesPrecedenceOverHome(t *testing.T) {
 	defer func() { _ = os.RemoveAll(cwdDir) }()
 
 	cwdConfig := filepath.Join(cwdDir, "config.yml")
-	if err := os.WriteFile(cwdConfig, []byte("loglevel: debug\n"), 0644); err != nil {
+	if err := os.WriteFile(cwdConfig, []byte("loglevel: debug\nhub-url: https://hub.cwd.test\n"), 0644); err != nil {
 		t.Fatalf("failed to write cwd config: %v", err)
 	}
 
@@ -270,6 +273,9 @@ func TestReadConfig_CwdTakesPrecedenceOverHome(t *testing.T) {
 	}
 	if viper.GetString("loglevel") != "debug" {
 		t.Errorf("expected loglevel 'debug' from cwd config, got %q", viper.GetString("loglevel"))
+	}
+	if got := viper.GetString("hub-url"); got != "https://hub.home.test" {
+		t.Errorf("expected hub-url from home config, got %q", got)
 	}
 }
 
