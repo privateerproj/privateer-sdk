@@ -38,3 +38,10 @@ Don't open a pull request unless all of these are true:
   bump the pull request.
 
 If any check fails, stop and tell the user which one. Don't work around it.
+
+## Security advisories
+
+- You may comment on a repository security advisory when the user you are
+  working for is a maintainer and approves the exact text.
+- Never describe an unpublished advisory in a public place: pull requests,
+  issues, commit messages, or review comments.
