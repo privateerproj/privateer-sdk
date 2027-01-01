@@ -191,6 +191,54 @@ services:
     vars:
       key: value
 `}, {
+		testName:             "Bad - Empty Required Var",
+		runningServiceName:   "my-service-1",
+		runningApplicability: []string{"tlp_green"},
+		requiredVars:         []string{"key"},
+		missingVars:          []string{"key"},
+		expectedError:        "missing required variables: [key]",
+		config: `
+services:
+  my-service-1:
+    policy:
+      catalogs:
+        - FINOS-CCC
+      applicability: ["tlp_green"]
+    vars:
+      key: ""
+`}, {
+		testName:             "Bad - Whitespace-Only Required Var",
+		runningServiceName:   "my-service-1",
+		runningApplicability: []string{"tlp_green"},
+		requiredVars:         []string{"key"},
+		missingVars:          []string{"key"},
+		expectedError:        "missing required variables: [key]",
+		config: `
+services:
+  my-service-1:
+    policy:
+      catalogs:
+        - FINOS-CCC
+      applicability: ["tlp_green"]
+    vars:
+      key: "   "
+`}, {
+		testName:             "Bad - Null Required Var",
+		runningServiceName:   "my-service-1",
+		runningApplicability: []string{"tlp_green"},
+		requiredVars:         []string{"key"},
+		missingVars:          []string{"key"},
+		expectedError:        "missing required variables: [key]",
+		config: `
+services:
+  my-service-1:
+    policy:
+      catalogs:
+        - FINOS-CCC
+      applicability: ["tlp_green"]
+    vars:
+      key:
+`}, {
 		testName:             "Good - Required Vars (Multiple)",
 		runningServiceName:   "my-service-1",
 		runningApplicability: []string{"tlp_green"},
