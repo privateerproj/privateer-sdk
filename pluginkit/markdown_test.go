@@ -174,6 +174,9 @@ func TestMarkdownCell(t *testing.T) {
 		"www.x.dev/a_b/@c#1!":                                      `[www.x.dev/a\_b/@&#8203;c#&#8203;1](<http://www.x.dev/a_b/@c#1>)!`,
 		"www.x.dev/?to=https://y.dev":                              "[www.x.dev/?to=https://y.dev](<http://www.x.dev/?to=https://y.dev>)",
 		"www... and awww.x and https:// @user":                     "www... and awww.x and https:// @&#8203;user",
+		"foo_www.x.dev/a_b/@c#3 __www.x.dev foo_http://x.dev/@c":   `foo\_[www.x.dev/a\_b/@&#8203;c#&#8203;3](<http://www.x.dev/a_b/@c#3>) \_\_[www.x.dev](<http://www.x.dev>) foo\_<http://x.dev/@c>`,
+		"!www.x.dev/a.png":                                         `\![www.x.dev/a.png](<http://www.x.dev/a.png>)`,
+		"ftp://x.dev/a_b/@c#3 FTP://www.x.dev":                     `ftp:&#8203;//x.dev/a\_b/@&#8203;c#&#8203;3 FTP:&#8203;//[www.x.dev](<http://www.x.dev>)`,
 		"https://x.dev/a\nhttps://x.dev/b":                         "<https://x.dev/a><br><https://x.dev/b>",
 		// Control and format characters are dropped, tabs are kept.
 		"abc\u202edef\u200b\ufeff\x1b[31m\x00\tg": "abcdef\\[31m\tg",
@@ -212,7 +215,7 @@ func TestMarkdownCell_RoundTrips(t *testing.T) {
 // FuzzMarkdownCell checks that any text stays in one cell of one row, adds
 // no HTML, and reads back as written.
 func FuzzMarkdownCell(f *testing.F) {
-	for _, seed := range []string{"", "a|b", `\|`, "x\ny", "<br>", "&amp;", "`|`", "\\", "| | |", "\r\n\r\n", "@user", "@@a", "https://x.dev/@a_b?c&d|e\\f", "www.x.dev/@a", "www..", "(https://a)", "o/r#1", "GH-1", "&#8203;", "a\u202eb"} {
+	for _, seed := range []string{"", "a|b", `\|`, "x\ny", "<br>", "&amp;", "`|`", "\\", "| | |", "\r\n\r\n", "@user", "@@a", "https://x.dev/@a_b?c&d|e\\f", "www.x.dev/@a", "a_www.x.dev/b_c", "ftp://x.dev/a_b", "!www.x.dev", "www.a![b", "!!www.a", "!\nwww.a", "www..", "(https://a)", "o/r#1", "GH-1", "&#8203;", "a\u202eb"} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
@@ -222,6 +225,10 @@ func FuzzMarkdownCell(f *testing.F) {
 		}
 		if strings.Contains(mdLink.ReplaceAllString(strings.ReplaceAll(cell, "<br>", ""), ""), "<") {
 			t.Fatalf("cell %q holds raw HTML", cell)
+		}
+		// A [ after an unescaped ! starts an image, except inside <...>.
+		if strings.Contains(regexp.MustCompile(`<[^<>]*>|\\!`).ReplaceAllString(cell, " "), "![") {
+			t.Fatalf("cell %q holds an image", cell)
 		}
 		row := "| x | " + cell + " | y |"
 		if cells := splitRow(row); len(cells) != 3 || cells[0] != "x" || cells[2] != "y" {

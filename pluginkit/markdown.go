@@ -308,12 +308,15 @@ var markdownEscaper = strings.NewReplacer(
 
 // markdownReference matches what GitHub turns into a mention or a link to an
 // issue: an @ that no letter, digit or underscore comes before, and the # or -
-// before a number, as in owner/repo#1 and GH-1.
-var markdownReference = regexp.MustCompile(`\B@|#[0-9]|(?i:\bGH-[0-9])`)
+// before a number, as in owner/repo#1 and GH-1. It also matches the start of an
+// ftp address. GitHub shows the escapes in one as they are, and its links leave
+// out ftp addresses but not the mentions in them.
+var markdownReference = regexp.MustCompile(`\B@|#[0-9]|(?i:\bGH-[0-9]|ftp:/)`)
 
 // markdownAddress matches what can be a web address, up to a space or an angle
-// bracket.
-var markdownAddress = regexp.MustCompile(`(?:(?i:https?://)|\bwww\.)[^\s\p{Z}<>]+`)
+// bracket. GitHub also links a www. address after an underscore, which is then
+// part of the match.
+var markdownAddress = regexp.MustCompile(`(?:(?i:https?://)|\bwww\.|_www\.)[^\s\p{Z}<>]+`)
 
 // markdownAddressEscaper escapes an address inside <...>, where backslashes do
 // not escape, but entities do.
@@ -331,8 +334,15 @@ func markdownEscape(s string) string {
 			b.WriteString(markdownEscapeText(s))
 			return b.String()
 		}
+		if s[loc[0]] == '_' {
+			loc[0]++
+		}
 		address := trimMarkdownAddress(s[loc[0]:loc[1]])
-		b.WriteString(markdownEscapeText(s[:loc[0]]))
+		before := markdownEscapeText(s[:loc[0]])
+		if strings.HasSuffix(before, "!") { // which would make the link an image
+			before = before[:len(before)-1] + `\!`
+		}
+		b.WriteString(before)
 		switch {
 		case strings.Contains(address, "://") && !strings.HasPrefix(address, "www."):
 			fmt.Fprintf(&b, "<%s>", markdownAddressEscaper.Replace(address))
@@ -375,8 +385,8 @@ func markdownEscapeText(s string) string {
 		if ref == "@" {
 			return ref + "&#8203;"
 		}
-		number := len(ref) - 1
-		return ref[:number] + "&#8203;" + ref[number:]
+		last := len(ref) - 1
+		return ref[:last] + "&#8203;" + ref[last:]
 	})
 }
 
