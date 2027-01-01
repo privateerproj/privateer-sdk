@@ -2,6 +2,7 @@ package config
 
 import (
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -102,10 +103,58 @@ func nameWords(key string) []string {
 // parameters that are credentials or signatures. Anything that is not a URL
 // with such a part is returned as it is.
 func redactURL(value string) string {
-	if !strings.Contains(value, "://") {
-		return value
+	out, _ := redactURLsIn(value, 0)
+	return out
+}
+
+const maxRedactDepth = 3
+
+var urlStart = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*://`)
+
+func redactURLsIn(s string, depth int) (string, bool) {
+	if !strings.Contains(s, "://") {
+		return s, false
 	}
-	parsed, err := url.Parse(strings.TrimSpace(value))
+	if depth >= maxRedactDepth {
+		return redacted, true
+	}
+	if strings.Count(s, "://") < 2 {
+		r := redactOneURL(s, depth)
+		return r, r != s
+	}
+	locs := urlStart.FindAllStringIndex(s, -1)
+	var b strings.Builder
+	changed := false
+	prev := 0
+	for i, loc := range locs {
+		start := loc[0]
+		end := len(s)
+		if i+1 < len(locs) {
+			end = locs[i+1][0]
+		}
+		if j := strings.IndexFunc(s[start:end], func(r rune) bool { return unicode.IsSpace(r) || r == ',' }); j >= 0 {
+			end = start + j
+		}
+		b.WriteString(s[prev:start])
+		tok := s[start:end]
+		if r := redactOneURL(tok, depth); r != tok {
+			changed = true
+			b.WriteString(r)
+		} else {
+			b.WriteString(tok)
+		}
+		prev = end
+	}
+	b.WriteString(s[prev:])
+	if !changed {
+		return s, false
+	}
+	return b.String(), true
+}
+
+func redactOneURL(value string, depth int) string {
+	base, frag, hasFrag := strings.Cut(value, "#")
+	parsed, err := url.Parse(strings.TrimSpace(base))
 	if err != nil {
 		// It cannot be taken apart, so it is only safe to log if it has no
 		// place for user information or a query.
@@ -120,24 +169,40 @@ func redactURL(value string) string {
 		changed = true
 	}
 	if parsed.RawQuery != "" {
-		if raw, ok := redactParams(parsed.RawQuery); ok {
+		if raw, ok := redactParams(parsed.RawQuery, depth); ok {
 			parsed.RawQuery = raw
 			changed = true
 		}
 	}
-	if parsed.Fragment != "" {
-		if raw, ok := redactParams(parsed.Fragment); ok {
-			parsed.Fragment, parsed.RawFragment = raw, ""
+	redactedBase := parsed.String()
+	if hasFrag && frag != "" {
+		if raw, ok := redactFragment(frag, depth); ok {
+			frag = raw
 			changed = true
 		}
 	}
 	if !changed {
 		return value
 	}
-	return parsed.String()
+	if hasFrag {
+		return redactedBase + "#" + frag
+	}
+	return redactedBase
 }
 
-func redactParams(raw string) (string, bool) {
+func redactFragment(frag string, depth int) (string, bool) {
+	prefix, query := "", frag
+	if i := strings.LastIndex(frag, "?"); i >= 0 {
+		prefix, query = frag[:i+1], frag[i+1:]
+	}
+	raw, ok := redactParams(query, depth)
+	if !ok {
+		return frag, false
+	}
+	return prefix + raw, true
+}
+
+func redactParams(raw string, depth int) (string, bool) {
 	params, err := url.ParseQuery(raw)
 	if err != nil {
 		return redacted, true
@@ -145,15 +210,12 @@ func redactParams(raw string) (string, bool) {
 	changed := false
 	for name, vals := range params {
 		for i, v := range vals {
-			switch {
-			case isSensitiveURLParam(name):
+			if isSensitiveURLParam(name) {
 				vals[i] = redacted
 				changed = true
-			case strings.Contains(v, "://"):
-				if r := redactURL(v); r != v {
-					vals[i] = r
-					changed = true
-				}
+			} else if r, ok := redactNestedURL(v, depth); ok {
+				vals[i] = r
+				changed = true
 			}
 		}
 	}
@@ -163,14 +225,32 @@ func redactParams(raw string) (string, bool) {
 	return params.Encode(), true
 }
 
-// credentials in a URL, but ordinary as config var names
-var sensitiveURLParams = []string{"key", "code", "jwt", "session"}
+func redactNestedURL(v string, depth int) (string, bool) {
+	cur := v
+	for i := 0; i <= maxRedactDepth; i++ {
+		if strings.Contains(cur, "://") {
+			return redactURLsIn(cur, depth+1)
+		}
+		if !strings.Contains(strings.ToLower(cur), "%3a%2f%2f") {
+			return v, false
+		}
+		dec, err := url.QueryUnescape(cur)
+		if err != nil || dec == cur {
+			return v, false
+		}
+		cur = dec
+	}
+	return v, false
+}
+
+var sensitiveURLParams = []string{"key", "code", "jwt"}
 
 func isSensitiveURLParam(name string) bool {
 	if isSensitiveKey(name) || isSignatureParameter(name) {
 		return true
 	}
-	return slices.Contains(sensitiveURLParams, nameSeparators.Replace(strings.ToLower(name)))
+	n := nameSeparators.Replace(strings.ToLower(name))
+	return slices.Contains(sensitiveURLParams, n) || strings.HasSuffix(n, "session") || strings.HasSuffix(n, "sessionid")
 }
 
 // isSignatureParameter reports whether name is a query parameter that signs a
