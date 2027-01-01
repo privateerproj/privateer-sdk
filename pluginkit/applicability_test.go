@@ -352,7 +352,7 @@ func TestMobilize_ApplicabilityComesFromRequirements(t *testing.T) {
 // plannedSuites returns the suites Mobilize would plan, as it passes them to
 // checkApplicability.
 func plannedSuites(o *EvaluationOrchestrator) []*EvaluationSuite {
-	planned, _ := o.planSuites()
+	planned, _, _ := o.planSuites()
 	return planned
 }
 
