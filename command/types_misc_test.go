@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/go-hclog"
+	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 )
@@ -34,15 +36,87 @@ func TestPluginErrors_Error(t *testing.T) {
 }
 
 // The hint says how to repair an entry: a hub install by installing the same
-// version again, a local one by installing the binary it came from.
+// version again (preserving non-default --binaries-path and --hub-url flags),
+// a local one by installing the binary it came from.
 func TestReinstallHint(t *testing.T) {
+	t.Cleanup(viper.Reset)
+	viper.Reset()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("PVTR_BINARIES_PATH", "")
+	t.Setenv("PVTR_HUB_URL", "")
+
 	hub := &manifest.Plugin{Name: "ossf/scanner", Version: "1.4.0", Coordinate: "ossf/scanner"}
 	if got := reinstallHint(hub); got != "reinstall it with `pvtr install ossf/scanner@1.4.0`" {
-		t.Errorf("hint for a hub install = %q", got)
+		t.Errorf("hint for default hub install = %q", got)
 	}
 	local := &manifest.Plugin{Name: "local/scanner", Version: "local"}
 	if got := reinstallHint(local); got != "reinstall it from its original local binary" {
-		t.Errorf("hint for a local install = %q", got)
+		t.Errorf("hint for local install = %q", got)
+	}
+	if got := reinstallHint(nil); got != "reinstall it from its original local binary" {
+		t.Errorf("hint for nil entry = %q", got)
+	}
+	noVer := &manifest.Plugin{Name: "ossf/scanner", Coordinate: "ossf/scanner"}
+	if got := reinstallHint(noVer); got != "reinstall it with `pvtr install ossf/scanner`" {
+		t.Errorf("hint with empty version = %q", got)
+	}
+
+	// Custom path without spaces stays unquoted; trailing slash on hub-url is trimmed.
+	customSimple := filepath.Join(t.TempDir(), "plugins")
+	viper.Set("binaries-path", customSimple)
+	viper.Set("hub-url", "https://mirror.example.invalid/")
+	wantSimple := "reinstall it with `pvtr install ossf/scanner@1.4.0 --binaries-path " + customSimple + " --hub-url https://mirror.example.invalid`"
+	if got := reinstallHint(hub); got != wantSimple {
+		t.Errorf("hint with simple custom flags = %q, want %q", got, wantSimple)
+	}
+
+	// Custom path with spaces is single-quoted for POSIX shells.
+	customSpaces := filepath.Join(t.TempDir(), "my plugins")
+	viper.Set("binaries-path", customSpaces)
+	viper.Set("hub-url", "https://mirror.example.invalid")
+	wantSpaces := "reinstall it with `pvtr install ossf/scanner --binaries-path " + shellQuote(customSpaces) + " --hub-url https://mirror.example.invalid`"
+	if got := reinstallHint(noVer); got != wantSpaces {
+		t.Errorf("hint with quoted path and empty version = %q, want %q", got, wantSpaces)
+	}
+
+	// --config pointing at the default binaries-path keeps --binaries-path because plain pvtr install ignores --config.
+	viper.Reset()
+	viper.Set("config", "/tmp/custom-config.yml")
+	defPath := filepath.Join(home, ".privateer", "bin")
+	wantConfig := "reinstall it with `pvtr install ossf/scanner@1.4.0 --binaries-path " + shellQuote(defPath) + "`"
+	if got := reinstallHint(hub); got != wantConfig {
+		t.Errorf("hint with --config = %q, want %q", got, wantConfig)
+	}
+
+	// Default path with custom hub keeps --hub-url and omits --binaries-path.
+	viper.Reset()
+	viper.Set("hub-url", "https://mirror.example.invalid")
+	wantHubOnly := "reinstall it with `pvtr install ossf/scanner@1.4.0 --hub-url https://mirror.example.invalid`"
+	if got := reinstallHint(hub); got != wantHubOnly {
+		t.Errorf("hint with custom hub only = %q, want %q", got, wantHubOnly)
+	}
+
+	// Credentials and control characters are never echoed verbatim.
+	viper.Reset()
+	viper.Set("binaries-path", filepath.Join(t.TempDir(), "bad\x1b[2J\npath"))
+	viper.Set("hub-url", "https://user:secret@mirror.example.invalid")
+	gotSanitized := reinstallHint(&manifest.Plugin{
+		Coordinate: "ossf/scanner\x1b[31m",
+		Version:    "1.4.0\n",
+	})
+	if strings.Contains(gotSanitized, "secret") {
+		t.Errorf("reinstallHint leaked hub credentials: %q", gotSanitized)
+	}
+	if strings.ContainsAny(gotSanitized, "\x1b\n") {
+		t.Errorf("reinstallHint leaked control characters: %q", gotSanitized)
+	}
+	if !strings.Contains(gotSanitized, "pvtr install ossf/scanner[31m@1.4.0") {
+		t.Errorf("hint did not keep printable coordinate/version: %q", gotSanitized)
+	}
+	if !strings.Contains(gotSanitized, "--hub-url <your hub URL>") {
+		t.Errorf("hint did not redact hub credentials: %q", gotSanitized)
 	}
 }
 
