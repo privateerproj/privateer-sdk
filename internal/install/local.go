@@ -157,7 +157,7 @@ func readBounded(r io.Reader, sizeHint, limit int64) ([]byte, error) {
 	var buf bytes.Buffer
 	if sizeHint > 0 {
 		grow := min(sizeHint, limit)
-		buf.Grow(int(grow) + 1)
+		buf.Grow(int(grow) + bytes.MinRead)
 	}
 	if _, err := buf.ReadFrom(io.LimitReader(r, limit+1)); err != nil {
 		return nil, err
