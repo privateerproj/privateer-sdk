@@ -2,9 +2,11 @@ package pluginkit
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/gemaraproj/go-gemara"
 )
@@ -19,10 +21,27 @@ func markdownProblem(r gemara.Result) bool {
 	return r == gemara.Failed || r == gemara.Unknown || r == gemara.NeedsReview
 }
 
-// markdownRow is one requirement's assessment, with the control it belongs to.
+// markdownLimit is the most bytes a summary takes, just under the 1 MiB that
+// GitHub allows for one step's job summary.
+const markdownLimit = 1_000_000
+
+// markdownRow is one requirement's assessment.
 type markdownRow struct {
-	control string
-	log     *gemara.AssessmentLog
+	result gemara.Result
+	text   string // the table row, rendered
+	left   bool   // left out to keep the summary within its limit
+}
+
+// markdownSection is one catalog's requirements: those that fail the run,
+// worst first, and the others, in catalog order.
+type markdownSection struct {
+	suite            *EvaluationSuite
+	problems, others []*markdownRow
+}
+
+// rows is every requirement of the catalog.
+func (s markdownSection) rows() []*markdownRow {
+	return slices.Concat(s.problems, s.others)
 }
 
 // marshalMarkdown renders the results as GitHub flavored Markdown, short
@@ -37,8 +56,49 @@ type markdownRow struct {
 //   - the other requirements in a collapsed <details> block.
 //
 // Text from the plugin and the catalog is escaped, so a message cannot break
-// a table or add markup.
+// a table, add markup or mention anyone. A summary that would be larger than
+// markdownLimit leaves out requirements and ends with a note that counts them.
 func (v *EvaluationOrchestrator) marshalMarkdown() []byte {
+	return v.marshalMarkdownWithin(markdownLimit)
+}
+
+// marshalMarkdownWithin renders the summary in at most limit bytes. If not
+// every requirement fits, it keeps the worst results first, across all
+// catalogs, and leaves out each row there is no room for. The summary table
+// and the headings are always written.
+func (v *EvaluationOrchestrator) marshalMarkdownWithin(limit int) []byte {
+	sections := make([]markdownSection, 0, len(v.Evaluation_Suites))
+	for _, suite := range v.Evaluation_Suites {
+		sections = append(sections, newMarkdownSection(suite))
+	}
+	doc := v.renderMarkdown(sections)
+	if len(doc) <= limit {
+		return doc
+	}
+
+	for _, section := range sections {
+		for _, row := range section.rows() {
+			row.left = true
+		}
+	}
+	// The note is longest with every row left out, so this is the most the
+	// document takes besides its rows.
+	room := limit - len(v.renderMarkdown(sections))
+	for _, result := range markdownResults {
+		for _, section := range sections {
+			for _, row := range section.rows() {
+				if row.result == result && len(row.text) <= room {
+					row.left = false
+					room -= len(row.text)
+				}
+			}
+		}
+	}
+	return v.renderMarkdown(sections)
+}
+
+// renderMarkdown renders the sections without the rows that are left out.
+func (v *EvaluationOrchestrator) renderMarkdown(sections []markdownSection) []byte {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Results for %s\n\n", markdownText(v.ServiceName))
 	plugin := v.PluginName
@@ -57,7 +117,7 @@ func (v *EvaluationOrchestrator) marshalMarkdown() []byte {
 		fmt.Fprintf(&b, "- Date: %s\n", markdownText(date))
 	}
 
-	if len(v.Evaluation_Suites) == 0 {
+	if len(sections) == 0 {
 		b.WriteString("\nNo catalogs were evaluated.\n")
 		return []byte(b.String())
 	}
@@ -69,79 +129,121 @@ func (v *EvaluationOrchestrator) marshalMarkdown() []byte {
 		align = append(align, "---:")
 	}
 	b.WriteString("\n")
-	writeMarkdownRow(&b, header...)
-	writeMarkdownRow(&b, align...)
-	for _, suite := range v.Evaluation_Suites {
-		rows := markdownRows(suite)
-		cells := []string{markdownCell(suite.CatalogId), suite.Result.String(), strconv.Itoa(len(rows))}
+	b.WriteString(markdownTableRow(header...))
+	b.WriteString(markdownTableRow(align...))
+	left, leftProblems := 0, 0
+	for _, section := range sections {
+		rows := section.rows()
+		cells := []string{markdownCell(section.suite.CatalogId), section.suite.Result.String(), strconv.Itoa(len(rows))}
 		for _, r := range markdownResults {
 			n := 0
 			for _, row := range rows {
-				if row.log.Result == r {
+				if row.result == r {
 					n++
 				}
 			}
 			cells = append(cells, strconv.Itoa(n))
 		}
-		writeMarkdownRow(&b, cells...)
+		b.WriteString(markdownTableRow(cells...))
+		for _, row := range rows {
+			if row.left {
+				left++
+				if markdownProblem(row.result) {
+					leftProblems++
+				}
+			}
+		}
 	}
 
-	for _, suite := range v.Evaluation_Suites {
-		writeMarkdownSuite(&b, suite)
+	for _, section := range sections {
+		writeMarkdownSection(&b, section)
+	}
+	if left > 0 {
+		fmt.Fprintf(&b, "\n> **Note:** requirements left out to keep this summary within GitHub's 1 MiB limit: %d, of which %d need attention. This file is only a summary; run with output `yaml` or `json` to write a file with every result.\n", left, leftProblems)
 	}
 	return []byte(b.String())
 }
 
-// writeMarkdownSuite writes one catalog's section.
-func writeMarkdownSuite(b *strings.Builder, suite *EvaluationSuite) {
+// newMarkdownSection sorts and renders a catalog's requirements, skipping nil
+// entries. A control is named by its id, or by its name when it has none.
+func newMarkdownSection(suite *EvaluationSuite) markdownSection {
+	section := markdownSection{suite: suite}
+	texts := requirementTexts(suite.catalog)
+	for _, eval := range suite.EvaluationLog.Evaluations {
+		if eval == nil {
+			continue
+		}
+		control := eval.Control.EntryId
+		if control == "" {
+			control = eval.Name
+		}
+		for _, log := range eval.AssessmentLogs {
+			if log == nil {
+				continue
+			}
+			requirement := markdownCell(log.Requirement.EntryId)
+			if !markdownProblem(log.Result) {
+				section.others = append(section.others, &markdownRow{result: log.Result,
+					text: markdownTableRow(log.Result.String(), markdownCell(control), requirement, markdownCell(log.Message))})
+				continue
+			}
+			// The requirement's text goes under its id, so a reader sees what
+			// was asked without opening the catalog.
+			if text := markdownCell(texts[requirementKey{eval.Control.EntryId, log.Requirement.EntryId}]); text != "" {
+				requirement += "<br>" + text
+			}
+			section.problems = append(section.problems, &markdownRow{result: log.Result,
+				text: markdownTableRow(log.Result.String(), markdownCell(control), requirement, markdownCell(log.Message), markdownCell(log.Recommendation))})
+		}
+	}
+	// Worst first; a stable sort keeps the catalog's order within a result.
+	rank := func(r gemara.Result) int { return slices.Index(markdownResults, r) }
+	slices.SortStableFunc(section.problems, func(x, y *markdownRow) int { return rank(x.result) - rank(y.result) })
+	return section
+}
+
+// writeMarkdownSection writes one catalog's section. Its headings count every
+// requirement, including those left out of the tables.
+func writeMarkdownSection(b *strings.Builder, section markdownSection) {
+	suite := section.suite
 	fmt.Fprintf(b, "\n## %s: %s\n", markdownText(suite.CatalogId), suite.Result)
 	if suite.CorruptedState {
 		b.WriteString("\n> **Warning:** an invasive change failed to apply or revert, and the target may be in a bad state.\n")
 	}
 
-	var problems, others []markdownRow
-	for _, row := range markdownRows(suite) {
-		if markdownProblem(row.log.Result) {
-			problems = append(problems, row)
-		} else {
-			others = append(others, row)
-		}
-	}
-	// Worst first; a stable sort keeps the catalog's order within a result.
-	rank := func(r gemara.Result) int { return slices.Index(markdownResults, r) }
-	slices.SortStableFunc(problems, func(x, y markdownRow) int { return rank(x.log.Result) - rank(y.log.Result) })
-
-	texts := requirementTexts(suite.catalog)
-	if len(problems) == 0 {
+	switch {
+	case len(section.problems) > 0:
+		fmt.Fprintf(b, "\n### Needs attention (%d)\n\n", len(section.problems))
+		b.WriteString(markdownTableRow("Result", "Control", "Requirement", "Message", "Recommendation"))
+		b.WriteString(markdownTableRow("---", "---", "---", "---", "---"))
+		writeMarkdownRows(b, section.problems)
+	case markdownProblem(suite.Result):
+		// The catalog fails the run, but no requirement shows why: it could not
+		// run, or was interrupted.
+		b.WriteString("\n**This catalog did not finish evaluating.** See the plugin's log for the cause.\n")
+	default:
 		b.WriteString("\nNo requirement failed or needs review.\n")
-	} else {
-		fmt.Fprintf(b, "\n### Needs attention (%d)\n\n", len(problems))
-		writeMarkdownRow(b, "Result", "Control", "Requirement", "Message", "Recommendation")
-		writeMarkdownRow(b, "---", "---", "---", "---", "---")
-		for _, row := range problems {
-			// The requirement's text goes under its id, so a reader sees what
-			// was asked without opening the catalog.
-			requirement := markdownCell(row.log.Requirement.EntryId)
-			if text := markdownCell(texts[row.log.Requirement.EntryId]); text != "" {
-				requirement += "<br>" + text
-			}
-			writeMarkdownRow(b, row.log.Result.String(), markdownCell(row.control), requirement,
-				markdownCell(row.log.Message), markdownCell(row.log.Recommendation))
-		}
 	}
 
-	if len(others) == 0 {
+	if len(section.others) == 0 {
 		return
 	}
 	// The blank lines around the table let GitHub render Markdown inside the
 	// HTML block.
-	fmt.Fprintf(b, "\n<details>\n<summary>Other requirements (%d)</summary>\n\n", len(others))
-	writeMarkdownRow(b, "Result", "Control", "Requirement", "Message")
-	writeMarkdownRow(b, "---", "---", "---", "---")
-	for _, row := range others {
-		writeMarkdownRow(b, row.log.Result.String(), markdownCell(row.control), markdownCell(row.log.Requirement.EntryId), markdownCell(row.log.Message))
-	}
+	fmt.Fprintf(b, "\n<details>\n<summary>Other requirements (%d)</summary>\n\n", len(section.others))
+	b.WriteString(markdownTableRow("Result", "Control", "Requirement", "Message"))
+	b.WriteString(markdownTableRow("---", "---", "---", "---"))
+	writeMarkdownRows(b, section.others)
 	b.WriteString("\n</details>\n")
+}
+
+// writeMarkdownRows writes the rows that are not left out.
+func writeMarkdownRows(b *strings.Builder, rows []*markdownRow) {
+	for _, row := range rows {
+		if !row.left {
+			b.WriteString(row.text)
+		}
+	}
 }
 
 // markdownDate is when the run evaluated its first catalog, from that
@@ -155,25 +257,31 @@ func markdownDate(suites []*EvaluationSuite) string {
 	return ""
 }
 
-// requirementTexts maps each requirement id in catalog to its text. The
-// catalog is the suite's, with imports resolved; it is nil for a suite that
-// never ran.
-func requirementTexts(catalog *gemara.ControlCatalog) map[string]string {
-	texts := map[string]string{}
+// requirementKey names a requirement within a catalog. Two controls can use
+// the same requirement id, so the id alone is not enough.
+type requirementKey struct {
+	control, requirement string
+}
+
+// requirementTexts maps each requirement in catalog to its text. The catalog
+// is the suite's, with imports resolved; it is nil for a suite that never ran.
+func requirementTexts(catalog *gemara.ControlCatalog) map[requirementKey]string {
+	texts := map[requirementKey]string{}
 	if catalog == nil {
 		return texts
 	}
 	for _, control := range catalog.Controls {
 		for _, req := range control.AssessmentRequirements {
-			texts[req.Id] = req.Text
+			texts[requirementKey{control.Id, req.Id}] = req.Text
 		}
 	}
 	return texts
 }
 
-// writeMarkdownRow writes one table row of cells that are already escaped.
+// markdownTableRow renders one table row of cells that are already escaped.
 // An empty cell is written as "| |", not "|  |".
-func writeMarkdownRow(b *strings.Builder, cells ...string) {
+func markdownTableRow(cells ...string) string {
+	var b strings.Builder
 	b.WriteString("|")
 	for _, cell := range cells {
 		if cell != "" {
@@ -182,27 +290,7 @@ func writeMarkdownRow(b *strings.Builder, cells ...string) {
 		b.WriteString(" |")
 	}
 	b.WriteString("\n")
-}
-
-// markdownRows lists a suite's assessments in catalog order, skipping nil
-// entries. A control is named by its id, or by its name when it has none.
-func markdownRows(suite *EvaluationSuite) []markdownRow {
-	var rows []markdownRow
-	for _, eval := range suite.EvaluationLog.Evaluations {
-		if eval == nil {
-			continue
-		}
-		control := eval.Control.EntryId
-		if control == "" {
-			control = eval.Name
-		}
-		for _, log := range eval.AssessmentLogs {
-			if log != nil {
-				rows = append(rows, markdownRow{control: control, log: log})
-			}
-		}
-	}
-	return rows
+	return b.String()
 }
 
 // markdownEscaper escapes text so it renders as written. Every place the
@@ -218,9 +306,28 @@ var markdownEscaper = strings.NewReplacer(
 	"|", `\|`, "~", `\~`, "$", `\$`,
 )
 
+// markdownReference matches what GitHub turns into a mention or a link to an
+// issue: an @ that no letter, digit or underscore comes before, and the # or -
+// before a number, as in owner/repo#1 and GH-1.
+var markdownReference = regexp.MustCompile(`\B@|#[0-9]|(?i:\bGH-[0-9])`)
+
+// markdownEscape escapes s and breaks up mentions and issue references, which
+// would notify people or link to the issue from a pull request comment. GitHub
+// looks for them after it decodes entities and backslashes, so escaping the @
+// or # is not enough. A zero-width space after it is.
+func markdownEscape(s string) string {
+	return markdownReference.ReplaceAllStringFunc(markdownEscaper.Replace(s), func(ref string) string {
+		if ref == "@" {
+			return ref + "&#8203;"
+		}
+		number := len(ref) - 1
+		return ref[:number] + "&#8203;" + ref[number:]
+	})
+}
+
 // markdownText escapes s for a line of Markdown. Line breaks become spaces.
 func markdownText(s string) string {
-	return markdownEscaper.Replace(strings.Join(markdownLines(s), " "))
+	return markdownEscape(strings.Join(markdownLines(s), " "))
 }
 
 // markdownCell escapes s for a table cell. A cell must stay on one line, so
@@ -228,17 +335,25 @@ func markdownText(s string) string {
 func markdownCell(s string) string {
 	lines := markdownLines(s)
 	for i, line := range lines {
-		lines[i] = markdownEscaper.Replace(line)
+		lines[i] = markdownEscape(line)
 	}
 	return strings.Join(lines, "<br>")
 }
 
 // markdownLines splits s into lines, trimming each and dropping the blank
-// ones, which would end a table row or a paragraph.
+// ones, which would end a table row or a paragraph. It also drops control and
+// format characters other than tabs, such as bidirectional overrides and
+// zero-width spaces, which can make text show as something else.
 func markdownLines(s string) []string {
 	var lines []string
 	for _, line := range strings.FieldsFunc(s, func(r rune) bool { return r == '\n' || r == '\r' }) {
-		if line = strings.TrimSpace(line); line != "" {
+		line = strings.TrimSpace(strings.Map(func(r rune) rune {
+			if r != '\t' && unicode.In(r, unicode.Cc, unicode.Cf) {
+				return -1
+			}
+			return r
+		}, line))
+		if line != "" {
 			lines = append(lines, line)
 		}
 	}

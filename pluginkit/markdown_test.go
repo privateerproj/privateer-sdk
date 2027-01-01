@@ -2,12 +2,15 @@ package pluginkit
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/gemaraproj/go-gemara"
 
@@ -111,7 +114,7 @@ func mdUnescape(s string) string {
 		}
 		b.WriteByte(s[i])
 	}
-	return strings.NewReplacer("<br>", "\n", "&lt;", "<", "&gt;", ">", "&amp;", "&").Replace(b.String())
+	return strings.NewReplacer("&#8203;", "", "<br>", "\n", "&lt;", "<", "&gt;", ">", "&amp;", "&").Replace(b.String())
 }
 
 // mdNormalize is s as a cell shows it: trimmed lines, blank ones dropped.
@@ -135,6 +138,14 @@ func TestMarkdownCell(t *testing.T) {
 		"one\n   \t \ntwo":                 "one<br>two",
 		"":                                 "",
 		"# not a heading - or a list. +=!": "# not a heading - or a list. +=!",
+		// Mentions and issue references get a zero-width space.
+		"@user and (@org/team), @@user":       "@&#8203;user and (@&#8203;org/team), @&#8203;@&#8203;user",
+		"*@user -@user é@user":                "\\*@&#8203;user -@&#8203;user é@&#8203;user",
+		"owner/repo#12, #3, GH-4 and gh-5":    "owner/repo#&#8203;12, #&#8203;3, GH-&#8203;4 and gh-&#8203;5",
+		"a@example.com pkg@v1.2.3 C# #a HGH-": "a@example.com pkg@v1.2.3 C# #a HGH-",
+		// Control and format characters are dropped, tabs are kept.
+		"abc\u202edef\u200b\ufeff\x1b[31m\x00\tg": "abcdef\\[31m\tg",
+		"@\u200buser \x07\n\u200b\n ok":           "@&#8203;user<br>ok",
 	} {
 		if got := markdownCell(in); got != want {
 			t.Errorf("markdownCell(%q) = %q, want %q", in, got, want)
@@ -160,7 +171,7 @@ func TestMarkdownCell_RoundTrips(t *testing.T) {
 // FuzzMarkdownCell checks that any text stays in one cell of one row, adds
 // no HTML, and reads back as written.
 func FuzzMarkdownCell(f *testing.F) {
-	for _, seed := range []string{"", "a|b", `\|`, "x\ny", "<br>", "&amp;", "`|`", "\\", "| | |", "\r\n\r\n"} {
+	for _, seed := range []string{"", "a|b", `\|`, "x\ny", "<br>", "&amp;", "`|`", "\\", "| | |", "\r\n\r\n", "@user", "@@a", "o/r#1", "GH-1", "&#8203;", "a\u202eb"} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
@@ -174,6 +185,14 @@ func FuzzMarkdownCell(f *testing.F) {
 		row := "| x | " + cell + " | y |"
 		if cells := splitRow(row); len(cells) != 3 || cells[0] != "x" || cells[2] != "y" {
 			t.Fatalf("text %q splits the row into %q", s, cells)
+		}
+		if i := strings.IndexFunc(cell, func(r rune) bool { return r != '\t' && unicode.In(r, unicode.Cc, unicode.Cf) }); i >= 0 {
+			t.Fatalf("cell %q keeps an invisible character at %d", cell, i)
+		}
+		// What GitHub sees once it has decoded the cell.
+		shown := mdUnescape(strings.ReplaceAll(cell, "&#8203;", "\u200b"))
+		if ref := regexp.MustCompile(`(^|[^0-9A-Za-z_])@[0-9A-Za-z]|#[0-9]|(?i)\bgh-[0-9]`).FindString(shown); ref != "" {
+			t.Fatalf("cell %q shows the reference %q", cell, ref)
 		}
 		if got := mdUnescape(cell); got != mdNormalize(s) {
 			t.Fatalf("%q reads back as %q, want %q", s, got, mdNormalize(s))
@@ -393,6 +412,132 @@ func TestMarshalMarkdown_AgreesWithExitCode(t *testing.T) {
 	}
 }
 
+// A catalog whose Evaluate fails has no requirement results, but it fails the
+// run, so the summary must not say that nothing failed.
+func TestMarshalMarkdown_SuiteThatCannotRun(t *testing.T) {
+	cfg := setBasicConfig()
+	cfg.Write = false
+	cfg.Policy.ControlCatalogs = []string{"cat"}
+	// No steps: Evaluate fails before it assesses anything.
+	o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg, possibleSuites: []*EvaluationSuite{
+		{CatalogId: "cat", catalog: getTestCatalogWithID("cat"), config: cfg},
+	}}
+	err := o.Mobilize()
+	if err != nil {
+		t.Fatalf("Mobilize: %v", err)
+	}
+	if code := ExitCodeFor(o, err); code != shared.TestFail {
+		t.Fatalf("exit code = %d, want TestFail", code)
+	}
+	doc := string(o.marshalMarkdown())
+	if !strings.Contains(doc, "\n## cat: Unknown\n\n**This catalog did not finish evaluating.** See the plugin's log for the cause.\n") ||
+		strings.Contains(doc, "No requirement failed") {
+		t.Errorf("a catalog that could not run:\n%s", doc)
+	}
+}
+
+// Only a catalog that fails the run with no failing requirement of its own is
+// reported as not finished.
+func TestMarshalMarkdown_UnfinishedCatalog(t *testing.T) {
+	for _, tc := range []struct {
+		suite, requirement gemara.Result
+		want               string
+	}{
+		{gemara.Unknown, gemara.Passed, "did not finish"},
+		{gemara.Unknown, gemara.Unknown, "Needs attention (1)"},
+		{gemara.Failed, gemara.Failed, "Needs attention (1)"},
+		{gemara.Passed, gemara.Passed, "No requirement failed"},
+		{gemara.NotApplicable, gemara.NotApplicable, "No requirement failed"},
+	} {
+		o := mdFixture(map[string][]mdReq{"cat": {{"C01", "R1", tc.requirement, ""}}}, "cat")
+		o.Evaluation_Suites[0].Result = tc.suite
+		doc := string(o.marshalMarkdown())
+		for _, text := range []string{"did not finish", "Needs attention (1)", "No requirement failed"} {
+			if strings.Contains(doc, text) != (text == tc.want) {
+				t.Errorf("catalog %v with a %v requirement: want only %q:\n%s", tc.suite, tc.requirement, tc.want, doc)
+			}
+		}
+	}
+}
+
+// A summary over the limit keeps the worst results of every catalog, leaves
+// out the rest and says how many.
+func TestMarshalMarkdown_Limit(t *testing.T) {
+	if markdownLimit >= 1<<20 {
+		t.Errorf("markdownLimit = %d, want less than GitHub's 1 MiB", markdownLimit)
+	}
+	reqs := func(prefix string) []mdReq {
+		var reqs []mdReq
+		for i := range 40 {
+			for _, r := range mdResults {
+				// Rows of one length, so none fits where a worse one did not.
+				// The rows of problems have one more cell, which is empty.
+				id := fmt.Sprintf("%s-%s-%02d", prefix, strings.ReplaceAll(r.String(), " ", ""), i)
+				pad := 82 - len(id) - len(r.String())
+				if markdownProblem(r) {
+					pad -= len(" |")
+				}
+				reqs = append(reqs, mdReq{"C01", id, r, strings.Repeat("m", pad)})
+			}
+		}
+		return reqs
+	}
+	o := mdFixture(map[string][]mdReq{"a": reqs("a"), "b": reqs("b")}, "a", "b")
+	full := string(o.marshalMarkdown())
+	if strings.Contains(full, "**Note:**") || strings.Count(full, "| C01 |") != 480 {
+		t.Fatalf("a summary within the limit leaves rows out:\n%s", full)
+	}
+	if got := string(o.marshalMarkdownWithin(len(full))); got != full {
+		t.Error("a summary of exactly the limit is cut")
+	}
+
+	note := regexp.MustCompile(`\n> \*\*Note:\*\* requirements left out .*: (\d+), of which (\d+) need attention\. [^\n]+\n$`)
+	for limit := len(full) - 1; limit > 2000; limit -= 997 {
+		doc := string(o.marshalMarkdownWithin(limit))
+		if len(doc) > limit {
+			t.Fatalf("limit %d gave %d bytes", limit, len(doc))
+		}
+		kept := map[string]int{}
+		for _, table := range mdTables(t, doc)[1:] {
+			for _, row := range table[2:] {
+				kept[row[0]]++
+			}
+		}
+		// A result is only shown when every worse one is, in both catalogs.
+		total, cut := 0, false
+		for _, r := range markdownResults {
+			if n := kept[r.String()]; cut && n > 0 {
+				t.Errorf("limit %d: %d %v rows are kept while worse ones are left out", limit, n, r)
+			}
+			cut = cut || kept[r.String()] < 80
+			total += kept[r.String()]
+		}
+		m := note.FindStringSubmatch(doc)
+		problems := kept["Failed"] + kept["Unknown"] + kept["Needs Review"]
+		if m == nil || m[1] != strconv.Itoa(480-total) || m[2] != strconv.Itoa(240-problems) {
+			t.Fatalf("limit %d: %d rows, %d of them problems, are kept, but the note says %q", limit, total, problems, m)
+		}
+		if !strings.Contains(doc, "| a | Failed | 240 | 40 | 40 | 40 | 40 | 40 | 40 |") || strings.Count(doc, "### Needs attention (120)") != 2 ||
+			strings.Count(doc, "<details>") != strings.Count(doc, "</details>") {
+			t.Fatalf("limit %d: the summary table, a heading or a closing tag is missing:\n%s", limit, doc)
+		}
+	}
+}
+
+// One requirement too long for the summary does not push out the others.
+func TestMarshalMarkdown_LimitSkipsOneLongRow(t *testing.T) {
+	o := mdFixture(map[string][]mdReq{"cat": {
+		{"C01", "R1", gemara.Failed, strings.Repeat("x", markdownLimit)},
+		{"C01", "R2", gemara.Failed, "short"},
+		{"C01", "R3", gemara.Passed, "fine"},
+	}}, "cat")
+	doc := string(o.marshalMarkdown())
+	if len(doc) > markdownLimit || strings.Contains(doc, "| R1 |") || !strings.Contains(doc, "| R2 |") || !strings.Contains(doc, "| R3 |") ||
+		!strings.Contains(doc, "limit: 1, of which 1 need attention") {
+		t.Errorf("document of %d bytes:\n%.2000s", len(doc), doc)
+	}
+}
+
 // The requirements listed under needs attention are the ones gemara's SARIF
 // converter reports as other than passing. Both are written through
 // WriteResults from the same results.
@@ -596,6 +741,18 @@ func TestMarshalMarkdown_RequirementText(t *testing.T) {
 	if got := requirementTexts(nil); len(got) != 0 {
 		t.Errorf("a nil catalog gave %v", got)
 	}
+
+	t.Run("controls that share a requirement id keep their own text", func(t *testing.T) {
+		o := mdFixture(map[string][]mdReq{"cat": {{"C01", "TR01", gemara.Failed, ""}, {"C02", "TR01", gemara.Failed, ""}}}, "cat")
+		o.Evaluation_Suites[0].catalog = &gemara.ControlCatalog{Controls: []gemara.Control{
+			{Id: "C01", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "TR01", Text: "first"}}},
+			{Id: "C02", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "TR01", Text: "second"}}},
+		}}
+		rows := mdTables(t, string(o.marshalMarkdown()))[1]
+		if rows[2][2] != "TR01<br>first" || rows[3][2] != "TR01<br>second" {
+			t.Errorf("requirement cells = %q and %q", rows[2][2], rows[3][2])
+		}
+	})
 }
 
 // The summary's counts are the SDK's own results: a run through Mobilize is
