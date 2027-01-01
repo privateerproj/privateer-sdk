@@ -105,17 +105,39 @@ func mdTables(t *testing.T, doc string) [][][]string {
 	return tables
 }
 
-// mdUnescape reverses markdownCell: it is what a reader sees.
+// mdUnescape reverses markdownCell: it is what a reader sees. An unescaped
+// angle bracket or square bracket can only belong to a line break or a link.
 func mdUnescape(s string) string {
-	var b strings.Builder
+	entities := strings.NewReplacer("&#8203;", "", "&lt;", "<", "&gt;", ">", "&amp;", "&", "&#124;", "|", "&#92;", `\`, "&#36;", "$")
+	var b, text strings.Builder
+	flush := func() { b.WriteString(entities.Replace(text.String())); text.Reset() }
 	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) {
+		switch {
+		case s[i] == '\\' && i+1 < len(s):
 			i++
+			text.WriteByte(s[i])
+		case strings.HasPrefix(s[i:], "<br>"):
+			flush()
+			b.WriteByte('\n')
+			i += len("<br>") - 1
+		case s[i] == '<': // <address>
+			flush()
+			end := i + strings.IndexByte(s[i:], '>')
+			b.WriteString(entities.Replace(s[i+1 : end]))
+			i = end
+		case s[i] == '[':
+		case strings.HasPrefix(s[i:], "](<"): // the target of a www. link
+			i += strings.Index(s[i:], ">)") + 1
+		default:
+			text.WriteByte(s[i])
 		}
-		b.WriteByte(s[i])
 	}
-	return strings.NewReplacer("&#8203;", "", "<br>", "\n", "&lt;", "<", "&gt;", ">", "&amp;", "&").Replace(b.String())
+	flush()
+	return b.String()
 }
+
+// mdLink matches the links markdownCell writes.
+var mdLink = regexp.MustCompile(`<(?i:https?)://[^<>]*>|\[[^<>]*?\]\(<http://www\.[^<>]*>\)`)
 
 // mdNormalize is s as a cell shows it: trimmed lines, blank ones dropped.
 func mdNormalize(s string) string {
@@ -129,7 +151,7 @@ func TestMarkdownCell(t *testing.T) {
 		"a | b":                            `a \| b`,
 		`back\slash`:                       `back\\slash`,
 		"*bold* _em_ `code` ~strike~":      "\\*bold\\* \\_em\\_ \\`code\\` \\~strike\\~",
-		"[link](http://x)":                 `\[link\](http://x)`,
+		"[link](http://x)":                 `\[link\](<http://x>)`,
 		"<script>alert(1)</script> & co":   "&lt;script&gt;alert(1)&lt;/script&gt; &amp; co",
 		"costs $5 and $6":                  `costs \$5 and \$6`,
 		"one\ntwo":                         "one<br>two",
@@ -143,6 +165,16 @@ func TestMarkdownCell(t *testing.T) {
 		"*@user -@user é@user":                "\\*@&#8203;user -@&#8203;user é@&#8203;user",
 		"owner/repo#12, #3, GH-4 and gh-5":    "owner/repo#&#8203;12, #&#8203;3, GH-&#8203;4 and gh-&#8203;5",
 		"a@example.com pkg@v1.2.3 C# #a HGH-": "a@example.com pkg@v1.2.3 C# #a HGH-",
+		// Web addresses are links that keep every character.
+		"see https://www.npmjs.com/package/@scope/name.":           "see <https://www.npmjs.com/package/@scope/name>.",
+		"(https://example.com/guide#3), @user":                     "(<https://example.com/guide#3>), @&#8203;user",
+		"HTTP://x.dev/a_b*c?d=1&e=2|f\\g$h":                        "<HTTP://x.dev/a_b*c?d=1&amp;e=2&#124;f&#92;g&#36;h>",
+		"https://x.dev/a_(b) https://x.dev/[c]] <https://x.dev/d>": `<https://x.dev/a_(b)> <https://x.dev/[c]>\] &lt;<https://x.dev/d>&gt;`,
+		"(https://x.dev/a_(b)) [https://x.dev/[c]]":                `(<https://x.dev/a_(b)>) \[<https://x.dev/[c]>\]`,
+		"www.x.dev/a_b/@c#1!":                                      `[www.x.dev/a\_b/@&#8203;c#&#8203;1](<http://www.x.dev/a_b/@c#1>)!`,
+		"www.x.dev/?to=https://y.dev":                              "[www.x.dev/?to=https://y.dev](<http://www.x.dev/?to=https://y.dev>)",
+		"www... and awww.x and https:// @user":                     "www... and awww.x and https:// @&#8203;user",
+		"https://x.dev/a\nhttps://x.dev/b":                         "<https://x.dev/a><br><https://x.dev/b>",
 		// Control and format characters are dropped, tabs are kept.
 		"abc\u202edef\u200b\ufeff\x1b[31m\x00\tg": "abcdef\\[31m\tg",
 		"@\u200buser \x07\n\u200b\n ok":           "@&#8203;user<br>ok",
@@ -150,6 +182,15 @@ func TestMarkdownCell(t *testing.T) {
 		if got := markdownCell(in); got != want {
 			t.Errorf("markdownCell(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// Dropping the brackets after an address takes time in line with its length. If
+// it did not, this would take minutes.
+func TestMarkdownCell_LongAddress(t *testing.T) {
+	brackets := strings.Repeat(")", 1_000_000)
+	if got := markdownCell("https://x.dev/a" + brackets); got != "<https://x.dev/a>"+brackets {
+		t.Errorf("got %d bytes starting with %.40q", len(got), got)
 	}
 }
 
@@ -171,7 +212,7 @@ func TestMarkdownCell_RoundTrips(t *testing.T) {
 // FuzzMarkdownCell checks that any text stays in one cell of one row, adds
 // no HTML, and reads back as written.
 func FuzzMarkdownCell(f *testing.F) {
-	for _, seed := range []string{"", "a|b", `\|`, "x\ny", "<br>", "&amp;", "`|`", "\\", "| | |", "\r\n\r\n", "@user", "@@a", "o/r#1", "GH-1", "&#8203;", "a\u202eb"} {
+	for _, seed := range []string{"", "a|b", `\|`, "x\ny", "<br>", "&amp;", "`|`", "\\", "| | |", "\r\n\r\n", "@user", "@@a", "https://x.dev/@a_b?c&d|e\\f", "www.x.dev/@a", "www..", "(https://a)", "o/r#1", "GH-1", "&#8203;", "a\u202eb"} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
@@ -179,7 +220,7 @@ func FuzzMarkdownCell(f *testing.F) {
 		if strings.ContainsAny(cell, "\r\n") {
 			t.Fatalf("cell %q spans lines", cell)
 		}
-		if strings.Contains(strings.ReplaceAll(cell, "<br>", ""), "<") {
+		if strings.Contains(mdLink.ReplaceAllString(strings.ReplaceAll(cell, "<br>", ""), ""), "<") {
 			t.Fatalf("cell %q holds raw HTML", cell)
 		}
 		row := "| x | " + cell + " | y |"
@@ -189,8 +230,8 @@ func FuzzMarkdownCell(f *testing.F) {
 		if i := strings.IndexFunc(cell, func(r rune) bool { return r != '\t' && unicode.In(r, unicode.Cc, unicode.Cf) }); i >= 0 {
 			t.Fatalf("cell %q keeps an invisible character at %d", cell, i)
 		}
-		// What GitHub sees once it has decoded the cell.
-		shown := mdUnescape(strings.ReplaceAll(cell, "&#8203;", "\u200b"))
+		// What GitHub sees outside links once it has decoded the cell.
+		shown := mdUnescape(strings.ReplaceAll(mdLink.ReplaceAllString(cell, " "), "&#8203;", "\u200b"))
 		if ref := regexp.MustCompile(`(^|[^0-9A-Za-z_])@[0-9A-Za-z]|#[0-9]|(?i)\bgh-[0-9]`).FindString(shown); ref != "" {
 			t.Fatalf("cell %q shows the reference %q", cell, ref)
 		}

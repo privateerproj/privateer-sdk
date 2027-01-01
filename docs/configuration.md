@@ -211,7 +211,7 @@ could not run, says that it did not finish evaluating.
 Text from the plugin and the catalog is escaped, so a message cannot break a
 table, add markup, mention a user or team, or link to an issue with `#1`.
 Invisible control and format characters are left out. A web address in a
-message is still shown as a link.
+message becomes a link to that address, unchanged.
 
 The summary stays just under 1 MiB, GitHub's limit for one step's job summary.
 When a run has more results than fit, the worst ones are kept and the last line

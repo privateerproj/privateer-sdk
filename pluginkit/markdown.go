@@ -311,11 +311,66 @@ var markdownEscaper = strings.NewReplacer(
 // before a number, as in owner/repo#1 and GH-1.
 var markdownReference = regexp.MustCompile(`\B@|#[0-9]|(?i:\bGH-[0-9])`)
 
-// markdownEscape escapes s and breaks up mentions and issue references, which
-// would notify people or link to the issue from a pull request comment. GitHub
-// looks for them after it decodes entities and backslashes, so escaping the @
-// or # is not enough. A zero-width space after it is.
+// markdownAddress matches what can be a web address, up to a space or an angle
+// bracket.
+var markdownAddress = regexp.MustCompile(`(?:(?i:https?://)|\bwww\.)[^\s\p{Z}<>]+`)
+
+// markdownAddressEscaper escapes an address inside <...>, where backslashes do
+// not escape, but entities do.
+var markdownAddressEscaper = strings.NewReplacer("&", "&amp;", "|", "&#124;", `\`, "&#92;", "$", "&#36;")
+
+// markdownEscape escapes s and links the web addresses in it. GitHub would also
+// link a bare address, but with the escapes as part of it. An explicit link
+// keeps the address as it is, and GitHub does not look for mentions or issue
+// references inside one.
 func markdownEscape(s string) string {
+	var b strings.Builder
+	for {
+		loc := markdownAddress.FindStringIndex(s)
+		if loc == nil {
+			b.WriteString(markdownEscapeText(s))
+			return b.String()
+		}
+		address := trimMarkdownAddress(s[loc[0]:loc[1]])
+		b.WriteString(markdownEscapeText(s[:loc[0]]))
+		switch {
+		case strings.Contains(address, "://") && !strings.HasPrefix(address, "www."):
+			fmt.Fprintf(&b, "<%s>", markdownAddressEscaper.Replace(address))
+		case strings.HasPrefix(address, "www."):
+			fmt.Fprintf(&b, "[%s](<http://%s>)", markdownEscapeText(address), markdownAddressEscaper.Replace(address))
+		default: // nothing but punctuation follows the www.
+			b.WriteString(markdownEscapeText(address))
+		}
+		s = s[loc[0]+len(address):]
+	}
+}
+
+// trimMarkdownAddress drops what ends the sentence around an address rather
+// than the address: punctuation, and a closing bracket that the address does
+// not open.
+func trimMarkdownAddress(address string) string {
+	// How many more closing brackets than opening ones there are.
+	round := strings.Count(address, ")") - strings.Count(address, "(")
+	square := strings.Count(address, "]") - strings.Count(address, "[")
+	return strings.TrimRightFunc(address, func(last rune) bool {
+		switch {
+		case last == ')' && round > 0:
+			round--
+		case last == ']' && square > 0:
+			square--
+		default:
+			return strings.ContainsRune(".,:;!?*_~'\"", last)
+		}
+		return true
+	})
+}
+
+// markdownEscapeText escapes text without web addresses and breaks up mentions
+// and issue references, which would notify people or link to the issue from a
+// pull request comment. GitHub looks for them after it decodes entities and
+// backslashes, so escaping the @ or # is not enough. A zero-width space after
+// it is.
+func markdownEscapeText(s string) string {
 	return markdownReference.ReplaceAllStringFunc(markdownEscaper.Replace(s), func(ref string) string {
 		if ref == "@" {
 			return ref + "&#8203;"
