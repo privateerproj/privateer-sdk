@@ -41,6 +41,8 @@ func TestRedactURL_NoLeak(t *testing.T) {
 		"https://a https://bot:s3cret@b",
 		"https://h/cb?next=https%253A%252F%252Fbot%253As3cret%2540b%252F",
 		"https://h/?a=https://h/?a=https://h/?a=https://bot:s3cret@b",
+		"https://h:bad/#token=s3cret",
+		"https://a https://b/#token=s3cret",
 	)
 	for _, in := range inputs {
 		if out := redactURL(in); strings.Contains(out, "s3cret") {

@@ -119,7 +119,7 @@ func redactURLValue(value string, depth int) string {
 	}
 	out, ok := redactOneURL(value, depth)
 	if !ok {
-		if strings.ContainsAny(value, "@?") {
+		if strings.ContainsAny(value, "@?#") {
 			return redacted
 		}
 		return value
