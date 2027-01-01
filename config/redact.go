@@ -103,65 +103,35 @@ func nameWords(key string) []string {
 // parameters that are credentials or signatures. Anything that is not a URL
 // with such a part is returned as it is.
 func redactURL(value string) string {
-	out, _ := redactURLsIn(value, 0)
-	return out
+	return redactURLValue(value, 0)
 }
 
 const maxRedactDepth = 3
 
-var urlStart = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*://`)
+var urlCreds = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/?#@\s]*(:[^/?#@\s]*)?@`)
 
-func redactURLsIn(s string, depth int) (string, bool) {
-	if !strings.Contains(s, "://") {
-		return s, false
+func redactURLValue(value string, depth int) string {
+	if !strings.Contains(value, "://") {
+		return value
 	}
 	if depth >= maxRedactDepth {
-		return redacted, true
+		return redacted
 	}
-	if strings.Count(s, "://") < 2 {
-		r := redactOneURL(s, depth)
-		return r, r != s
-	}
-	locs := urlStart.FindAllStringIndex(s, -1)
-	var b strings.Builder
-	changed := false
-	prev := 0
-	for i, loc := range locs {
-		start := loc[0]
-		end := len(s)
-		if i+1 < len(locs) {
-			end = locs[i+1][0]
-		}
-		if j := strings.IndexFunc(s[start:end], func(r rune) bool { return unicode.IsSpace(r) || r == ',' }); j >= 0 {
-			end = start + j
-		}
-		b.WriteString(s[prev:start])
-		tok := s[start:end]
-		if r := redactOneURL(tok, depth); r != tok {
-			changed = true
-			b.WriteString(r)
-		} else {
-			b.WriteString(tok)
-		}
-		prev = end
-	}
-	b.WriteString(s[prev:])
-	if !changed {
-		return s, false
-	}
-	return b.String(), true
-}
-
-func redactOneURL(value string, depth int) string {
-	base, frag, hasFrag := strings.Cut(value, "#")
-	parsed, err := url.Parse(strings.TrimSpace(base))
-	if err != nil {
-		// It cannot be taken apart, so it is only safe to log if it has no
-		// place for user information or a query.
-		if strings.ContainsAny(value, "@?#") {
+	out, ok := redactOneURL(value, depth)
+	if !ok {
+		if strings.ContainsAny(value, "@?") {
 			return redacted
 		}
 		return value
+	}
+	return urlCreds.ReplaceAllString(out, "${1}"+redacted+"@")
+}
+
+func redactOneURL(value string, depth int) (string, bool) {
+	base, frag, hasFrag := strings.Cut(value, "#")
+	parsed, err := url.Parse(strings.TrimSpace(base))
+	if err != nil {
+		return value, false
 	}
 	changed := false
 	if parsed.User != nil {
@@ -182,24 +152,27 @@ func redactOneURL(value string, depth int) string {
 		}
 	}
 	if !changed {
-		return value
+		return value, true
 	}
 	if hasFrag {
-		return redactedBase + "#" + frag
+		return redactedBase + "#" + frag, true
 	}
-	return redactedBase
+	return redactedBase, true
 }
 
 func redactFragment(frag string, depth int) (string, bool) {
-	prefix, query := "", frag
-	if i := strings.LastIndex(frag, "?"); i >= 0 {
-		prefix, query = frag[:i+1], frag[i+1:]
+	parts := strings.Split(frag, "?")
+	changed := false
+	for i, part := range parts {
+		if raw, ok := redactParams(part, depth); ok {
+			parts[i] = raw
+			changed = true
+		}
 	}
-	raw, ok := redactParams(query, depth)
-	if !ok {
+	if !changed {
 		return frag, false
 	}
-	return prefix + raw, true
+	return strings.Join(parts, "?"), true
 }
 
 func redactParams(raw string, depth int) (string, bool) {
@@ -229,7 +202,8 @@ func redactNestedURL(v string, depth int) (string, bool) {
 	cur := v
 	for i := 0; i <= maxRedactDepth; i++ {
 		if strings.Contains(cur, "://") {
-			return redactURLsIn(cur, depth+1)
+			r := redactURLValue(cur, depth+1)
+			return r, r != cur
 		}
 		if !strings.Contains(strings.ToLower(cur), "%3a%2f%2f") {
 			return v, false
