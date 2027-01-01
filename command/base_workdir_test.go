@@ -42,7 +42,7 @@ func setupWorkDir(t *testing.T, homeConfig, cwdConfig string) workDirFixture {
 		t.Setenv("HOME", f.home)
 	}
 	// viper ignores an empty variable, so these stand for "unset".
-	for _, name := range []string{"PVTR_CONFIG", "PVTR_HUB_URL", "PVTR_BINARIES_PATH", "PVTR_REQUIRE_SIGNED_PLUGINS", "PVTR_AUTOINSTALL"} {
+	for _, name := range []string{"PVTR_CONFIG", "PVTR_HUB_URL", "PVTR_BINARIES_PATH", "PVTR_REQUIRE_SIGNED_PLUGINS", "PVTR_AUTOINSTALL", "PVTR_AI_BASE_URL"} {
 		t.Setenv(name, "")
 	}
 

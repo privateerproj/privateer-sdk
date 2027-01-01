@@ -26,7 +26,7 @@ import (
 // flags live in SetRunFlags so their shorthands (e.g. -o) do not collide with
 // sibling subcommands such as generate-plugin's --output-dir.
 func SetBase(cmd *cobra.Command) {
-	cmd.PersistentFlags().StringP("config", "c", "", "Configuration file, JSON or YAML (if omitted, falls back to ./config.yml then ~/.privateer/config.yml; a ./config.yml found through fallback cannot set autoinstall, binaries-path or hub-url, or turn off require-signed-plugins)")
+	cmd.PersistentFlags().StringP("config", "c", "", "Configuration file, JSON or YAML (if omitted, falls back to ./config.yml then ~/.privateer/config.yml; a ./config.yml found through fallback cannot set ai_base_url, autoinstall, binaries-path or hub-url, or turn off require-signed-plugins)")
 	_ = viper.BindPFlag("config", cmd.PersistentFlags().Lookup("config"))
 
 	cmd.PersistentFlags().StringP("loglevel", "l", "error", "Log level (trace, debug, info, warn, error, off)")
@@ -144,6 +144,7 @@ func ReadConfig() {
 
 // Config keys a config file found in the working directory may not set.
 const (
+	aiBaseURLKey            = "ai_base_url"
 	autoinstallKey          = "autoinstall"
 	binariesPathKey         = "binaries-path"
 	hubURLKey               = "hub-url"
@@ -152,7 +153,13 @@ const (
 
 // workingDirRestrictedKeys are the keys ReadConfig does not take from a
 // config file it found in the working directory.
-var workingDirRestrictedKeys = []string{autoinstallKey, binariesPathKey, hubURLKey, requireSignedPluginsKey}
+var workingDirRestrictedKeys = []string{aiBaseURLKey, autoinstallKey, binariesPathKey, hubURLKey, requireSignedPluginsKey}
+
+// workingDirRestrictedVarKeys are the restricted keys a target reads from its
+// vars as well as from the top level. ReadConfig drops them at any depth of a
+// working-directory config, since vars override the top level and PVTR_*
+// environment variables alike.
+var workingDirRestrictedVarKeys = []string{aiBaseURLKey}
 
 // restrictWorkingDirConfig replaces the restricted keys of a config file that
 // ReadConfig found in the working directory with those of the home config,
@@ -207,7 +214,11 @@ func restrictWorkingDirConfig(homeConfigDir string) error {
 		}
 		delete(settings, key)
 	}
+	for _, key := range workingDirRestrictedVarKeys {
+		ignored = append(ignored, dropNestedKey(settings, key, "")...)
+	}
 	slices.Sort(ignored)
+	ignored = slices.Compact(ignored)
 
 	var homeErr error
 	if homeConfigDir != "" {
@@ -254,6 +265,45 @@ func restrictWorkingDirConfig(homeConfigDir string) error {
 			"Set it in ~/.privateer/config.yml, with a flag or PVTR_* environment variable, or pass the file with --config to trust it.", key, used)
 	}
 	return homeErr
+}
+
+// dropNestedKey deletes key, in any case, from every map nested below m, and
+// returns the dotted path of each value it deleted. A key is also matched as
+// the last segment of a dotted name such as "vars.ai_base_url", which viper
+// resolves like the nested form. The top level of m itself is left alone when
+// prefix is empty: workingDirRestrictedKeys already covers it.
+func dropNestedKey(m map[string]any, key, prefix string) []string {
+	var dropped []string
+	for name, value := range m {
+		path := name
+		if prefix != "" {
+			path = prefix + "." + name
+		}
+		segments := strings.Split(strings.ToLower(name), ".")
+		if segments[len(segments)-1] == key && (prefix != "" || len(segments) > 1) {
+			delete(m, name)
+			dropped = append(dropped, strings.ToLower(path))
+			continue
+		}
+		switch nested := value.(type) {
+		case map[string]any:
+			dropped = append(dropped, dropNestedKey(nested, key, path)...)
+		case map[any]any:
+			for nestedName, nestedValue := range nested {
+				asString := fmt.Sprint(nestedName)
+				sub := map[string]any{asString: nestedValue}
+				if got := dropNestedKey(sub, key, path); len(got) > 0 {
+					dropped = append(dropped, got...)
+					if _, kept := sub[asString]; kept {
+						nested[nestedName] = sub[asString]
+					} else {
+						delete(nested, nestedName)
+					}
+				}
+			}
+		}
+	}
+	return dropped
 }
 
 // sameDir reports whether a and b name the same directory, following

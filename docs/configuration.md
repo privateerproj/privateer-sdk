@@ -5,10 +5,12 @@ flags, `PVTR_*` environment variables, the config file (`config.yml`, found via
 `--config` or `./config.yml` then `~/.privateer/config.yml`), then built-in
 defaults.
 
-A `./config.yml` found in the working directory cannot set `autoinstall`,
-`binaries-path`, `hub-url` or `require-signed-plugins`. Those keys choose which
-plugin binaries get installed and run, and which hub receives your `pvtr login`
-token, and a checkout you run in could ship its own `config.yml`. Privateer takes them from
+A `./config.yml` found in the working directory cannot set `ai_base_url`,
+`autoinstall`, `binaries-path`, `hub-url` or `require-signed-plugins`. Those
+keys choose which plugin binaries get installed and run, which hub receives
+your `pvtr login` token, and which server receives your AI provider key, and a
+checkout you run in could ship its own `config.yml`. `ai_base_url` is ignored
+in a target's `vars` too. Privateer takes them from
 `~/.privateer/config.yml` instead, logs a warning naming each one it ignored,
 and still lets a flag or `PVTR_*` variable override them. A working-directory
 config may turn `require-signed-plugins` on, but not off. To use a file's
@@ -52,7 +54,7 @@ lock, which can happen on some NFS mounts.
 
 Example `~/.privateer/config.yml` (or a file passed with `--config`; a
 `./config.yml` found in the working directory ignores `hub-url`,
-`autoinstall` and `binaries-path`):
+`autoinstall`, `binaries-path` and `ai_base_url`):
 
 ```yaml
 hub-url: https://hub.preview.grc.store
