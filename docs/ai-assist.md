@@ -32,7 +32,7 @@ of the config file are inherited into every target.
 | `ai_api_key` | `PVTR_AI_API_KEY` | -- | Provider credential. Optional when `ai_base_url` is set. |
 | `ai_base_url` | `PVTR_AI_BASE_URL` | adapter default | Override endpoint (proxy, gateway, self-hosted). |
 | `ai_timeout` | `PVTR_AI_TIMEOUT` | `30s` | Per-call timeout (Go duration string). |
-| `ai_max_tokens` | `PVTR_AI_MAX_TOKENS` | `1024` | Response length cap. |
+| `ai_max_tokens` | `PVTR_AI_MAX_TOKENS` | `1024` | Response length cap. A reasoning model's hidden reasoning counts toward it, so raise it if answers come back cut off. |
 
 <!-- markdownlint-enable MD013 -->
 
