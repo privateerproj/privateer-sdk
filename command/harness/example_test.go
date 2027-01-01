@@ -29,7 +29,7 @@ func ExampleValidateCoordinate() {
 	// Output:
 	// ossf/pvtr-github-repo-scanner         ok
 	// ossf/pvtr-github-repo-scanner@1.4.0   ok
-	// pvtr-github-repo-scanner              refused: "pvtr-github-repo-scanner" is not a grc.store coordinate — use <namespace>/<plugin_id> (e.g. ossf/pvtr-github-repo)
+	// pvtr-github-repo-scanner              refused: "pvtr-github-repo-scanner" is not a grc.store coordinate — use <namespace>/<plugin_id> (e.g. myorg/my-plugin)
 	// local/my-plugin                       refused: namespace "local" is reserved
 	// ossf/bad name                         refused: invalid plugin id "bad name"
 }
