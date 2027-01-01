@@ -114,7 +114,7 @@ type Assessment struct {
 //
 // A target whose results cannot be summarized is listed with a Note and counted
 // once as Unknown: one with a log but no result file, because the plugin failed
-// before writing, or one with a SARIF file, which has no control results. One
+// before writing, or one with a SARIF or JUnit file, which are not read. One
 // whose files cannot be accessed or parsed is listed the same way and also
 // returned as an error, alongside a report of every other target.
 // A valid result file with no suites reports Not Run with no findings.
@@ -214,7 +214,7 @@ func hasLog(dir, target string) (bool, error) {
 func newestFile(dir, target string) (string, error) {
 	var path string
 	var newest time.Time
-	for _, ext := range []string{".yaml", ".yml", ".json", ".sarif"} {
+	for _, ext := range []string{".yaml", ".yml", ".json", ".sarif", ".xml"} {
 		candidate := filepath.Join(dir, target+ext)
 		info, err := os.Stat(candidate)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -289,8 +289,11 @@ func hasCorruptedMarker(description string) bool {
 func summarizeFile(target, path string) (Target, error) {
 	summary := Target{Target: target, File: path, Counts: map[string]int{}, Suites: []Suite{}}
 
-	if strings.EqualFold(filepath.Ext(path), ".sarif") {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".sarif":
 		return unread(target, path, "SARIF results are not summarized; use yaml, json or gemara output"), nil
+	case ".xml":
+		return unread(target, path, "JUnit results are not summarized; use yaml, json or gemara output"), nil
 	}
 
 	data, err := os.ReadFile(path)
