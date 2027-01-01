@@ -41,7 +41,9 @@ If any check fails, stop and tell the user which one. Don't work around it.
 
 ## Security advisories
 
-- You may comment on a repository security advisory when the user you are
-  working for is a maintainer and approves the exact text.
+- When the user you are working for is a maintainer and approves the exact
+  text, you may comment on a repository security advisory (GHSA) and reply to
+  review comments on a pull request in its temporary private fork. This is the
+  one exception to leaving review replies to the user.
 - Never describe an unpublished advisory in a public place: pull requests,
   issues, commit messages, or review comments.
