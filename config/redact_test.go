@@ -96,7 +96,15 @@ func TestRedactURL(t *testing.T) {
 		"bad escape in query":       {"https://api.example.com/v1?access_token=ghp_100%real", "https://api.example.com/v1?REDACTED"},
 		"user and unparsable query": {"https://bot:s3cret@api.example.com/v1?foo=1;access_token=s3cret", "https://REDACTED@api.example.com/v1?REDACTED"},
 
+		"fragment token":       {"https://h/cb#access_token=s3cret", "https://h/cb#access_token=REDACTED"},
+		"fragment with state":  {"https://h/cb#access_token=s3cret&state=x", "https://h/cb#access_token=REDACTED&state=x"},
+		"nested url in query":  {"https://h/auth?redirect=https://bot:s3cret@evil.example/r", "https://h/auth?redirect=https%3A%2F%2FREDACTED%40evil.example%2Fr"},
+		"api key parameter":    {"https://maps.example.com/api?key=AIzaSECRET&zoom=3", "https://maps.example.com/api?key=REDACTED&zoom=3"},
+		"oauth code parameter": {"https://h/oauth?code=abc123&scope=read", "https://h/oauth?code=REDACTED&scope=read"},
+		"jwt and session":      {"https://h/s?jwt=xxx.yyy.zzz&session=sess123", "https://h/s?jwt=REDACTED&session=REDACTED"},
+
 		// Left as written.
+		"plain fragment":      {"https://example.com/page#section-2", "https://example.com/page#section-2"},
 		"plain URL":           {"https://example.com/path?page=2", "https://example.com/path?page=2"},
 		"unparsable, no user": {"https://exa mple.com", "https://exa mple.com"},
 		"email address":       {"someone@example.com", "someone@example.com"},

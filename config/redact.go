@@ -109,7 +109,7 @@ func redactURL(value string) string {
 	if err != nil {
 		// It cannot be taken apart, so it is only safe to log if it has no
 		// place for user information or a query.
-		if strings.ContainsAny(value, "@?") {
+		if strings.ContainsAny(value, "@?#") {
 			return redacted
 		}
 		return value
@@ -120,30 +120,57 @@ func redactURL(value string) string {
 		changed = true
 	}
 	if parsed.RawQuery != "" {
-		query, err := url.ParseQuery(parsed.RawQuery)
-		if err != nil {
-			// The query cannot be taken apart, so fail closed rather than
-			// returning a raw query that may contain credentials.
-			parsed.RawQuery = redacted
+		if raw, ok := redactParams(parsed.RawQuery); ok {
+			parsed.RawQuery = raw
 			changed = true
-		} else {
-			queryChanged := false
-			for name := range query {
-				if isSensitiveKey(name) || isSignatureParameter(name) {
-					query.Set(name, redacted)
-					queryChanged = true
-				}
-			}
-			if queryChanged {
-				parsed.RawQuery = query.Encode()
-				changed = true
-			}
+		}
+	}
+	if parsed.Fragment != "" {
+		if raw, ok := redactParams(parsed.Fragment); ok {
+			parsed.Fragment, parsed.RawFragment = raw, ""
+			changed = true
 		}
 	}
 	if !changed {
 		return value
 	}
 	return parsed.String()
+}
+
+func redactParams(raw string) (string, bool) {
+	params, err := url.ParseQuery(raw)
+	if err != nil {
+		return redacted, true
+	}
+	changed := false
+	for name, vals := range params {
+		for i, v := range vals {
+			switch {
+			case isSensitiveURLParam(name):
+				vals[i] = redacted
+				changed = true
+			case strings.Contains(v, "://"):
+				if r := redactURL(v); r != v {
+					vals[i] = r
+					changed = true
+				}
+			}
+		}
+	}
+	if !changed {
+		return raw, false
+	}
+	return params.Encode(), true
+}
+
+// credentials in a URL, but ordinary as config var names
+var sensitiveURLParams = []string{"key", "code", "jwt", "session"}
+
+func isSensitiveURLParam(name string) bool {
+	if isSensitiveKey(name) || isSignatureParameter(name) {
+		return true
+	}
+	return slices.Contains(sensitiveURLParams, nameSeparators.Replace(strings.ToLower(name)))
 }
 
 // isSignatureParameter reports whether name is a query parameter that signs a
