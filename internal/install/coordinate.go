@@ -41,7 +41,7 @@ func parseCoordinate(arg string) (namespace, pluginId, version string, err error
 
 	namespace, pluginId, ok := strings.Cut(coord, "/")
 	if !ok {
-		err = fmt.Errorf("%q is not a grc.store coordinate — use <namespace>/<plugin_id> (e.g. ossf/pvtr-github-repo)", coord)
+		err = fmt.Errorf("%q is not a grc.store coordinate — use <namespace>/<plugin_id> (e.g. myorg/my-plugin)", coord)
 		return
 	}
 	err = checkCoordinate(namespace, pluginId)

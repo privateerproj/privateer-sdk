@@ -127,8 +127,9 @@ func stripFirstSegment(p string) string {
 func artifactCandidates(distDir, artifactPath string) (cand1, cand2 string) {
 	// filepath.FromSlash is a no-op on POSIX; on Windows it converts the
 	// forward slashes that artifacts.json always uses into backslashes.
-	cand1 = filepath.Join(filepath.Dir(distDir), filepath.FromSlash(artifactPath))
-	cand2 = filepath.Join(distDir, filepath.FromSlash(stripFirstSegment(artifactPath)))
+	cleanDist := filepath.Clean(distDir)
+	cand1 = filepath.Join(filepath.Dir(cleanDist), filepath.FromSlash(artifactPath))
+	cand2 = filepath.Join(cleanDist, filepath.FromSlash(stripFirstSegment(artifactPath)))
 	return cand1, cand2
 }
 
@@ -143,7 +144,12 @@ func resolveBinaryPath(distDir, artifactPath, osArch string) (string, error) {
 		return artifactPath, nil
 	}
 
-	cand1, cand2 := artifactCandidates(distDir, artifactPath)
+	absDist, err := filepath.Abs(distDir)
+	if err != nil {
+		return "", fmt.Errorf("resolving dist directory %q: %w", distDir, err)
+	}
+
+	cand1, cand2 := artifactCandidates(absDist, artifactPath)
 
 	// Candidate 2 first: distDir is where the caller said the artifacts are,
 	// so a stale sibling tree must not win. GoReleaser records paths like

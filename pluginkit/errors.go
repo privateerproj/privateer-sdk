@@ -90,6 +90,12 @@ type policyConfigError struct{}
 func (policyConfigError) Error() string { return "privateer policy config error" }
 func (policyConfigError) Unwrap() error { return ErrDevBug }
 
+// ambiguousCatalog is the error for a policy.catalogs entry that names more
+// than one of the plugin's catalogs.
+func ambiguousCatalog(requested string, matched []string, mod string) error {
+	return wrap(errPolicyConfig, fmt.Sprintf("requested catalog %q is ambiguous; name one of %q instead", requested, matched), mod)
+}
+
 // errInterrupted classifies a run an interrupt stopped. ExitCodeFor maps it
 // to Aborted.
 var errInterrupted = errors.New("privateer plugin run interrupted")

@@ -73,7 +73,7 @@ is not a boolean turns `invasive` off. `vars` merges the two instead (see
 | `write-directory` | `-w`, `--write-directory` | `PVTR_WRITE_DIRECTORY` | `evaluation_results` | Directory for the run's logs and results, under a directory named for the target. |
 | `loglevel` | `-l`, `--loglevel` | `PVTR_LOGLEVEL` | `error` | `trace`, `debug`, `info`, `warn`, `error` or `off`. Per target. |
 | `invasive` | -- | `PVTR_INVASIVE` | `false` | Let assessment steps apply and revert changes to the target. Changes are reverted after each catalog, the latest first, and also when a step panics or the run is interrupted, before the plugin exits. Per target. |
-| `policy.catalogs` | -- | -- | -- | Control catalogs the target evaluates, in run order. Each entry is a full `<namespace>/<id>@<version>` coordinate, a bare `<namespace>/<id>` when the plugin declares one version of it, or a catalog id. Required for a target. Per target. |
+| `policy.catalogs` | -- | -- | -- | Control catalogs the target evaluates, in run order. Each entry is a full `<namespace>/<id>@<version>` coordinate, a bare `<namespace>/<id>` when the plugin declares one version of it, or a catalog id. An entry that names more than one version fails the run unless other entries name each of those versions; one the plugin does not have is logged as an error and skipped, as long as another entry matches. Required for a target. Per target. |
 | `policy.applicability` | -- | -- | -- | Applicability values the target's requirements are matched against; a requirement listing none of them is not evaluated. Required for a target. Per target. |
 | `vars` | -- | `PVTR_VARS_<KEY>` | -- | Plugin settings. A target's `vars` override the top-level ones, and `PVTR_TARGETS_<TARGET>_VARS_<KEY>` overrides one target. See [Plugin vars](#plugin-vars). |
 
@@ -143,6 +143,9 @@ visible. Target names match config entries case-insensitively. Other entries
 in the config are ignored entirely, so a shared config with a broken or
 not-yet-installed entry does not block a targeted run. A target that names no
 configured entry fails with an error listing the targets the config defines.
+If writing the target announcement fails, or flushing the pre-execution output
+fails after a successful install preflight, the run exits 3 before starting a
+plugin. An install preflight error retains its existing exit status.
 
 Without a target, a run covers every configured entry. Any plugins that are
 requested but not installed are reported together in a single error; with
