@@ -196,6 +196,7 @@ controls:
 		want     string
 	}{
 		{"nil file system", plugintest.Catalogs{Dir: "catalogs"}, "EXAMPLE.Storage", plugintest.Options{}, "Catalogs.FS is nil"},
+		{"nil file system with applicability set", plugintest.Catalogs{Dir: "catalogs"}, "EXAMPLE.Storage", plugintest.Options{Applicability: []string{"tlp-green"}}, "Catalogs.FS is nil"},
 		{"missing directory", plugintest.Catalogs{FS: os.DirFS("testdata"), Dir: "nope"}, "EXAMPLE.Storage", plugintest.Options{}, `reading catalogs in "nope"`},
 		{"unparsable catalog", plugintest.Catalogs{FS: notYAML, Dir: "catalogs"}, "EXAMPLE.Storage", plugintest.Options{}, "parsing catalog"},
 		{"unparsable catalog with applicability set", plugintest.Catalogs{FS: notYAML, Dir: "catalogs"}, "EXAMPLE.Storage", plugintest.Options{Applicability: []string{"tlp-green"}}, `reading catalogs in "catalogs"`},

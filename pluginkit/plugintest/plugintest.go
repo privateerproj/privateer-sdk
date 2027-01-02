@@ -66,6 +66,9 @@ func RunSuite[S ~func(P) (gemara.Result, string, gemara.ConfidenceLevel), P any]
 ) *Results {
 	t.Helper()
 
+	if catalogs.FS == nil {
+		t.Fatalf("plugintest: Catalogs.FS is nil")
+	}
 	applicability := opts.Applicability
 	if len(applicability) == 0 {
 		var err error
@@ -136,9 +139,6 @@ func setViper(t testing.TB, settings map[string]any) {
 // the catalogs uses, sorted. It reads every catalog in the directory, so a
 // catalog's imported controls are covered too.
 func catalogApplicability(catalogs Catalogs) ([]string, error) {
-	if catalogs.FS == nil {
-		return nil, fmt.Errorf("Catalogs.FS is nil")
-	}
 	// fs.FS paths use forward slashes on every OS. Normalize as the SDK
 	// loader does, since a plugin usually builds Dir with filepath.Join.
 	catalogs.Dir = filepath.ToSlash(catalogs.Dir)
