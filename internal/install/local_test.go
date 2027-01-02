@@ -393,3 +393,113 @@ func TestLocal_PluginWithoutCatalogsInstallsQuietly(t *testing.T) {
 	}
 	requireLocalEntry(t, binDir)
 }
+
+func TestLocal_RejectsNonRegularFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("/dev/null is Unix-only")
+	}
+	binDir := setupInstalled(t, nil)
+	t.Cleanup(func() { configload.Record(nil) })
+	configload.Record(nil)
+
+	var out bytes.Buffer
+	err := Local(context.Background(), &out, "/dev/null")
+	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("Local(/dev/null) = %v, want non-regular file error", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(binDir, "local", "null")); !os.IsNotExist(statErr) {
+		t.Errorf("non-regular file should not be installed (stat: %v)", statErr)
+	}
+}
+
+func TestLocal_RejectsOversizedBinary(t *testing.T) {
+	binDir := setupInstalled(t, nil)
+	t.Cleanup(func() { configload.Record(nil) })
+	configload.Record(nil)
+
+	orig := maxLocalBinaryBytes
+	maxLocalBinaryBytes = 16
+	t.Cleanup(func() { maxLocalBinaryBytes = orig })
+
+	srcDir := t.TempDir()
+	tooBig := filepath.Join(srcDir, "too-big")
+	if err := os.WriteFile(tooBig, bytes.Repeat([]byte("a"), 17), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := Local(context.Background(), &bytes.Buffer{}, tooBig)
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+		t.Fatalf("Local(tooBig) = %v, want size limit error", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(binDir, "local", "too-big")); !os.IsNotExist(statErr) {
+		t.Errorf("oversized binary should not be installed (stat: %v)", statErr)
+	}
+
+	exact := filepath.Join(srcDir, "exact-fit")
+	if err := os.WriteFile(exact, bytes.Repeat([]byte("a"), 16), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := Local(context.Background(), &bytes.Buffer{}, exact); err != nil {
+		t.Fatalf("Local(exact) = %v, want nil", err)
+	}
+}
+
+func TestReadLocalBinary_EnforcesLimitAndRegularFile(t *testing.T) {
+	srcDir := t.TempDir()
+	tooBig := filepath.Join(srcDir, "too-big")
+	if err := os.WriteFile(tooBig, bytes.Repeat([]byte("x"), 17), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readLocalBinary(tooBig, 16); err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+		t.Fatalf("readLocalBinary(tooBig, 16) = %v, want size limit error", err)
+	}
+
+	exact := filepath.Join(srcDir, "exact")
+	want := bytes.Repeat([]byte("x"), 16)
+	if err := os.WriteFile(exact, want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readLocalBinary(exact, 16)
+	if err != nil {
+		t.Fatalf("readLocalBinary(exact, 16) = %v, want nil", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("readLocalBinary(exact, 16) returned %d bytes, want %d", len(got), len(want))
+	}
+
+	if runtime.GOOS != "windows" {
+		if _, err := readLocalBinary("/dev/null", 16); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("readLocalBinary(/dev/null, 16) = %v, want non-regular file error", err)
+		}
+	}
+}
+
+func TestReadBounded(t *testing.T) {
+	t.Run("rejects reader that grows past limit after stat", func(t *testing.T) {
+		r := bytes.NewReader(bytes.Repeat([]byte("a"), 17))
+		if _, err := readBounded(r, 8, 16); err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+			t.Fatalf("readBounded(17 bytes, hint=8, limit=16) = %v, want size limit error", err)
+		}
+	})
+
+	t.Run("reads exact limit with matching size hint", func(t *testing.T) {
+		want := bytes.Repeat([]byte("b"), 16)
+		got, err := readBounded(bytes.NewReader(want), 16, 16)
+		if err != nil {
+			t.Fatalf("readBounded(16 bytes, hint=16, limit=16) = %v, want nil", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("readBounded returned %d bytes, want %d", len(got), len(want))
+		}
+	})
+
+	t.Run("handles negative size hint within limit", func(t *testing.T) {
+		want := []byte("small")
+		got, err := readBounded(bytes.NewReader(want), -1, 16)
+		if err != nil {
+			t.Fatalf("readBounded(hint=-1) = %v, want nil", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("readBounded returned %q, want %q", got, want)
+		}
+	})
+}

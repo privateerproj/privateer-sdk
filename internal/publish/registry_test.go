@@ -175,7 +175,7 @@ func newMockPublishHub(t *testing.T, reg *ocitest.Registry, syncStatus int, sync
 		_, _ = fmt.Fprintf(w, `{"registry_url":%q,"hub_url":%q,"api_version":"v1","oidc_issuer":"https://issuer","oidc_cli_client_id":"grcli"}`, reg.URL(), hubSrv.URL)
 	})
 	mux.HandleFunc("/v2/token", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprintf(w, `{"token":%q}`, jwtWithAccess(helloRepository, []string{"pull", "push"}))
+		_, _ = fmt.Fprintf(w, `{"token":%q}`, jwtWithAccess("staging/"+helloRepository, []string{"pull", "push"}))
 	})
 	mux.HandleFunc("/v1/plugins/acme/hello/sync", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {

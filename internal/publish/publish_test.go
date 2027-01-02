@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/privateerproj/privateer-sdk/internal/oci"
 	"github.com/privateerproj/privateer-sdk/pluginkit"
 	"github.com/privateerproj/privateer-sdk/shared"
@@ -167,7 +168,7 @@ func TestPublish_RegistryPathAllowsEmptyLicense(t *testing.T) {
 // discovery, token mint, push, or sign.
 func TestPublish_NonPluginRejectedBeforePush(t *testing.T) {
 	pushHit := false
-	hub := mockHub(t, []string{"pull", "push"}, &pushHit) // owner token, so only the marker check can stop it
+	hub := mockHub(t, []string{"pull", "push"}, &pushHit, nil, nil) // owner token, so only the marker check can stop it
 	defer hub.Close()
 	t.Setenv("PVTR_HUB_URL", hub.URL)
 	t.Setenv("PVTR_TOKEN", "stub-upstream-bearer")
@@ -192,7 +193,7 @@ func TestPublish_NonPluginRejectedBeforePush(t *testing.T) {
 // prompt.
 func TestPublish_PullOnlyTokenAbortsBeforePush(t *testing.T) {
 	pushHit := false
-	hub := mockHub(t, []string{"pull"}, &pushHit)
+	hub := mockHub(t, []string{"pull"}, &pushHit, nil, nil)
 	defer hub.Close()
 
 	t.Setenv("PVTR_HUB_URL", hub.URL)
@@ -205,8 +206,11 @@ func TestPublish_PullOnlyTokenAbortsBeforePush(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an ownership error for a pull-only token")
 	}
-	if !strings.Contains(err.Error(), "requires ownership of namespace") {
-		t.Errorf("error should name the ownership requirement, got: %v", err)
+	// The message names the staging repository and the unowned namespace.
+	for _, want := range []string{"staging/acme/plugins/hello", "do not own namespace"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error should contain %q, got: %v", want, err)
+		}
 	}
 	if !strings.Contains(err.Error(), `"acme"`) {
 		t.Errorf("error should name the namespace acme, got: %v", err)
@@ -220,7 +224,8 @@ func TestPublish_PullOnlyTokenAbortsBeforePush(t *testing.T) {
 // (which then hits the mock zot — proving the gate let it through).
 func TestPublish_OwnerTokenProceedsToPush(t *testing.T) {
 	pushHit := false
-	hub := mockHub(t, []string{"pull", "push"}, &pushHit)
+	var pushPaths []string
+	hub := mockHub(t, []string{"pull", "push"}, &pushHit, &pushPaths, nil)
 	defer hub.Close()
 
 	t.Setenv("PVTR_HUB_URL", hub.URL)
@@ -235,11 +240,57 @@ func TestPublish_OwnerTokenProceedsToPush(t *testing.T) {
 		resolveManifest: stubManifest(acmeHelloManifest()),
 		NoSync:          true,
 	})
-	if err != nil && strings.Contains(err.Error(), "requires ownership of namespace") {
+	if err != nil && strings.Contains(err.Error(), "do not own namespace") {
 		t.Fatalf("owner token must pass the ownership gate, but it was rejected: %v", err)
 	}
 	if !pushHit {
 		t.Error("owner token should have proceeded to push (the gate should have let it through)")
+	}
+	// Every write goes to the staging repository, never the served one: only
+	// the hub writes acme/plugins/hello.
+	for _, p := range pushPaths {
+		if !strings.HasPrefix(p, "/v2/staging/acme/plugins/hello/") {
+			t.Errorf("push went to %s, want the staging repository /v2/staging/acme/plugins/hello/", p)
+		}
+	}
+}
+
+// The full hub path: push to staging, sign there, then sync naming the served
+// repository. The mock hub answers the sync 409 plugin_version_immutable,
+// which publish reports as an immutable version.
+func TestPublish_SignsInStagingThenSyncsServed(t *testing.T) {
+	var pushPaths, syncBodies []string
+	hub := mockHub(t, []string{"pull", "push"}, nil, &pushPaths, &syncBodies)
+	defer hub.Close()
+	t.Setenv("PVTR_HUB_URL", hub.URL)
+	t.Setenv("PVTR_TOKEN", "stub-upstream-bearer")
+
+	var signedInStaging bool
+	err := Publish(context.Background(), io.Discard, Params{
+		DistDir:         writeMinimalDist(t),
+		resolveManifest: stubManifest(acmeHelloManifest()),
+		signingIdentity: func(context.Context, io.Writer) (string, error) { return "sig-tok", nil },
+		signIndex: func(_ context.Context, _ *oci.AssembledIndex, push oci.PushOptions, _ string) error {
+			signedInStaging = push.Staging
+			return nil
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "already published with different content") {
+		t.Fatalf("want the immutable-version error from the 409 sync, got %v", err)
+	}
+	if !signedInStaging {
+		t.Error("the signature must be attached in the staging repository")
+	}
+	if len(pushPaths) == 0 {
+		t.Fatal("nothing was pushed")
+	}
+	for _, p := range pushPaths {
+		if !strings.HasPrefix(p, "/v2/staging/acme/plugins/hello/") {
+			t.Errorf("push went to %s, want the staging repository", p)
+		}
+	}
+	if len(syncBodies) != 1 || !strings.Contains(syncBodies[0], `"repository":"acme/plugins/hello"`) {
+		t.Errorf("sync must name the served repository once, got %q", syncBodies)
 	}
 }
 
@@ -335,8 +386,10 @@ func jwtWithAccess(repo string, actions []string) string {
 
 // mockHub serves discovery + /v2/token. tokenActions are what /v2/token grants.
 // pushHit is flipped true if zot's blob-upload (push) is ever called — the test
-// asserts it stays false on the ownership-denied path.
-func mockHub(t *testing.T, tokenActions []string, pushHit *bool) *httptest.Server {
+// asserts it stays false on the ownership-denied path. pushPaths, when non-nil,
+// collects the path of every write, and syncBodies, when non-nil, every plugin
+// sync request body.
+func mockHub(t *testing.T, tokenActions []string, pushHit *bool, pushPaths, syncBodies *[]string) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
 	var srv *httptest.Server
@@ -351,23 +404,67 @@ func mockHub(t *testing.T, tokenActions []string, pushHit *bool) *httptest.Serve
 		// the reserved "plugins" segment pvtr composes into the repository path,
 		// and the upstream bearer must be forwarded. A clientkit bump that changed
 		// either would otherwise pass every test here and fail at the real hub.
-		if got, want := r.URL.Query().Get("scope"), "repository:acme/plugins/hello:pull,push"; got != want {
+		// The scope names the staging repository: owners push there, and only
+		// the hub writes the served acme/plugins/hello.
+		if got, want := r.URL.Query().Get("scope"), "repository:staging/acme/plugins/hello:pull,push"; got != want {
 			t.Errorf("mint scope = %q, want %q", got, want)
 		}
 		if got, want := r.Header.Get("Authorization"), "Bearer stub-upstream-bearer"; got != want {
 			t.Errorf("mint Authorization = %q, want %q", got, want)
 		}
-		_, _ = fmt.Fprintf(w, `{"token":%q}`, jwtWithAccess("acme/plugins/hello", tokenActions))
+		_, _ = fmt.Fprintf(w, `{"token":%q}`, jwtWithAccess("staging/acme/plugins/hello", tokenActions))
 	})
 	// Any /v2/<repo>/blobs/uploads/ means a push was attempted — must NOT happen
-	// on the ownership-denied path.
+	// on the ownership-denied path. The handler answers enough of the
+	// distribution push protocol (upload session, blob PUT, manifest PUT) for
+	// oras to finish a push, so every write lands in pushPaths.
+	type manifest struct {
+		mediaType string
+		body      []byte
+	}
+	manifests := map[string]manifest{}
 	mux.HandleFunc("/v2/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/blobs/uploads/") || r.Method == http.MethodPut {
 			if pushHit != nil {
 				*pushHit = true
 			}
+			if pushPaths != nil {
+				*pushPaths = append(*pushPaths, r.URL.Path)
+			}
 		}
-		w.WriteHeader(http.StatusAccepted)
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/blobs/uploads/"):
+			w.Header().Set("Location", r.URL.Path+"session")
+			w.WriteHeader(http.StatusAccepted)
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/manifests/"):
+			body, _ := io.ReadAll(r.Body)
+			d := digest.FromBytes(body).String()
+			manifests[d] = manifest{r.Header.Get("Content-Type"), body}
+			w.Header().Set("Docker-Content-Digest", d)
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/manifests/"):
+			m, ok := manifests[r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", m.mediaType)
+			_, _ = w.Write(m.body)
+		case r.Method == http.MethodPut:
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	// Plugin sync answers 409 plugin_version_immutable, and records the body.
+	mux.HandleFunc("/v1/plugins/", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if syncBodies != nil {
+			*syncBodies = append(*syncBodies, string(body))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":"plugin_version_immutable","detail":"taken"}`))
 	})
 	srv = httptest.NewServer(mux)
 	return srv

@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -566,5 +567,50 @@ func BenchmarkGetIntSlice(b *testing.B) {
 func BenchmarkGetString_TypeMismatch(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_ = testConfig.GetString("intKey")
+	}
+}
+
+// A value meant as on, or mistyped, must not read as off and silently
+// disable signature checks.
+func TestRequireSignedPlugins_FailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		value any
+		want  bool
+	}{
+		{nil, false},
+		{false, false},
+		{"false", false},
+		{" False ", false},
+		{"0", false},
+		{0, false},
+		{true, true},
+		{"true", true},
+		{"1", true},
+		{1, true},
+		{"yes", true},
+		{"on", true},
+		{"ture", true},
+		{"", true},
+		{[]any{"false"}, true},
+	} {
+		t.Run(fmt.Sprintf("%#v", tc.value), func(t *testing.T) {
+			withEnvAwareViper(t)
+			viper.Set("require-signed-plugins", tc.value)
+			if got := RequireSignedPlugins(); got != tc.want {
+				t.Errorf("RequireSignedPlugins() with %#v = %v, want %v", tc.value, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRequireSignedPlugins_FromEnvFailsClosed(t *testing.T) {
+	for _, value := range []string{"yes", "on", "enabled", "ture"} {
+		t.Run(value, func(t *testing.T) {
+			withEnvAwareViper(t)
+			t.Setenv("PVTR_REQUIRE_SIGNED_PLUGINS", value)
+			if !RequireSignedPlugins() {
+				t.Errorf("RequireSignedPlugins() = false with PVTR_REQUIRE_SIGNED_PLUGINS=%q, want true", value)
+			}
+		})
 	}
 }

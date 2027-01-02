@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/revanite-io/grc-store-protocol/staging"
 	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
@@ -39,6 +40,11 @@ type PushOptions struct {
 	// because we already did it. Empty keeps the anonymous default
 	// (backward-compatible).
 	RegistryToken string
+	// Staging addresses the plugin's staging repository,
+	// "staging/<ns>/plugins/<id>" (grc-store-protocol staging.Repository),
+	// instead of the served one. A hub publish always pushes and
+	// signs there; only the hub writes the served repository, on sync.
+	Staging bool
 }
 
 // Push writes an AssembledIndex to the registry under
@@ -105,7 +111,15 @@ func newPluginRepository(opts PushOptions, coordinate string) (*remote.Repositor
 	// the earlier _plugins segment forced that workaround, which the maintainers
 	// changed away from precisely because a leading-underscore segment is
 	// illegal and oras-go re-validates the name inside Resolve/Fetch/Referrers).
-	return newRepository(opts, pluginRepoPath(ns, id))
+	path := pluginRepoPath(ns, id)
+	if opts.Staging {
+		staged, ok := staging.Repository(path)
+		if !ok {
+			return nil, fmt.Errorf("no staging repository for %q", path)
+		}
+		path = staged
+	}
+	return newRepository(opts, path)
 }
 
 // newRepository builds the oras repository client for any registry repo path

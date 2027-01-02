@@ -353,8 +353,10 @@ func (v *EvaluationOrchestrator) resolveImports(suite *EvaluationSuite) {
 		return
 	}
 	imported := getImportedControls(suite.source, v.referenceCatalogs)
-	if len(imported.unmatched) > 0 {
-		v.config.Logger.Warn("catalog imports reference no loaded catalog; those controls will not be evaluated", "catalog", suite.CatalogId, "unmatched", imported.unmatched)
+	// Logged at error level: the default level is error, and a run that skips
+	// imported controls otherwise looks complete to the user.
+	if len(imported.dropped) > 0 {
+		v.config.Logger.Error("catalog imports controls that will not be evaluated", "catalog", suite.CatalogId, "controls", imported.dropped, "unmatched_catalogs", imported.unmatched)
 	}
 	if len(imported.shadowed) > 0 {
 		v.config.Logger.Warn("catalog imports control ids it also defines; its own controls are evaluated", "catalog", suite.CatalogId, "controls", imported.shadowed)
@@ -386,6 +388,7 @@ type importedControls struct {
 	from       map[string]string          // control id -> reference id of the catalog it came from
 	catalogs   map[string]importedCatalog // reference id -> that catalog
 	unmatched  []string                   // import reference ids that matched no loaded catalog
+	dropped    []string                   // imported control ids that will not be evaluated
 	shadowed   []string                   // imported ids the importing catalog also defines; its own control is kept
 	duplicates []string                   // ids imported more than once; the first copy is kept
 }
@@ -413,9 +416,16 @@ func getImportedControls(catalog *gemara.ControlCatalog, referenceCatalogs map[s
 		key, refCatalog := findReferenceCatalog(referenceCatalogs, importEntry.ReferenceId)
 		if refCatalog == nil {
 			result.unmatched = append(result.unmatched, importEntry.ReferenceId)
+			for _, mapping := range importEntry.Entries {
+				result.dropped = append(result.dropped, mapping.ReferenceId)
+			}
 			continue
 		}
 		for _, mapping := range importEntry.Entries {
+			if !slices.ContainsFunc(refCatalog.Controls, func(c gemara.Control) bool { return c.Id == mapping.ReferenceId }) {
+				result.dropped = append(result.dropped, mapping.ReferenceId)
+				continue
+			}
 			for i := range refCatalog.Controls {
 				c := refCatalog.Controls[i]
 				if c.Id != mapping.ReferenceId {
@@ -512,7 +522,10 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	if len(v.possibleSuites) == 0 {
 		return NO_EVALUATION_SUITES("mob50")
 	}
-	planned, availableCatalogIDs := v.planSuites()
+	planned, availableCatalogIDs, err := v.planSuites()
+	if err != nil {
+		return err
+	}
 	if len(planned) == 0 {
 		return NO_MATCHING_CATALOGS(v.config.Policy.ControlCatalogs, availableCatalogIDs, "mob60")
 	}
@@ -543,7 +556,7 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 		return evaluationInterrupted("mob65")
 	}
 
-	err := v.loadPayload(planned)
+	err = v.loadPayload(planned)
 	if err != nil {
 		return BAD_LOADER(v.PluginName, err, "mob30")
 	}
@@ -621,28 +634,31 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 }
 
 // planSuites resolves policy.catalogs to the suites this run evaluates, in
-// policy.catalogs order and each once. An entry that matches no suite, or more
-// than one, is logged and skipped. It also returns every registered suite id
-// for those messages and the no-match error.
-func (v *EvaluationOrchestrator) planSuites() (planned []*EvaluationSuite, available []string) {
+// policy.catalogs order and each once. An entry that matches no suite is logged
+// and skipped, because a top-level policy may be shared by targets whose
+// plugins have different catalogs. An entry that matches more than one is an
+// error unless other entries plan every match: the plugin has the catalog, and
+// skipping it would let the other entries pass a run that never evaluated it.
+// It also returns every registered suite id for the log message and the
+// no-match error.
+func (v *EvaluationOrchestrator) planSuites() (planned []*EvaluationSuite, available []string, err error) {
 	available = make([]string, 0, len(v.possibleSuites))
 	for _, suite := range v.possibleSuites {
 		available = append(available, suite.CatalogId)
 	}
 
 	seen := map[*EvaluationSuite]bool{}
+	var ambiguous []string
 	for _, catalog := range v.config.Policy.ControlCatalogs {
 		matches := v.matchSuites(catalog)
 		if len(matches) == 0 {
-			v.config.Logger.Warn("requested catalog did not match any available suite", "requested", catalog, "available", available)
+			// Logged at error level: the default level is error, and a run that
+			// skips a requested catalog otherwise looks complete to the user.
+			v.config.Logger.Error("requested catalog was not evaluated: it did not match any available suite", "requested", catalog, "available", available)
 			continue
 		}
 		if len(matches) > 1 {
-			ids := make([]string, len(matches))
-			for i, s := range matches {
-				ids[i] = s.CatalogId
-			}
-			v.config.Logger.Warn("requested catalog is ambiguous; name the full <namespace>/<id>@<version> coordinate", "requested", catalog, "matched", ids)
+			ambiguous = append(ambiguous, catalog)
 			continue
 		}
 		suite := matches[0]
@@ -653,14 +669,27 @@ func (v *EvaluationOrchestrator) planSuites() (planned []*EvaluationSuite, avail
 		seen[suite] = true
 		planned = append(planned, suite)
 	}
-	return planned, available
+
+	// Checked last, because a later entry may plan one of the matches.
+	for _, catalog := range ambiguous {
+		matches := v.matchSuites(catalog)
+		if !slices.ContainsFunc(matches, func(s *EvaluationSuite) bool { return !seen[s] }) {
+			continue
+		}
+		ids := make([]string, len(matches))
+		for i, s := range matches {
+			ids[i] = s.CatalogId
+		}
+		return nil, available, ambiguousCatalog(catalog, ids, "mob61")
+	}
+	return planned, available, nil
 }
 
 // matchSuites resolves a policy.catalogs entry to registered suites. An exact
 // suite id (a catalog id, or a full <namespace>/<id>@<version> coordinate) is
 // the single match. Otherwise a bare <namespace>/<id> coordinate or a
 // catalog's own metadata id matches every declared version of that catalog,
-// and Mobilize treats more than one as ambiguous.
+// and planSuites refuses more than one unless other entries plan them all.
 func (v *EvaluationOrchestrator) matchSuites(requested string) []*EvaluationSuite {
 	var matches []*EvaluationSuite
 	for _, suite := range v.possibleSuites {
@@ -806,8 +835,17 @@ func (v *EvaluationOrchestrator) WriteResults() error {
 			result, err = mergeSARIF(sarifDocs)
 			err = errMod(err, "wr26")
 		}
+	case "junit":
+		// JUnit XML lets CI systems that read test reports show each
+		// requirement as a test case.
+		result, err = v.marshalJUnit()
+		err = errMod(err, "wr28")
+	case "markdown":
+		// A summary for people, such as a CI job summary or a pull request
+		// comment, rather than for tools.
+		result = v.marshalMarkdown()
 	default:
-		err = fmt.Errorf("output type '%s' is not supported. Supported types are 'json', 'yaml', 'sarif', and 'gemara'", v.config.Output)
+		err = fmt.Errorf("output type '%s' is not supported. Supported types are 'json', 'yaml', 'sarif', 'gemara', 'junit', and 'markdown'", v.config.Output)
 		err = errMod(err, "wr30")
 	}
 	if err != nil {
@@ -922,16 +960,25 @@ func gemaraOutputAssessment(assessment *gemara.AssessmentLog) *gemara.Assessment
 }
 
 func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result []byte, extension string) error {
-	// gemara output is YAML-encoded; write it with a .yaml extension
-	// rather than a literal ".gemara" so tooling recognizes the format.
-	if extension == "gemara" {
+	// gemara output is YAML-encoded, junit output is XML and markdown files end
+	// in .md. Write them with those extensions so tooling recognizes the format.
+	switch extension {
+	case "gemara":
 		extension = "yaml"
+	case "junit":
+		extension = "xml"
+	case "markdown":
+		extension = "md"
 	}
 	if !strings.Contains(extension, ".") {
 		extension = fmt.Sprintf(".%s", extension)
 	}
-	dir := path.Join(v.config.WriteDirectory, serviceName)
-	filename := fmt.Sprintf("%s%s", v.ServiceName, extension)
+	// The target's name is the user's, and "owner/repo" is a natural one. It
+	// names one directory and one file, so a separator in it must not make
+	// either a path.
+	name := utils.SafeFileName(serviceName)
+	dir := path.Join(v.config.WriteDirectory, name)
+	filename := fmt.Sprintf("%s%s", name, extension)
 	filepath := path.Join(dir, filename)
 
 	v.config.Logger.Trace("Writing results", "filepath", filepath)
@@ -946,20 +993,14 @@ func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result [
 		v.config.Logger.Warn("write directory for this plugin created for results, but should have been created when initializing logs", "directory", dir)
 	}
 
-	file, err := os.OpenFile(filepath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640)
-	if err != nil {
-		v.config.Logger.Error("Error opening file", "filepath", filepath)
+	// A rewrite into a directory a previous run used must not destroy that run's
+	// results before the new ones exist: truncating in place leaves an empty or
+	// partial file if the run is killed or the disk fills mid-write, and a
+	// reader (CI, pvtr's summary) can see it. Write a temporary file and rename it.
+	if err := utils.ReplaceFileAtomic(filepath, result, 0o640); err != nil {
+		v.config.Logger.Error("Error writing results", "filepath", filepath)
 		return err
 	}
-	defer func() {
-		_ = file.Close()
-	}()
-
-	_, err = file.Write(result)
-	if err != nil {
-		return err
-	}
-
 	return nil
 }
 

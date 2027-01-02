@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/viper"
 
+	"github.com/privateerproj/privateer-sdk/internal/install"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 )
 
@@ -409,6 +410,21 @@ func TestVerify_NamedPlugins(t *testing.T) {
 	for _, arg := range []string{"acme/missing", "acme/a@9.9.9"} {
 		if _, err := runVerifyJSON(t, VerifyOptions{Plugins: []string{arg}}); err == nil || !strings.Contains(err.Error(), arg+" is not installed") {
 			t.Errorf("verify %s: expected a not-installed error, got %v", arg, err)
+		}
+	}
+}
+
+// A plugin named on the command line that is not installed is a usage error
+// (exit 4), the same as for outdated and update.
+func TestVerify_NotInstalledIsBadUsage(t *testing.T) {
+	setupVerifyDir(t,
+		verifyPlugin{name: "acme/a", version: "1.0.0", binaryPath: filepath.Join("acme", "a"), content: []byte("a")},
+	)
+
+	for _, arg := range []string{"acme/missing", "acme/a@9.9.9"} {
+		_, err := runVerifyJSON(t, VerifyOptions{Plugins: []string{arg}})
+		if !errors.Is(err, install.ErrNotInstalled) || ExitCode(err) != BadUsage {
+			t.Errorf("verify %s: got %v (exit %d), want ErrNotInstalled with BadUsage", arg, err, ExitCode(err))
 		}
 	}
 }

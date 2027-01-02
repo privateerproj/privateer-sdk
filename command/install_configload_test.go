@@ -175,7 +175,7 @@ func TestInstallCmd_ConfigLoadLifecycle(t *testing.T) {
 		}
 	})
 
-	t.Run("no config supplied preserves local install, from-config no-op, and grc.store resolution", func(t *testing.T) {
+	t.Run("no config supplied refuses from-config and preserves local install and grc.store resolution", func(t *testing.T) {
 		viper.Reset()
 		t.Cleanup(viper.Reset)
 		t.Cleanup(func() { configload.Record(nil) })
@@ -187,8 +187,15 @@ func TestInstallCmd_ConfigLoadLifecycle(t *testing.T) {
 		setupEnv(t, work, binDir, hub.URL)
 		ReadConfig()
 
-		if _, err := runInstall(t, "--from-config"); err != nil {
-			t.Fatalf("--from-config error = %v, want nil", err)
+		_, fromErr := runInstall(t, "--from-config")
+		if fromErr == nil {
+			t.Fatal("--from-config error = nil, want ErrConfigUnreadable")
+		}
+		if !errors.Is(fromErr, install.ErrConfigUnreadable) {
+			t.Errorf("--from-config error = %v, want ErrConfigUnreadable", fromErr)
+		}
+		if ExitCode(fromErr) != BadUsage {
+			t.Errorf("--from-config exit code = %d, want BadUsage (%d)", ExitCode(fromErr), BadUsage)
 		}
 
 		localOut, localErr := runInstall(t, "--local", makePluginBin(t))
