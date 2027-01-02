@@ -1,6 +1,7 @@
 package install
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -20,6 +21,11 @@ import (
 // enabled: a local binary carries no signature to verify, so it can never
 // satisfy the policy.
 var ErrUnsignedLocalInstall = errors.New("refusing to install a local plugin binary: require-signed-plugins is enabled and local binaries are not signed; publish the plugin to grc.store (or your internal mirror) and install it by coordinate")
+
+// maxLocalBinaryBytes caps the local plugin binary Local will read into memory,
+// matching the remote pull path's oci.MaxBinaryBytes. Tests lower it to
+// exercise the limit without allocating 500 MiB.
+var maxLocalBinaryBytes = oci.MaxBinaryBytes
 
 // Local installs a plugin from a local binary path: it copies the binary into
 // the SDK's binaries dir (atomically), registers it in the manifest as
@@ -43,9 +49,9 @@ func Local(ctx context.Context, w io.Writer, binaryPath string) error {
 
 	binDirPath := config.GetBinariesPath()
 	fileName := localFileName(runtime.GOOS, binaryName)
-	data, err := os.ReadFile(binaryPath)
+	data, err := readLocalBinary(binaryPath, maxLocalBinaryBytes)
 	if err != nil {
-		return fmt.Errorf("reading %s: %w", binaryPath, err)
+		return err
 	}
 	entry := manifest.Plugin{
 		Name:         "local/" + binaryName,
@@ -103,12 +109,63 @@ func getSourceName(binaryPath string) (string, error) {
 	if info.IsDir() {
 		return "", fmt.Errorf("%s is a directory, not a binary", binaryPath)
 	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", binaryPath)
+	}
+	if info.Size() > maxLocalBinaryBytes {
+		return "", fmt.Errorf("reading %s: binary exceeds maximum allowed size (%d bytes)", binaryPath, maxLocalBinaryBytes)
+	}
 
 	binaryName := filepath.Base(binaryPath)
 	if !validNameSegmentRegex.MatchString(binaryName) {
 		return "", fmt.Errorf("invalid binary name %q", binaryName)
 	}
 	return binaryName, err
+}
+
+// readLocalBinary opens binaryPath, re-checks on the open descriptor that it is
+// a regular file within limit, and reads at most limit+1 bytes so a file that
+// grows after stat fails explicitly instead of exhausting memory.
+func readLocalBinary(binaryPath string, limit int64) ([]byte, error) {
+	f, err := os.Open(binaryPath)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", binaryPath, err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", binaryPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", binaryPath)
+	}
+	if info.Size() > limit {
+		return nil, fmt.Errorf("reading %s: binary exceeds maximum allowed size (%d bytes)", binaryPath, limit)
+	}
+	data, err := readBounded(f, info.Size(), limit)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", binaryPath, err)
+	}
+	return data, nil
+}
+
+// readBounded reads at most limit+1 bytes from r, preallocating from sizeHint
+// (clamped to [0, limit]) so a normal read does not double its buffer the way
+// io.ReadAll does. It returns an error if r produces more than limit bytes,
+// catching a file that grows after stat.
+func readBounded(r io.Reader, sizeHint, limit int64) ([]byte, error) {
+	var buf bytes.Buffer
+	if sizeHint > 0 {
+		grow := min(sizeHint, limit)
+		buf.Grow(int(grow) + bytes.MinRead)
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(r, limit+1)); err != nil {
+		return nil, err
+	}
+	if int64(buf.Len()) > limit {
+		return nil, fmt.Errorf("binary exceeds maximum allowed size (%d bytes)", limit)
+	}
+	return buf.Bytes(), nil
 }
 
 // localFileName returns the file name a local plugin is installed under.

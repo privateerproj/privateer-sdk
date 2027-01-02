@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/internal/install"
 	"github.com/privateerproj/privateer-sdk/shared"
 )
 
@@ -240,6 +241,11 @@ func Run(logger hclog.Logger, getPlugins func() []*PluginPkg) (exitCode int) {
 // Deprecated: use harness.Run instead, which passes its context here. This
 // will be removed with Run.
 func RunContext(ctx context.Context, logger hclog.Logger, getPlugins func() []*PluginPkg) (exitCode int) {
+	if err := install.EnsureConfigLoaded(); err != nil {
+		logger.Error(err.Error())
+		return BadUsage
+	}
+
 	logger.Trace(fmt.Sprintf(
 		"Using bin: %s", config.GetBinariesPath()))
 

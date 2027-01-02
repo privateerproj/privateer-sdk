@@ -376,7 +376,7 @@ func TestInfoCmd_ConfigLoadLifecycle(t *testing.T) {
 		t.Setenv("PVTR_BINARIES_PATH", "")
 
 		cfgYAML := fmt.Sprintf("hub-url: %s\nbinaries-path: %s\n", hub.URL, binDir)
-		if err := os.WriteFile(filepath.Join(work, "config.yml"), []byte(cfgYAML), 0o600); err != nil {
+		if err := os.WriteFile(homeConfigPath(t), []byte(cfgYAML), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		command.ReadConfig()
@@ -418,7 +418,7 @@ func TestInfoCmd_ConfigLoadLifecycle(t *testing.T) {
 			t.Fatalf("expected 0 hub hits on broken config, got %d", hits.Load())
 		}
 
-		if err := os.WriteFile(filepath.Join(cleanDir, "config.yml"), []byte(fmt.Sprintf("hub-url: %s\nbinaries-path: %s\n", hub.URL, binDir)), 0o600); err != nil {
+		if err := os.WriteFile(homeConfigPath(t), []byte(fmt.Sprintf("hub-url: %s\nbinaries-path: %s\n", hub.URL, binDir)), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		viper.Reset()

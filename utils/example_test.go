@@ -49,8 +49,8 @@ func ExampleStringSliceContains() {
 	// false
 }
 
-// ReformatError prefixes a message for logging and takes the same arguments
-// as fmt.Errorf.
+// ReformatError prefixes a message for logging. Given arguments, it formats
+// like fmt.Errorf; with none, it uses the message as-is.
 func ExampleReformatError() {
 	err := utils.ReformatError("could not read %s: %d bytes expected", "catalog.yaml", 512)
 	fmt.Println(err)

@@ -44,7 +44,7 @@ See the [plugin development guide](https://privateerproj.com/developer-reference
 
 Plugin binaries created with `command.NewPluginCommands` provide a `version` command. Use `version --verbose` for build details; either form returns an error if its output cannot be written.
 
-`pvtr generate-plugin` checks output paths for conflicts, including names that differ only by case, and stages the whole scaffold before publishing files. It also parses each generated Go file and fails if one is not valid Go. Rendering and staging errors leave existing scaffold files intact. If a rename fails during publication, the error lists the files already published.
+`pvtr generate-plugin` checks output paths for conflicts, including names that differ only by case, and stages the whole scaffold before publishing files. It also parses each generated Go file and fails if one is not valid Go. Before it renders anything, it rejects a catalog whose metadata id, assessment requirement ids, applicability values or import reference ids contain characters other than letters, digits, spaces, `.`, `-`, `_` and `/`, because the templates write those values into Go and YAML without escaping them. Rendering and staging errors leave existing scaffold files intact. If a rename fails during publication, the error lists the files already published.
 
 Without `--local-templates`, each generator invocation clones the templates into its own temporary directory and removes that checkout when it finishes.
 

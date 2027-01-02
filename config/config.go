@@ -24,7 +24,7 @@ import (
 
 const defaultServiceName = "overview"
 
-var allowedOutputTypes = []string{"json", "yaml", "sarif", "gemara"}
+var allowedOutputTypes = []string{"json", "yaml", "sarif", "gemara", "junit", "markdown"}
 
 // inheritedTopLevelVarKeys are the ai_* settings. A target inherits each one it
 // does not set itself from the top level of the config.
@@ -79,7 +79,7 @@ func NewConfig(requiredVars []string) Config {
 	svcKey := targetsKey()      // "targets" or its legacy "services" alias, whichever the config uses
 
 	write := viper.GetBool("write")                                         // defaults to true, but allow the user to disable file writing
-	output := strings.ToLower(strings.TrimSpace(viper.GetString("output"))) // defaults to yaml; can be set to json, sarif, or gemara
+	output := strings.ToLower(strings.TrimSpace(viper.GetString("output"))) // defaults to yaml; can be set to json, sarif, gemara, junit, or markdown
 	includePayload := viper.GetBool("include-payload")                      // defaults to false; payload is omitted unless explicitly requested
 	benchmark := viper.GetBool("benchmark")                                 // defaults to false
 	benchmarkPayloadOnly := viper.GetBool("benchmark-payload-only")         // defaults to false; loader only, skip steps
@@ -146,8 +146,10 @@ func NewConfig(requiredVars []string) Config {
 	// A target's results and log go in a directory named after SafeFileName of
 	// its name, so "a/b", `a\b` and "a_b" would all share one and overwrite each
 	// other. Refuse that when files are written, rather than lose results.
+	sharedDir := false
 	if write && serviceName != "" {
 		if other := targetSharingDirectory(svcKey, serviceName); other != "" {
+			sharedDir = true
 			errs = append(errs, fmt.Errorf("target %q would write its results and log to the same directory as target %q (%q): rename one of them",
 				serviceName, other, utils.SafeFileName(serviceName)))
 		}
@@ -155,7 +157,7 @@ func NewConfig(requiredVars []string) Config {
 
 	var missingVars []string
 	for _, key := range requiredVars {
-		if _, ok := lookupVar(vars, key); !ok {
+		if val, ok := lookupVar(vars, key); !ok || isBlankRequiredVar(val) {
 			missingVars = append(missingVars, key)
 		}
 	}
@@ -166,7 +168,7 @@ func NewConfig(requiredVars []string) Config {
 	if output == "" {
 		output = "yaml"
 	} else if ok := slices.Contains(allowedOutputTypes, output); !ok {
-		errs = append(errs, errors.New("bad output type, allowed output types are json, yaml, sarif, or gemara"))
+		errs = append(errs, errors.New("bad output type, allowed output types are json, yaml, sarif, gemara, junit, or markdown"))
 	}
 
 	err := errors.Join(errs...)
@@ -192,7 +194,9 @@ func NewConfig(requiredVars []string) Config {
 		serviceName = defaultServiceName
 	}
 	// An empty ServiceName means the core binary, which logs to stderr only.
-	config.setupLogging(serviceName, output == "json", config.ServiceName == "")
+	// A target that shares its directory with another also logs to stderr only,
+	// so refusing it does not create or truncate that target's log file.
+	config.setupLogging(serviceName, output == "json", config.ServiceName != "" && !sharedDir)
 	printSanitizedVars(config.Logger, vars)
 	config.Logger.Trace("Creating a new config instance for service",
 		"serviceName", serviceName,
@@ -210,10 +214,12 @@ func NewConfig(requiredVars []string) Config {
 // targetSharingDirectory returns another target in the config whose name maps to
 // the same directory as name under utils.SafeFileName, or "" when none does. The
 // first in sorted order is returned, so the message is the same on every run.
+// Viper lowercases config map keys while TargetName keeps the caller's casing,
+// so comparisons fold case to catch collisions without colliding with itself.
 func targetSharingDirectory(svcKey, name string) string {
 	safe := utils.SafeFileName(name)
 	for _, other := range slices.Sorted(maps.Keys(viper.GetStringMap(svcKey))) {
-		if other != name && utils.SafeFileName(other) == safe {
+		if !strings.EqualFold(other, name) && strings.EqualFold(utils.SafeFileName(other), safe) {
 			return other
 		}
 	}
@@ -439,26 +445,17 @@ var defaultWritePath = sync.OnceValue(func() string {
 
 // SetupLogging configures logging for the plugin with the given name and format.
 func (c *Config) SetupLogging(name string, jsonFormat bool) {
-	c.setupLogging(name, jsonFormat, name == defaultServiceName)
+	c.setupLogging(name, jsonFormat, name != defaultServiceName)
 }
 
-func (c *Config) setupLogging(name string, jsonFormat bool, core bool) {
-	var logFilePath string
-	// The name is a target's, chosen by the user, and becomes a directory and a
-	// file name: "owner/repo" must not become two directories, nor a name with
-	// ".." leave the write directory.
-	safeName := utils.SafeFileName(name)
-	logFile := safeName + ".log"
-	if core {
-		// if this is not a plugin, do not nest within a directory
-		logFilePath = filepath.Join(c.WriteDirectory, logFile)
-	} else {
-		// otherwise, nest within a directory with the same name as the plugin
-		logFilePath = filepath.Join(c.WriteDirectory, safeName, logFile)
-	}
-
+func (c *Config) setupLogging(name string, jsonFormat bool, writeFile bool) {
 	writer := io.Writer(os.Stderr)
-	if c.Write && !core {
+	if c.Write && writeFile {
+		// The name is a target's, chosen by the user, and becomes a directory and a
+		// file name: "owner/repo" must not become two directories, nor a name with
+		// ".." leave the write directory.
+		safeName := utils.SafeFileName(name)
+		logFilePath := filepath.Join(c.WriteDirectory, safeName, safeName+".log")
 		writer = c.setupLoggingFilesAndDirectories(logFilePath)
 	}
 
@@ -500,6 +497,17 @@ func lookupVar(vars map[string]interface{}, key string) (interface{}, bool) {
 	}
 	val, ok := vars[strings.ToLower(key)]
 	return val, ok
+}
+
+// isBlankRequiredVar treats nil and whitespace-only strings as unset.
+func isBlankRequiredVar(val interface{}) bool {
+	if val == nil {
+		return true
+	}
+	if s, ok := val.(string); ok {
+		return strings.TrimSpace(s) == ""
+	}
+	return false
 }
 
 // cloneVars returns a deep copy of vars, so the Config owns its vars and

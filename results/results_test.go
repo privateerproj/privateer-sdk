@@ -213,6 +213,8 @@ func TestSummarize_UnreadTargetsAreCounted(t *testing.T) {
 	write(t, dir, "good", "good.yaml", "evaluation-suites:\n- result: Passed\n  control-evaluations:\n    evaluations: [{name: C, result: Passed}]\n")
 	write(t, dir, "crashed", "crashed.log", "loader failed")
 	write(t, dir, "sarif", "sarif.sarif", "{}")
+	write(t, dir, "junit", "junit.xml", "<testsuites></testsuites>")
+	write(t, dir, "markdown", "markdown.md", "# Results for markdown\n")
 	write(t, dir, "broken", "broken.json", "{")
 
 	report, err := results.Summarize(dir, "")
@@ -227,8 +229,8 @@ func TestSummarize_UnreadTargetsAreCounted(t *testing.T) {
 			t.Errorf("%s has no note", target.Target)
 		}
 	}
-	want := map[string]string{"good": "Passed", "crashed": "Unknown", "sarif": "Unknown", "broken": "Unknown"}
-	if !maps.Equal(got, want) || report.Count("Unknown") != 3 {
+	want := map[string]string{"good": "Passed", "crashed": "Unknown", "sarif": "Unknown", "junit": "Unknown", "markdown": "Unknown", "broken": "Unknown"}
+	if !maps.Equal(got, want) || report.Count("Unknown") != 5 {
 		t.Errorf("targets = %v, counts = %v", got, report.Counts)
 	}
 }
@@ -370,6 +372,31 @@ func TestSummarize_NewestFileAndTargetFilter(t *testing.T) {
 	report, err = results.Summarize(dir, "other")
 	if err != nil || report.Targets[0].Result != "Not Run" {
 		t.Errorf("empty run: %v %+v", err, report.Targets)
+	}
+}
+
+// A format that is not summarized still counts as the newest file, so an older
+// result in a reused write directory is not reported as the current one.
+func TestSummarize_NewerUnreadFormatHidesStaleResult(t *testing.T) {
+	for file, format := range map[string]string{"repo.sarif": "SARIF", "repo.xml": "JUnit", "repo.md": "Markdown"} {
+		t.Run(format, func(t *testing.T) {
+			dir := t.TempDir()
+			stale := write(t, dir, "repo", "repo.yaml", "evaluation-suites:\n- result: Passed\n  control-evaluations:\n    evaluations: [{name: C, result: Passed}]\n")
+			past := time.Now().Add(-time.Hour)
+			if err := os.Chtimes(stale, past, past); err != nil {
+				t.Fatal(err)
+			}
+			newer := write(t, dir, "repo", file, "")
+
+			report, err := results.Summarize(dir, "repo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := report.Targets[0]
+			if got.Result != "Unknown" || got.File != newer || !strings.Contains(got.Note, format+" results are not summarized") {
+				t.Errorf("target = %+v, want Unknown from %s", got, newer)
+			}
+		})
 	}
 }
 
