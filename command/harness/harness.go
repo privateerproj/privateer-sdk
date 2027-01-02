@@ -35,6 +35,7 @@ import (
 
 	"github.com/privateerproj/privateer-sdk/command"
 	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/internal/install"
 	"github.com/privateerproj/privateer-sdk/shared"
 )
 
@@ -156,6 +157,11 @@ func GeneratePlugin(logger hclog.Logger) (exitCode int) {
 // changes and stop, and the run exits Aborted. w receives install progress and
 // is flushed before plugins start. logger and getPlugins drive the run loop.
 func Run(ctx context.Context, w Writer, logger hclog.Logger, getPlugins func() []*PluginPkg) (exitCode int) {
+	if err := install.EnsureConfigLoaded(); err != nil {
+		logger.Error(err.Error())
+		_ = w.Flush()
+		return command.BadUsage
+	}
 	// Announce on w rather than the logger: the shipped default loglevel is
 	// error, which filters Info lines out.
 	if target := config.TargetName(); target != "" {
