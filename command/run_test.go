@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/internal/configfield"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 )
 
 // TestPlanRun covers Run's selection logic (which plugins execute and the
@@ -77,6 +78,29 @@ func TestPlanRun(t *testing.T) {
 			wantRun:    nil,
 			wantExit:   BadUsage,
 			wantErrMsg: `plugin "acme/scanner@1.2.0": put the version in version: 1.2.0`,
+		},
+		{
+			name: "an unreadable manifest reports the manifest error, not not-installed",
+			plugins: []*PluginPkg{{
+				Name:          "acme/scanner",
+				ServiceTarget: "svc-a",
+				Requested:     true,
+				manifestError: true,
+				Error:         errors.New("loading plugin manifest: parsing plugins.json: invalid character 'n'"),
+			}},
+			wantRun:    nil,
+			wantExit:   BadUsage,
+			wantErrMsg: "loading plugin manifest: parsing plugins.json: invalid character 'n' (required by targets: svc-a)",
+		},
+		{
+			name: "one manifest error is reported once with every target that needs it",
+			plugins: []*PluginPkg{
+				{Name: "acme/a", ServiceTarget: "z-svc", Requested: true, manifestError: true, Error: errors.New("loading plugin manifest: boom")},
+				{Name: "acme/b", ServiceTarget: "a-svc", Requested: true, manifestError: true, Error: errors.New("loading plugin manifest: boom")},
+			},
+			wantRun:    nil,
+			wantExit:   BadUsage,
+			wantErrMsg: "loading plugin manifest: boom (required by targets: a-svc, z-svc)",
 		},
 		{
 			name: "mixed list selects only requested-and-installed, in order",
@@ -542,4 +566,31 @@ func TestRunParallel_StopsWhenCancelled(t *testing.T) {
 			t.Errorf("%d plugins started, want only the first", n)
 		}
 	})
+}
+
+func TestRunContext_RefusesUnreadableConfig(t *testing.T) {
+	t.Cleanup(viper.Reset)
+	t.Cleanup(func() { configload.Record(nil) })
+	viper.Reset()
+
+	loadErr := errors.New("yaml: line 2: did not find expected key")
+	configload.Record(loadErr)
+
+	var logBuf bytes.Buffer
+	logger := hclog.New(&hclog.LoggerOptions{
+		Output: &logBuf,
+		Level:  hclog.Error,
+	})
+
+	getPlugins := func() []*PluginPkg {
+		t.Error("getPlugins must not be called when the config failed to load")
+		return []*PluginPkg{{Name: "acme/tool", ServiceTarget: "svc", Installed: true, Requested: true}}
+	}
+
+	if code := RunContext(context.Background(), logger, getPlugins); code != BadUsage {
+		t.Fatalf("RunContext = %d, want BadUsage (%d)", code, BadUsage)
+	}
+	if !strings.Contains(logBuf.String(), loadErr.Error()) {
+		t.Errorf("log output %q does not contain config load error %q", logBuf.String(), loadErr.Error())
+	}
 }

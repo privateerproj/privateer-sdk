@@ -13,10 +13,12 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/config"
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 )
 
 func resetViper() {
 	viper.Reset()
+	configload.Record(nil)
 }
 
 // resolvedPath returns the symlink-resolved absolute path.
@@ -215,7 +217,10 @@ func TestReadConfig_SearchesHomeDotPrivateer(t *testing.T) {
 	}
 }
 
-func TestReadConfig_CwdTakesPrecedenceOverHome(t *testing.T) {
+// The working-directory config wins over the home config for every key except
+// the restricted ones (binaries-path, hub-url, require-signed-plugins), which
+// come from the home config. base_workdir_test.go covers those in full.
+func TestReadConfig_CwdTakesPrecedenceOverHomeForUnrestrictedKeys(t *testing.T) {
 	resetViper()
 
 	tmpDir, err := os.MkdirTemp("", "privateer-sdk-test-*")
@@ -229,7 +234,7 @@ func TestReadConfig_CwdTakesPrecedenceOverHome(t *testing.T) {
 	if err := os.MkdirAll(privateerDir, 0755); err != nil {
 		t.Fatalf("failed to create .privateer dir: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(privateerDir, "config.yml"), []byte("loglevel: warn\n"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(privateerDir, "config.yml"), []byte("loglevel: warn\nhub-url: https://hub.home.test\n"), 0644); err != nil {
 		t.Fatalf("failed to write home config: %v", err)
 	}
 
@@ -241,7 +246,7 @@ func TestReadConfig_CwdTakesPrecedenceOverHome(t *testing.T) {
 	defer func() { _ = os.RemoveAll(cwdDir) }()
 
 	cwdConfig := filepath.Join(cwdDir, "config.yml")
-	if err := os.WriteFile(cwdConfig, []byte("loglevel: debug\n"), 0644); err != nil {
+	if err := os.WriteFile(cwdConfig, []byte("loglevel: debug\nhub-url: https://hub.cwd.test\n"), 0644); err != nil {
 		t.Fatalf("failed to write cwd config: %v", err)
 	}
 
@@ -270,6 +275,9 @@ func TestReadConfig_CwdTakesPrecedenceOverHome(t *testing.T) {
 	}
 	if viper.GetString("loglevel") != "debug" {
 		t.Errorf("expected loglevel 'debug' from cwd config, got %q", viper.GetString("loglevel"))
+	}
+	if got := viper.GetString("hub-url"); got != "https://hub.home.test" {
+		t.Errorf("expected hub-url from home config, got %q", got)
 	}
 }
 
@@ -328,6 +336,7 @@ func TestReadConfig_MissingDefaultConfigDoesNotLogError(t *testing.T) {
 
 func TestReadConfig_ExplicitMissingConfigLogsError(t *testing.T) {
 	resetViper()
+	t.Cleanup(resetViper)
 	var logBuf bytes.Buffer
 	origWriter := log.Writer()
 	log.SetOutput(&logBuf)
@@ -338,5 +347,59 @@ func TestReadConfig_ExplicitMissingConfigLogsError(t *testing.T) {
 
 	if !strings.Contains(logBuf.String(), "[ERROR]") {
 		t.Errorf("expected [ERROR] in log output for explicit missing config, got: %s", logBuf.String())
+	}
+}
+
+// --test-suites and --silent are accepted but read by nothing, so a run says
+// so when one is used, and help leaves them out.
+func TestSetRunFlags_DeprecatesFlagsWithNoEffect(t *testing.T) {
+	for _, tc := range []struct {
+		name, arg, replacement string
+	}{
+		{name: "test-suites", arg: "-t", replacement: "use --target"},
+		{name: "test-suites", arg: "--test-suites", replacement: "use --target"},
+		{name: "silent", arg: "--silent", replacement: "use --loglevel"},
+	} {
+		t.Run(tc.arg, func(t *testing.T) {
+			resetViper()
+			t.Cleanup(func() {
+				viper.Reset()
+				config.BindTargetFlags(nil)
+			})
+			ran := false
+			cmd := &cobra.Command{Use: "run", Run: func(*cobra.Command, []string) { ran = true }}
+			SetRunFlags(cmd)
+
+			flag := cmd.PersistentFlags().Lookup(tc.name)
+			if flag == nil {
+				t.Fatalf("expected --%s to stay registered, so existing scripts keep working", tc.name)
+			}
+			if !strings.Contains(flag.Deprecated, tc.replacement) {
+				t.Errorf("--%s deprecation = %q, want it to say %q", tc.name, flag.Deprecated, tc.replacement)
+			}
+
+			var out, errOut bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&errOut)
+			args := []string{tc.arg}
+			if tc.name == "test-suites" {
+				args = append(args, "my-target")
+			}
+			cmd.SetArgs(args)
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("run with %s: %v", tc.arg, err)
+			}
+			if !ran {
+				t.Errorf("run with %s did not run", tc.arg)
+			}
+			want := "Flag --" + tc.name + " has been deprecated, " + flag.Deprecated
+			if !strings.Contains(errOut.String()+out.String(), want) {
+				t.Errorf("run with %s printed out=%q err=%q, want the warning %q", tc.arg, out.String(), errOut.String(), want)
+			}
+
+			if usage := cmd.UsageString(); strings.Contains(usage, "--"+tc.name) {
+				t.Errorf("help still lists --%s:\n%s", tc.name, usage)
+			}
+		})
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/privateerproj/privateer-sdk/ai/provider"
+	"github.com/privateerproj/privateer-sdk/internal/aitext"
 )
 
 const (
@@ -151,10 +152,10 @@ func (c *Client) Analyze(ctx context.Context, prompt, content string, schema *pr
 	}
 
 	if httpResp.StatusCode != http.StatusOK {
-		message := strings.TrimSpace(string(respBody))
+		message := aitext.ErrorText(string(respBody))
 		var failure messagesResponse
-		if err := json.Unmarshal(respBody, &failure); err == nil && failure.Error != nil && strings.TrimSpace(failure.Error.Message) != "" {
-			message = failure.Error.Message
+		if err := json.Unmarshal(respBody, &failure); err == nil && failure.Error != nil && aitext.ErrorText(failure.Error.Message) != "" {
+			message = aitext.ErrorText(failure.Error.Message)
 		}
 		if message == "" {
 			message = fmt.Sprintf("anthropic returned status %d", httpResp.StatusCode)

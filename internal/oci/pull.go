@@ -28,6 +28,11 @@ const BundleMediaType = mediatype.SigstoreBundle
 // binary layer is read by the verify walk with its own (larger) cap.
 const maxBlobBytes int64 = 16 << 20 // 16 MiB
 
+// MaxBinaryBytes caps the plugin binary layer the installer will fetch. The hub
+// does not read the binary, so it accepts a larger one, but nobody could then
+// install it; the publisher checks this cap before pushing.
+const MaxBinaryBytes int64 = 500 << 20 // 500 MiB
+
 // maxSignatureReferrers caps how many signature referrers we fetch + verify.
 // The referrer list is registry-controlled; this bounds the resource cost of a
 // re-signed (or maliciously over-signed) index. A few signings is realistic, so
