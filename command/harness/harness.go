@@ -156,6 +156,9 @@ func GeneratePlugin(logger hclog.Logger) (exitCode int) {
 // no plugin starts, running plugins are interrupted so they revert their
 // changes and stop, and the run exits Aborted. w receives install progress and
 // is flushed before plugins start. logger and getPlugins drive the run loop.
+//
+// When plugins write results, Run first waits, until ctx is done, for any other
+// run that is writing to the same target's directory, and says so on w.
 func Run(ctx context.Context, w Writer, logger hclog.Logger, getPlugins func() []*PluginPkg) (exitCode int) {
 	if err := install.EnsureConfigLoaded(); err != nil {
 		logger.Error(err.Error())
@@ -180,7 +183,16 @@ func Run(ctx context.Context, w Writer, logger hclog.Logger, getPlugins func() [
 		logger.Error(fmt.Sprintf("flushing run output: %s", err))
 		return InternalError
 	}
-	return command.RunContext(ctx, logger, getPlugins) //nolint:staticcheck // intentional forwarding during migration
+	plugins := getPlugins()
+	release, err := lockRunOutputs(ctx, w, plugins)
+	if err != nil {
+		logger.Error(fmt.Sprintf("interrupted before the run could start, so no plugin was started: %s", err))
+		return Aborted
+	}
+	// RunContext returns once its plugins have stopped, also after an interrupt,
+	// so nothing writes to the outputs after they are released.
+	defer release()
+	return command.RunContext(ctx, logger, func() []*PluginPkg { return plugins }) //nolint:staticcheck // intentional forwarding during migration
 }
 
 // GetPlugins forwards to command.GetPlugins.

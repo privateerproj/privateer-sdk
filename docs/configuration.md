@@ -45,6 +45,13 @@ command reads its own report. The target directory keeps a `.benchmark.lock`
 file alongside `benchmark.json`. A benchmark waiting for the lock can be
 cancelled. Use an output filesystem that supports file locking.
 
+Runs with the same `write-directory` and target take turns too, so a target's
+log and results always come from one run. A waiting `pvtr run` says which
+directory it is waiting for and can be cancelled. To run a target twice at the
+same time, give each run its own `--write-directory`. Each target directory
+keeps a `.run.lock` file, except with `--write=false`. If a directory cannot be
+locked, the run prints a warning and goes on without the lock.
+
 Install and uninstall commands that share a `binaries-path` take turns updating
 the manifest and its binaries. Privateer keeps a `.plugins.lock` file in that
 directory for these updates. The operating system releases the lock when the
