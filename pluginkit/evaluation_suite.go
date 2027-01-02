@@ -322,6 +322,10 @@ func singleLine(message string) string {
 
 // GetAssessmentRequirements retrieves all assessment requirements from the catalog.
 func (e *EvaluationSuite) GetAssessmentRequirements() (map[string]*gemara.AssessmentRequirement, error) {
+	// A suite for a requested catalog that matched nothing has no catalog.
+	if e.catalog == nil {
+		return nil, NO_ASSESSMENT_REQS_PROVIDED("ev50")
+	}
 	requirements := make(map[string]*gemara.AssessmentRequirement)
 	for _, control := range e.catalog.Controls {
 		for _, requirement := range control.AssessmentRequirements {

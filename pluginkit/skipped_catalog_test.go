@@ -170,6 +170,10 @@ func TestMobilize_SkippedCatalogIsRecordedAsNotRun(t *testing.T) {
 	if desc := skipped.EvaluationLog.Metadata.Description; !strings.Contains(desc, "did not match any catalog") {
 		t.Errorf("the log does not say why it was skipped: %q", desc)
 	}
+	// A plugin that walks the suites after Mobilize must not panic on this one.
+	if reqs, err := skipped.GetAssessmentRequirements(); err == nil || reqs != nil {
+		t.Errorf("GetAssessmentRequirements on a suite with no catalog = %v, %v; want an error and no requirements", reqs, err)
+	}
 	if skipped.EvaluationLog.Target.Id == "" {
 		t.Error("the skipped log has no target, which the schema requires")
 	}
