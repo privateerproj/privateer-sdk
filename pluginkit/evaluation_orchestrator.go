@@ -835,12 +835,17 @@ func (v *EvaluationOrchestrator) WriteResults() error {
 			result, err = mergeSARIF(sarifDocs)
 			err = errMod(err, "wr26")
 		}
+	case "junit":
+		// JUnit XML lets CI systems that read test reports show each
+		// requirement as a test case.
+		result, err = v.marshalJUnit()
+		err = errMod(err, "wr28")
 	case "markdown":
 		// A summary for people, such as a CI job summary or a pull request
 		// comment, rather than for tools.
 		result = v.marshalMarkdown()
 	default:
-		err = fmt.Errorf("output type '%s' is not supported. Supported types are 'json', 'yaml', 'sarif', 'gemara', and 'markdown'", v.config.Output)
+		err = fmt.Errorf("output type '%s' is not supported. Supported types are 'json', 'yaml', 'sarif', 'gemara', 'junit', and 'markdown'", v.config.Output)
 		err = errMod(err, "wr30")
 	}
 	if err != nil {
@@ -955,12 +960,13 @@ func gemaraOutputAssessment(assessment *gemara.AssessmentLog) *gemara.Assessment
 }
 
 func (v *EvaluationOrchestrator) writeResultsToFile(serviceName string, result []byte, extension string) error {
-	// gemara output is YAML-encoded; write it with a .yaml extension
-	// rather than a literal ".gemara" so tooling recognizes the format, and
-	// markdown output with the usual .md.
+	// gemara output is YAML-encoded, junit output is XML and markdown files end
+	// in .md. Write them with those extensions so tooling recognizes the format.
 	switch extension {
 	case "gemara":
 		extension = "yaml"
+	case "junit":
+		extension = "xml"
 	case "markdown":
 		extension = "md"
 	}

@@ -393,6 +393,20 @@ services:
         - FINOS-CCC
       applicability: ["tlp_green"]
 `}, {
+		testName:             "Good - designated output type JUnit, in any case",
+		runningServiceName:   "my-service-1",
+		runningApplicability: []string{"tlp_green"},
+		requiredVars:         []string{},
+		expectedOutput:       "junit",
+		config: `
+output: JUnit
+services:
+  my-service-1:
+    policy:
+      catalogs:
+        - FINOS-CCC
+      applicability: ["tlp_green"]
+`}, {
 		testName:             "Good - designated output type Markdown, in any case",
 		runningServiceName:   "my-service-1",
 		runningApplicability: []string{"tlp_green"},
@@ -411,7 +425,7 @@ services:
 		runningServiceName:   "my-service-1",
 		runningApplicability: []string{"tlp_green"},
 		requiredVars:         []string{},
-		expectedError:        "bad output type, allowed output types are json, yaml, sarif, gemara, or markdown",
+		expectedError:        "bad output type, allowed output types are json, yaml, sarif, gemara, junit, or markdown",
 		config: `
 output: bad
 services:

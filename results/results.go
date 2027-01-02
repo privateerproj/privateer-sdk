@@ -114,9 +114,9 @@ type Assessment struct {
 //
 // A target whose results cannot be summarized is listed with a Note and counted
 // once as Unknown: one with a log but no result file, because the plugin failed
-// before writing, or one with a SARIF or Markdown file, which are not read. One
-// whose files cannot be accessed or parsed is listed the same way and also
-// returned as an error, alongside a report of every other target.
+// before writing, or one with a SARIF, JUnit or Markdown file, which are not
+// read. One whose files cannot be accessed or parsed is listed the same way and
+// also returned as an error, alongside a report of every other target.
 // A valid result file with no suites reports Not Run with no findings.
 //
 // dir is expected to hold the results of a single run. A directory reused
@@ -214,7 +214,7 @@ func hasLog(dir, target string) (bool, error) {
 func newestFile(dir, target string) (string, error) {
 	var path string
 	var newest time.Time
-	for _, ext := range []string{".yaml", ".yml", ".json", ".sarif", ".md"} {
+	for _, ext := range []string{".yaml", ".yml", ".json", ".sarif", ".xml", ".md"} {
 		candidate := filepath.Join(dir, target+ext)
 		info, err := os.Stat(candidate)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -292,6 +292,8 @@ func summarizeFile(target, path string) (Target, error) {
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".sarif":
 		return unread(target, path, "SARIF results are not summarized; use yaml, json or gemara output"), nil
+	case ".xml":
+		return unread(target, path, "JUnit results are not summarized; use yaml, json or gemara output"), nil
 	case ".md":
 		return unread(target, path, "Markdown results are not summarized; use yaml, json or gemara output"), nil
 	}

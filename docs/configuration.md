@@ -81,7 +81,7 @@ is not a boolean turns `invasive` off. `vars` merges the two instead (see
 | Config key | Flag | Env var | Default | Purpose |
 | --- | --- | --- | --- | --- |
 | `write` | `--write` | `PVTR_WRITE` | `true` | Write result files. Disabling it does not disable log files. |
-| `output` | `-o`, `--output` | `PVTR_OUTPUT` | `yaml` | Result format: `yaml`, `json`, `sarif`, `gemara` or `markdown`. See [Results output](#results-output). |
+| `output` | `-o`, `--output` | `PVTR_OUTPUT` | `yaml` | Result format: `yaml`, `json`, `sarif`, `gemara`, `junit` or `markdown`. See [Results output](#results-output). |
 | `include-payload` | `--include-payload` | `PVTR_INCLUDE_PAYLOAD` | `false` | Include the raw evaluated payload in the results (large; useful for tracing). A payload the output format cannot encode, such as one holding an HTTP client or a func, is left out with an error in the log, and the results are still written. |
 | `write-directory` | `-w`, `--write-directory` | `PVTR_WRITE_DIRECTORY` | `evaluation_results` | Directory for the run's logs and results, under a directory named for the target. |
 | `loglevel` | `-l`, `--loglevel` | `PVTR_LOGLEVEL` | `error` | `trace`, `debug`, `info`, `warn`, `error` or `off`. Per target. |
@@ -211,7 +211,34 @@ writes its results in, to `<write-directory>/<target>/<target>.<ext>`:
 | `json` | `.json` | The same, as JSON. |
 | `gemara` | `.yaml` | A list of gemara `EvaluationLog`s, one per catalog. |
 | `sarif` | `.sarif` | SARIF 2.1.0, one run per catalog. |
+| `junit` | `.xml` | JUnit XML, for CI systems that show test reports. |
 | `markdown` | `.md` | A summary for people, in GitHub flavored Markdown. |
+
+In `junit` output each catalog is a `<testsuite>` and each requirement a
+`<testcase>`, named after the requirement, with `<target>.<control>` as its
+classname, so a CI job that reads the reports of several targets keeps their
+cases apart. Failed and Needs Review are a `<failure>`, Unknown is an
+`<error>`, Not Applicable and Not Run are `<skipped>`, and Passed is a plain
+testcase. A catalog that fails the run with no such case of its own, such as
+one that could not run, gets one more case named after the catalog, with
+`<target>.<catalog>` as its classname. A catalog that left its target in a
+corrupted state gets that case too, as an `<error>` of type `corrupted-state`,
+even if every requirement passed, along with a `corrupted-state` property and a
+`<system-err>` line. So the report shows a failure or an error whenever a
+catalog's result fails the run or its target was left corrupted. Each
+requirement's case carries its text from the catalog, the step message, the
+steps that ran, the recommendation and any evidence.
+
+For example, GitLab reads the report with:
+
+```yaml
+pvtr:
+  script: pvtr run --output junit
+  artifacts:
+    when: always
+    reports:
+      junit: evaluation_results/*/*.xml
+```
 
 The `markdown` summary opens with the plugin, the overall result, the
 applicability and the date, and a table with one row per catalog and a count
