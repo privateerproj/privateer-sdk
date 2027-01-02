@@ -3,6 +3,7 @@ package pluginkit
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"maps"
 	"strings"
 	"testing"
@@ -593,7 +594,7 @@ func TestEvaluate_MalformedRequirements(t *testing.T) {
 				"C2": gemara.Passed,
 			},
 			wantAssessments: map[string]wantAssessment{
-				"C1.R1": {gemara.Unknown, nil},
+				"C1.R1": {gemara.Unknown, []string{"no assessment steps are registered"}},
 				"C2.R1": {gemara.Passed, nil},
 			},
 			wantSuite: gemara.Unknown,
@@ -772,5 +773,87 @@ func TestEvaluate_StepPanicWithoutChangeManager(t *testing.T) {
 	}}
 	if got := mobilizePanic(o); got != "step bug" {
 		t.Fatalf("Mobilize panicked with %v, want the step's panic", got)
+	}
+}
+
+// The Gemara schema requires every assessment to list at least one step. A
+// requirement the plugin registered no steps for lists the noStepsRegistered
+// placeholder instead of an empty list, in benchmark mode too, and the
+// placeholder is not timed as one of the plugin's steps.
+func TestEvaluate_RequirementWithoutStepsListsPlaceholder(t *testing.T) {
+	const objective = "Ensure the thing is secure."
+	control := func(id string, applicability []string) gemara.Control {
+		return gemara.Control{Id: id, Title: id, Objective: objective, AssessmentRequirements: []gemara.AssessmentRequirement{
+			{Id: id + ".R1", Text: id, Applicability: applicability},
+		}}
+	}
+	want := map[string]struct {
+		result gemara.Result
+		step   string
+	}{
+		"C1.R1": {gemara.Unknown, "pluginkit.noStepsRegistered"},       // applicable, not in the step map
+		"C2.R1": {gemara.NotApplicable, "pluginkit.noStepsRegistered"}, // outside the user's applicability
+		"C3.R1": {gemara.Unknown, "pluginkit.noStepsRegistered"},       // in the step map with an empty list
+		"C4.R1": {gemara.Passed, "pluginkit.step_Pass"},
+	}
+
+	for _, benchmark := range []bool{false, true} {
+		t.Run(fmt.Sprintf("benchmark=%v", benchmark), func(t *testing.T) {
+			cfg := setBasicConfig()
+			cfg.Benchmark = benchmark
+			suite := &EvaluationSuite{
+				CatalogId: "test-catalog",
+				catalog: &gemara.ControlCatalog{
+					Metadata: gemara.Metadata{Id: "test-catalog"},
+					Controls: []gemara.Control{
+						control("C1", requestedApplicability),
+						control("C2", []string{"tlp-red"}),
+						control("C3", requestedApplicability),
+						control("C4", requestedApplicability),
+					},
+				},
+				steps: map[string][]gemara.AssessmentStep{
+					"C3.R1": {},
+					"C4.R1": {step_Pass},
+				},
+				config: cfg,
+			}
+			if err := suite.Evaluate("testService"); err != nil {
+				t.Fatalf("Evaluate: unexpected error: %v", err)
+			}
+
+			seen := 0
+			for _, evaluation := range suite.EvaluationLog.Evaluations {
+				for _, assessment := range evaluation.AssessmentLogs {
+					id := assessment.Requirement.EntryId
+					w, ok := want[id]
+					if !ok {
+						t.Errorf("unexpected assessment %q", id)
+						continue
+					}
+					seen++
+					if assessment.Result != w.result {
+						t.Errorf("%s result: got = %v, want = %v", id, assessment.Result, w.result)
+					}
+					if len(assessment.Steps) != 1 || !strings.HasSuffix(assessment.Steps[0].String(), w.step) {
+						t.Errorf("%s steps: got = %v, want one step named %s", id, assessment.Steps, w.step)
+					}
+				}
+			}
+			if seen != len(want) {
+				t.Errorf("saw %d assessments, want %d", seen, len(want))
+			}
+			if suite.Result != gemara.Unknown {
+				t.Errorf("suite result: got = %v, want = %v", suite.Result, gemara.Unknown)
+			}
+			for _, timing := range suite.stepTimings {
+				if timing.RequirementId != "C4.R1" {
+					t.Errorf("timed a step for %s, want only the plugin's own step for C4.R1", timing.RequirementId)
+				}
+			}
+			if benchmark && len(suite.stepTimings) != 1 {
+				t.Errorf("benchmark timed %d steps, want 1", len(suite.stepTimings))
+			}
+		})
 	}
 }
