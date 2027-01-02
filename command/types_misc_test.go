@@ -98,6 +98,30 @@ func TestReinstallHint(t *testing.T) {
 		t.Errorf("hint with custom hub only = %q, want %q", got, wantHubOnly)
 	}
 
+	// Path-based hub URLs fall back to the placeholder; root paths still print the URL.
+	viper.Set("hub-url", "https://mirror.example.invalid/team/hub")
+	gotPathHub := reinstallHint(hub)
+	if strings.Contains(gotPathHub, "team/hub") {
+		t.Errorf("hint printed hub path: %q", gotPathHub)
+	}
+	if wantPathHub := "reinstall it with `pvtr install ossf/scanner@1.4.0 --hub-url <your hub URL>`"; gotPathHub != wantPathHub {
+		t.Errorf("hint with path-based hub = %q, want %q", gotPathHub, wantPathHub)
+	}
+	if got := hubURLFlag("https://mirror.example.invalid/"); got != " --hub-url https://mirror.example.invalid/" {
+		t.Errorf("hubURLFlag(root path) = %q", got)
+	}
+
+	// Coordinates and versions with shell metacharacters are single-quoted.
+	viper.Reset()
+	metaCoord := &manifest.Plugin{Coordinate: "ossf/a;touch $(pwned) `x`", Version: "1.4.0"}
+	if got, want := reinstallHint(metaCoord), "reinstall it with `pvtr install 'ossf/a;touch $(pwned) `x`@1.4.0'`"; got != want {
+		t.Errorf("hint with metacharacters = %q, want %q", got, want)
+	}
+	singleQuote := &manifest.Plugin{Coordinate: "ossf/scanner", Version: "1.4.0'; id; '"}
+	if got, want := reinstallHint(singleQuote), "reinstall it with `pvtr install 'ossf/scanner@1.4.0'\\''; id; '\\'''`"; got != want {
+		t.Errorf("hint with single quotes = %q, want %q", got, want)
+	}
+
 	// Credentials and control characters are never echoed verbatim.
 	viper.Reset()
 	viper.Set("binaries-path", filepath.Join(t.TempDir(), "bad\x1b[2J\npath"))
@@ -112,7 +136,7 @@ func TestReinstallHint(t *testing.T) {
 	if strings.ContainsAny(gotSanitized, "\x1b\n") {
 		t.Errorf("reinstallHint leaked control characters: %q", gotSanitized)
 	}
-	if !strings.Contains(gotSanitized, "pvtr install ossf/scanner[31m@1.4.0") {
+	if !strings.Contains(gotSanitized, "pvtr install 'ossf/scanner[31m@1.4.0'") {
 		t.Errorf("hint did not keep printable coordinate/version: %q", gotSanitized)
 	}
 	if !strings.Contains(gotSanitized, "--hub-url <your hub URL>") {

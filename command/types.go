@@ -280,7 +280,7 @@ func reinstallHint(entry *manifest.Plugin) string {
 		ref += "@" + v
 	}
 	return fmt.Sprintf("reinstall it with `pvtr install %s%s%s`",
-		ref, binariesPathOption(config.GetBinariesPath()), hubURLFlag(oci.HubURL()))
+		shellQuote(ref), binariesPathOption(config.GetBinariesPath()), hubURLFlag(oci.HubURL()))
 }
 
 func defaultBinariesPath() string {
@@ -314,6 +314,7 @@ func hubURLFlag(hubURL string) string {
 		(u.Scheme == "http" || u.Scheme == "https") &&
 		u.Hostname() != "" &&
 		u.User == nil &&
+		(u.EscapedPath() == "" || u.EscapedPath() == "/") &&
 		u.RawQuery == "" &&
 		!u.ForceQuery &&
 		u.Fragment == "" {
