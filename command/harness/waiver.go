@@ -31,7 +31,8 @@ func waiverCmd(writerFn func() Writer) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
 	}
 	cmd.PersistentFlags().StringP("file", "f", waiver.DefaultFile, "Waiver file")
-	cmd.AddCommand(waiverListCmd(writerFn), waiverCheckCmd(writerFn))
+	cmd.AddCommand(waiverAddCmd(writerFn), waiverListCmd(writerFn), waiverRemoveCmd(writerFn), waiverPruneCmd(writerFn),
+		waiverCheckCmd(writerFn))
 	setWaiverUsageErrors(cmd)
 	return cmd
 }

@@ -31,6 +31,13 @@ pvtr waiver check                # exits 1 while anything is unwaived
 pvtr waiver list                 # what is waived, and until when
 ```
 
+Or let the CLI write the entry:
+
+```sh
+pvtr waiver add --target my-repo --control OSPS-AC-01 \
+  --reason "tracked in issue 12" --days 30
+```
+
 ## The waiver file
 
 Waivers are kept in `./waivers.yml`, or the file named by `--file`. Commit it so
@@ -60,7 +67,8 @@ waivers:
 | `created` | no | Date the waiver was added |
 | `expires` | yes | Last day it applies, `YYYY-MM-DD` in UTC |
 
-Unknown keys are errors, so a misspelling cannot silently drop a field.
+Unknown keys are errors, so a misspelling cannot silently drop a field. The
+commands that change the file rewrite it, and comments added by hand are lost.
 
 ## Who can waive
 
@@ -89,7 +97,10 @@ is waived:
 
 | Command | Does |
 | --- | --- |
+| `pvtr waiver add` | Adds a waiver. Needs `--expires` or `--days` |
 | `pvtr waiver list` | Lists waivers and whether each is active or expired |
+| `pvtr waiver remove <id>...` | Removes waivers |
+| `pvtr waiver prune` | Removes expired waivers; `--dry-run` previews |
 | `pvtr waiver check [directory]` | Applies waivers to a run |
 
 ## Limits and warnings

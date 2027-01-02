@@ -71,3 +71,9 @@ func (w Waiver) AppliesTo(target, catalog, control string) bool {
 func (w Waiver) appliesToTarget(target string) bool {
 	return w.Target == AnyTarget || strings.EqualFold(w.Target, target)
 }
+
+// sameScope reports whether two waivers accept exactly the same thing.
+func (w Waiver) sameScope(other Waiver) bool {
+	return strings.EqualFold(w.Target, other.Target) && w.Catalog == other.Catalog &&
+		w.Control == other.Control && w.Requirement == other.Requirement
+}
