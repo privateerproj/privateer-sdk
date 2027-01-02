@@ -35,6 +35,7 @@ type EvaluationSuite struct {
 	source        *gemara.ControlCatalog             // The registered catalog, untouched; Mobilize rebuilds catalog from it
 	steps         map[string][]gemara.AssessmentStep // steps is a map of control IDs to their assessment steps
 	invalid       map[*gemara.AssessmentLog]string   // invalid holds each malformed assessment's reason
+	skipReason    string                             // why a requested catalog was not evaluated; empty for a suite that ran
 
 	importedFrom     map[string]string          // importedFrom maps an imported control ID to the reference ID of its source catalog
 	importedCatalogs map[string]importedCatalog // importedCatalogs maps those reference IDs to the catalogs, for mapping-references

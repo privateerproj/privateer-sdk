@@ -522,7 +522,7 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 	if len(v.possibleSuites) == 0 {
 		return NO_EVALUATION_SUITES("mob50")
 	}
-	planned, availableCatalogIDs, err := v.planSuites()
+	planned, skipped, availableCatalogIDs, err := v.planSuites()
 	if err != nil {
 		return err
 	}
@@ -618,6 +618,14 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 		}
 	}
 
+	// A requested catalog that matched nothing never ran. Record it as Not Run,
+	// after the suites that did run, so the results show it. This is not a
+	// pass, but it is not a failure either, so the exit code is unchanged.
+	for _, suite := range skipped {
+		v.stampEvaluationLog(suite)
+		v.Evaluation_Suites = append(v.Evaluation_Suites, suite)
+	}
+
 	v.config.Logger.Trace("Mobilization complete")
 
 	if !v.config.Write {
@@ -639,9 +647,10 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 // plugins have different catalogs. An entry that matches more than one is an
 // error unless other entries plan every match: the plugin has the catalog, and
 // skipping it would let the other entries pass a run that never evaluated it.
-// It also returns every registered suite id for the log message and the
-// no-match error.
-func (v *EvaluationOrchestrator) planSuites() (planned []*EvaluationSuite, available []string, err error) {
+// It returns each skipped entry as a suite with result Not Run, a reason, and
+// no catalog or evaluations, so the results can show what did not run. It also
+// returns every registered suite id for the log message and the no-match error.
+func (v *EvaluationOrchestrator) planSuites() (planned, skipped []*EvaluationSuite, available []string, err error) {
 	available = make([]string, 0, len(v.possibleSuites))
 	for _, suite := range v.possibleSuites {
 		available = append(available, suite.CatalogId)
@@ -655,6 +664,14 @@ func (v *EvaluationOrchestrator) planSuites() (planned []*EvaluationSuite, avail
 			// Logged at error level: the default level is error, and a run that
 			// skips a requested catalog otherwise looks complete to the user.
 			v.config.Logger.Error("requested catalog was not evaluated: it did not match any available suite", "requested", catalog, "available", available)
+			if !slices.ContainsFunc(skipped, func(s *EvaluationSuite) bool { return s.CatalogId == catalog }) {
+				skipped = append(skipped, &EvaluationSuite{
+					Name:       catalog,
+					CatalogId:  catalog,
+					Result:     gemara.NotRun,
+					skipReason: "requested in policy.catalogs but did not match any catalog this plugin declares",
+				})
+			}
 			continue
 		}
 		if len(matches) > 1 {
@@ -680,9 +697,9 @@ func (v *EvaluationOrchestrator) planSuites() (planned []*EvaluationSuite, avail
 		for i, s := range matches {
 			ids[i] = s.CatalogId
 		}
-		return nil, available, ambiguousCatalog(catalog, ids, "mob61")
+		return nil, nil, available, ambiguousCatalog(catalog, ids, "mob61")
 	}
-	return planned, available, nil
+	return planned, skipped, available, nil
 }
 
 // matchSuites resolves a policy.catalogs entry to registered suites. An exact
@@ -715,6 +732,12 @@ func (v *EvaluationOrchestrator) stampEvaluationLog(suite *EvaluationSuite) {
 		// stable marker in the description is how a standalone log reports that
 		// an invasive change failed to revert. Keep the marker text machine-matchable.
 		description += "; corrupted-state: true (an invasive change failed to revert and the target may be in a bad state)"
+	}
+
+	if suite.skipReason != "" {
+		// Not Run is also the zero value of the result, so a reader of a skipped
+		// suite can't tell it from one that never started. Say why it did not run.
+		description = fmt.Sprintf("Privateer did not evaluate service '%s' against control catalog '%s': %s", v.ServiceName, suite.CatalogId, suite.skipReason)
 	}
 
 	// The author id is the grc.store publish coordinate when a Publisher is

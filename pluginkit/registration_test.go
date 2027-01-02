@@ -225,12 +225,12 @@ func TestAddEvaluationSuite_Refusals(t *testing.T) {
 // policy.catalogs decides what runs: each suite it names, once, in its order.
 func TestMobilize_CatalogSelection(t *testing.T) {
 	for name, tc := range map[string]struct {
-		requested, ran []string
+		requested, ran, notRun []string
 	}{
 		"in the order asked":      {requested: []string{"two", "one"}, ran: []string{"two", "one"}},
 		"only what was asked":     {requested: []string{"two"}, ran: []string{"two"}},
 		"a repeated entry":        {requested: []string{"one", "one"}, ran: []string{"one"}},
-		"an unknown entry beside": {requested: []string{"nope", "one"}, ran: []string{"one"}},
+		"an unknown entry beside": {requested: []string{"nope", "one"}, ran: []string{"one"}, notRun: []string{"nope"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			orchestrator := newRegistrationRun(t, tc.requested, "one", "two")
@@ -241,12 +241,21 @@ func TestMobilize_CatalogSelection(t *testing.T) {
 			if err := orchestrator.Mobilize(); err != nil {
 				t.Fatalf("Mobilize: %v", err)
 			}
-			var ran []string
+			// An entry that matched nothing is recorded as Not Run, after the
+			// suites that ran.
+			var ran, notRun []string
 			for _, suite := range orchestrator.Evaluation_Suites {
+				if suite.Result == gemara.NotRun {
+					notRun = append(notRun, suite.CatalogId)
+					continue
+				}
 				ran = append(ran, suite.CatalogId)
 			}
 			if !slices.Equal(ran, tc.ran) {
 				t.Errorf("ran %v, want %v", ran, tc.ran)
+			}
+			if !slices.Equal(notRun, tc.notRun) {
+				t.Errorf("not run %v, want %v", notRun, tc.notRun)
 			}
 		})
 	}

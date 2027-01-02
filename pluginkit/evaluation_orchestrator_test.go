@@ -478,8 +478,17 @@ func TestEvaluationOrchestrator_Mobilize_UnmatchedCatalogs(t *testing.T) {
 		if err != nil {
 			t.Errorf("Expected partial match to succeed, got error: %v", err)
 		}
-		if len(orchestrator.Evaluation_Suites) != 1 {
-			t.Errorf("Expected 1 executed suite, got %d", len(orchestrator.Evaluation_Suites))
+		// The suite that ran, then the requested catalog that matched nothing,
+		// recorded as Not Run.
+		suites := orchestrator.Evaluation_Suites
+		if len(suites) != 2 {
+			t.Fatalf("Expected the executed suite and the skipped one, got %d suites", len(suites))
+		}
+		if suites[0].CatalogId != "CCC.ObjStor" || suites[0].Result == gemara.NotRun {
+			t.Errorf("Expected CCC.ObjStor to have run, got %s %s", suites[0].CatalogId, suites[0].Result)
+		}
+		if suites[1].CatalogId != "nonexistent-catalog" || suites[1].Result != gemara.NotRun {
+			t.Errorf("Expected nonexistent-catalog recorded as Not Run, got %s %s", suites[1].CatalogId, suites[1].Result)
 		}
 	})
 }
