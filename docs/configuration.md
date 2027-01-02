@@ -45,6 +45,10 @@ command reads its own report. The target directory keeps a `.benchmark.lock`
 file alongside `benchmark.json`. A benchmark waiting for the lock can be
 cancelled. Use an output filesystem that supports file locking.
 
+Benchmark reports are written even with `write: false`. If two configured target
+names map to the same output directory (for example, `a/b` and `a_b`), the
+plugin refuses the run rather than allowing their reports to replace each other.
+
 Install and uninstall commands that share a `binaries-path` take turns updating
 the manifest and its binaries. Privateer keeps a `.plugins.lock` file in that
 directory for these updates. The operating system releases the lock when the
