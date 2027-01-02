@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gemaraproj/go-gemara"
 	"github.com/privateerproj/privateer-sdk/ai/provider"
@@ -20,14 +22,18 @@ import (
 const EvidenceType gemara.EvidenceType = "ai-assessment"
 
 const (
-	// maxMessageChars is the SDK-owned budget for Response.Message. It is not
-	// configurable: the short message must stay shaped like every other
-	// assessment message regardless of which plugin asked the question.
+	aiAssistedPrefix = "[AI-Assisted] "
+	// maxMessageChars is the SDK-owned budget for the rendered assessment
+	// message, including its prefix. It is not configurable: the short message
+	// must stay shaped like every other assessment message regardless of which
+	// plugin asked the question.
 	maxMessageChars = 160
 	// defaultMaxExplanationChars bounds Response.Explanation when the Question
 	// does not set its own budget.
 	defaultMaxExplanationChars = 1500
 )
+
+var maxRawMessageChars = maxMessageChars - utf8.RuneCountInString(aiAssistedPrefix)
 
 // Question is the input to an AI-assisted assessment step
 // This will go into the final output as part of the evidence
@@ -49,7 +55,8 @@ type Response struct {
 	// Confidence is how sure the model is: "low", "medium", or "high".
 	Confidence string `json:"confidence" yaml:"confidence"`
 	// Message is a model-authored single sentence stating what was found or
-	// missing, guaranteed single-line and at most maxMessageChars long.
+	// missing. Responses returned by Assist are single-line and at most
+	// maxRawMessageChars runes long, leaving room for the Summary prefix.
 	Message string `json:"message" yaml:"message"`
 	// Explanation is the model's verbose justification for the verdict,
 	// bounded by Question.MaxExplanationChars.
@@ -79,16 +86,16 @@ func responseSchema(maxExplanationChars int) *provider.Schema {
 			},
 			"required": ["result", "confidence", "message", "explanation", "citations"],
 			"additionalProperties": false
-		}`, maxMessageChars, maxExplanationChars)),
+		}`, maxRawMessageChars, maxExplanationChars)),
 	}
 }
 
 // normalize enforces the response shape the schema descriptions request:
-// Message becomes a single line hard-capped at maxMessageChars, Explanation is
+// Message becomes a single line hard-capped at maxRawMessageChars, Explanation is
 // capped at maxExplanationChars. Models usually respect the budgets; this makes
 // them guarantees.
 func (v *Response) normalize(maxExplanationChars int) {
-	v.Message = truncate(strings.Join(strings.Fields(v.Message), " "), maxMessageChars)
+	v.Message = truncate(strings.Join(strings.Fields(v.Message), " "), maxRawMessageChars)
 	v.Explanation = truncate(strings.TrimSpace(v.Explanation), maxExplanationChars)
 }
 
@@ -149,25 +156,34 @@ func newEvidence(v Response, resp *provider.AnalyzeResponse, q Question) gemara.
 		payload.RequestID = resp.Metadata.RequestID
 	}
 
-	timeNow := time.Now().Format(time.RFC3339)
+	// One reading of the clock, in UTC like every other timestamp a run writes,
+	// so the record's time and its fallback id cannot disagree.
+	now := time.Now().UTC()
 
 	return gemara.Evidence{
-		Id:          evidenceID(resp, timeNow),
+		Id:          evidenceID(resp, now),
 		Type:        EvidenceType,
-		CollectedAt: gemara.Datetime(timeNow),
+		CollectedAt: gemara.Datetime(now.Format(time.RFC3339)),
 		Description: "AI Assisted Review",
 		Payload:     payload,
 	}
 }
 
-// evidenceID prefers the provider's request id and falls back to a timestamped id when none is reported
-func evidenceID(resp *provider.AnalyzeResponse, timeNow string) string {
+// evidenceSeq numbers the evidence ids Assist makes without a provider request
+// id, so two answers collected in the same instant still get different ids.
+var evidenceSeq atomic.Uint64
+
+// evidenceID prefers the provider's request id. A provider that reports none, as
+// a local model or a gateway often does not, gets an id of the time to the
+// nanosecond and a sequence number: an evidence id names one record, and
+// several AI-assisted steps in a run must not share one.
+func evidenceID(resp *provider.AnalyzeResponse, now time.Time) string {
 	if resp != nil {
 		if id := strings.TrimSpace(resp.Metadata.RequestID); id != "" {
 			return id
 		}
 	}
-	return fmt.Sprintf("ai-%s", timeNow)
+	return fmt.Sprintf("ai-%s-%d", now.Format("20060102T150405.000000000Z"), evidenceSeq.Add(1))
 }
 
 // Summary renders the canonical single-line assessment message for an
@@ -177,7 +193,7 @@ func evidenceID(resp *provider.AnalyzeResponse, timeNow string) string {
 // prompt are already recorded in the Evidence; the message must not restate them.
 func (v Response) Summary() string {
 	if message := strings.TrimSpace(v.Message); message != "" {
-		return "[AI-Assisted] " + message
+		return truncate(aiAssistedPrefix+message, maxMessageChars)
 	}
 
 	result := strings.ToLower(strings.TrimSpace(v.Result))
@@ -186,9 +202,9 @@ func (v Response) Summary() string {
 	}
 	confidence := strings.ToLower(strings.TrimSpace(v.Confidence))
 	if confidence == "" {
-		return fmt.Sprintf("[AI-Assisted] verdict: %s", result)
+		return truncate(fmt.Sprintf("%sverdict: %s", aiAssistedPrefix, result), maxMessageChars)
 	}
-	return fmt.Sprintf("[AI-Assisted] verdict: %s (%s confidence)", result, confidence)
+	return truncate(fmt.Sprintf("%sverdict: %s (%s confidence)", aiAssistedPrefix, result, confidence), maxMessageChars)
 }
 
 // GemaraResult maps the assistant's verdict onto a gemara.Result. Anything other

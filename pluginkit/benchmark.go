@@ -133,6 +133,14 @@ func (v *EvaluationOrchestrator) apiCallsReported() (int, bool) {
 	return total, found
 }
 
+// BenchmarkReportPath returns where a run of service writes its benchmark
+// report under writeDir. The writer and the harness that reads the report both
+// use it, so they cannot disagree about a target whose name is not one plain
+// path element; see utils.SafeFileName.
+func BenchmarkReportPath(writeDir, service string) string {
+	return path.Join(writeDir, utils.SafeFileName(service), BenchmarkFileName)
+}
+
 // finalizeBenchmark completes and writes the report to
 // <write-directory>/<service>/benchmark.json
 // ignores --write=false
@@ -159,12 +167,12 @@ func (v *EvaluationOrchestrator) finalizeBenchmark(start time.Time) error {
 	if err != nil {
 		return BENCHMARK_WRITE_FAILED(err, "fb10")
 	}
-	dir := path.Join(v.config.WriteDirectory, v.ServiceName)
+	filepath := BenchmarkReportPath(v.config.WriteDirectory, v.ServiceName)
+	dir := path.Dir(filepath)
 	if err := os.MkdirAll(dir, utils.DirPermissions); err != nil {
 		return BENCHMARK_WRITE_FAILED(fmt.Errorf("creating %s: %w", dir, err), "fb20")
 	}
-	filepath := path.Join(dir, BenchmarkFileName)
-	if err := os.WriteFile(filepath, data, 0o640); err != nil {
+	if err := utils.ReplaceFileAtomic(filepath, data, 0o640); err != nil {
 		return BENCHMARK_WRITE_FAILED(fmt.Errorf("writing %s: %w", filepath, err), "fb30")
 	}
 	return nil

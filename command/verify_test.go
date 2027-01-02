@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/viper"
 
+	"github.com/privateerproj/privateer-sdk/internal/install"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 )
 
@@ -413,6 +414,21 @@ func TestVerify_NamedPlugins(t *testing.T) {
 	}
 }
 
+// A plugin named on the command line that is not installed is a usage error
+// (exit 4), the same as for outdated and update.
+func TestVerify_NotInstalledIsBadUsage(t *testing.T) {
+	setupVerifyDir(t,
+		verifyPlugin{name: "acme/a", version: "1.0.0", binaryPath: filepath.Join("acme", "a"), content: []byte("a")},
+	)
+
+	for _, arg := range []string{"acme/missing", "acme/a@9.9.9"} {
+		_, err := runVerifyJSON(t, VerifyOptions{Plugins: []string{arg}})
+		if !errors.Is(err, install.ErrNotInstalled) || ExitCode(err) != BadUsage {
+			t.Errorf("verify %s: got %v (exit %d), want ErrNotInstalled with BadUsage", arg, err, ExitCode(err))
+		}
+	}
+}
+
 func TestVerify_BareLocalNameSuggestsLocalNamespace(t *testing.T) {
 	binDir := setupVerifyDir(t,
 		verifyPlugin{name: "local/scan", version: "local", binaryPath: filepath.Join("local", "scan"), content: []byte("s")},
@@ -602,5 +618,37 @@ func TestVerifyBinaryDigest_MismatchCarriesDigests(t *testing.T) {
 		"); it may have been tampered with. Refusing to run: " + reinstallHint(entry) + " (autoinstall will not replace an installed plugin)"
 	if err.Error() != want {
 		t.Errorf("message changed:\n got %s\nwant %s", err, want)
+	}
+}
+
+type failingVerifyWriter struct {
+	err error
+}
+
+func (w failingVerifyWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func TestVerifyInstalledPlugins_WriteErrorsReturnInternalError(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	for _, tc := range []struct {
+		name     string
+		plugins  []verifyPlugin
+		jsonMode bool
+	}{
+		{"empty store table", nil, false},
+		{"verified plugin table", []verifyPlugin{{name: "acme/scanner", version: "1.0.0", content: []byte("ok"), signed: true}}, false},
+		{"verified plugin json", []verifyPlugin{{name: "acme/scanner", version: "1.0.0", content: []byte("ok"), signed: true}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupVerifyDir(t, tc.plugins...)
+			err := VerifyInstalledPlugins(failingVerifyWriter{err: writeErr}, VerifyOptions{JSON: tc.jsonMode})
+			if !errors.Is(err, writeErr) {
+				t.Fatalf("error = %v, want %v", err, writeErr)
+			}
+			if ExitCode(err) != InternalError {
+				t.Errorf("exit = %d, want %d (InternalError)", ExitCode(err), InternalError)
+			}
+		})
 	}
 }

@@ -82,6 +82,11 @@ func TestReformatError(t *testing.T) {
 	if !errors.Is(err, cause) {
 		t.Error("%w must keep the cause")
 	}
+	// A plain message with no arguments is not a format string, so a
+	// literal % in it must survive unchanged.
+	if got := ReformatError("100% done").Error(); got != "[ERROR] 100% done" {
+		t.Errorf("plain message error = %q", got)
+	}
 }
 
 func TestReplaceBytes(t *testing.T) {

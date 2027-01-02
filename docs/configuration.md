@@ -5,6 +5,17 @@ flags, `PVTR_*` environment variables, the config file (`config.yml`, found via
 `--config` or `./config.yml` then `~/.privateer/config.yml`), then built-in
 defaults.
 
+A `./config.yml` found in the working directory cannot set `ai_base_url`,
+`autoinstall`, `binaries-path`, `hub-url` or `require-signed-plugins`. Those
+keys choose which plugin binaries get installed and run, which hub receives
+your `pvtr login` token, and which server receives your AI provider key, and a
+checkout you run in could ship its own `config.yml`. `ai_base_url` is ignored
+in a target's `vars` too. Privateer takes them from
+`~/.privateer/config.yml` instead, logs a warning naming each one it ignored,
+and still lets a flag or `PVTR_*` variable override them. A working-directory
+config may turn `require-signed-plugins` on, but not off. To use a file's
+values for these keys, pass it with `--config` (or `PVTR_CONFIG`).
+
 ## Harness keys
 
 These drive the harness (`pvtr install` / `uninstall` / `publish` / `run` /
@@ -18,7 +29,7 @@ binaries, which share the flag set, but a plugin serving itself ignores it).
 | --- | --- | --- | --- | --- |
 | `hub-url` | `--hub-url` | `PVTR_HUB_URL` | `https://hub.grc.store` | Hub base URL. Registry host is discovered from it. |
 | `autoinstall` | `--autoinstall` | `PVTR_AUTOINSTALL` | `false` | Auto-install missing plugins before `pvtr run`. |
-| `require-signed-plugins` | `--require-signed-plugins` | `PVTR_REQUIRE_SIGNED_PLUGINS` | `false` | Refuse local installs, and have `pvtr run` and `pvtr benchmark` refuse plugins not recorded as signature-verified with a binary digest in `plugins.json`. Trusts `plugins.json`: anyone who can edit it can bypass this, so keep the binaries directory writable only by you. "Signed" means a valid signature from some identity: a first install where the hub declares no identity accepts any valid signer. With it on, `pvtr benchmark <path>` only accepts a binary installed in `plugins.json`. |
+| `require-signed-plugins` | `--require-signed-plugins` | `PVTR_REQUIRE_SIGNED_PLUGINS` | `false` | Refuse local installs, and have `pvtr run` and `pvtr benchmark` refuse plugins not recorded as signature-verified with a binary digest in `plugins.json`. Trusts `plugins.json`: anyone who can edit it can bypass this, so keep the binaries directory writable only by you. "Signed" means a valid signature from some identity: a first install where the hub declares no identity accepts any valid signer. With it on, `pvtr benchmark <path>` only accepts a binary installed in `plugins.json`. Fails closed: only `false`, `0` or unset turn it off, so `yes`, `on` or a typo turn it on. |
 | `concurrency` | `pvtr run --concurrency` | `PVTR_CONCURRENCY` | `1` | Max plugins to run at once. `1` is sequential; `0` means one per CPU. Explicit values are capped at `100` or the CPU count, whichever is larger. Negative or non-integer values are rejected as bad usage. Above `1`, plugin console output may interleave. |
 | `timeout` | `pvtr run --timeout` | `PVTR_TIMEOUT` | none | Stop a plugin that runs longer than this Go duration, such as `30m` or `1h30m`. `0` or empty means no limit. A target's own `timeout` wins over this one. See [Timeouts](#timeouts). |
 | `binaries-path` | -- | `PVTR_BINARIES_PATH` | -- | Plugin install directory. Config/env only. |
@@ -27,12 +38,29 @@ binaries, which share the flag set, but a plugin serving itself ignores it).
 
 <!-- markdownlint-enable MD013 -->
 
-Example `config.yml`:
+`pvtr benchmark --json` writes the benchmark report to stdout and sends plugin
+console output to stderr.
+
+Benchmarks with the same `--write-directory` and `--target` run in turn so each
+command reads its own report. The target directory keeps a `.benchmark.lock`
+file alongside `benchmark.json`. A benchmark waiting for the lock can be
+cancelled. Use an output filesystem that supports file locking.
+
+Install and uninstall commands that share a `binaries-path` take turns updating
+the manifest and its binaries. Privateer keeps a `.plugins.lock` file in that
+directory for these updates. The operating system releases the lock when the
+writer exits. An install or uninstall waiting for the lock can be cancelled.
+Install and uninstall stop if the filesystem cannot provide the required file
+lock, which can happen on some NFS mounts.
+
+Example `~/.privateer/config.yml` (or a file passed with `--config`; a
+`./config.yml` found in the working directory ignores `hub-url`,
+`autoinstall`, `binaries-path` and `ai_base_url`):
 
 ```yaml
 hub-url: https://hub.preview.grc.store
 autoinstall: true
-binaries-path: ./.privateer/bin
+binaries-path: /opt/privateer/bin
 targets:
   my-target:
     plugin: ossf/pvtr-github-repo-scanner
@@ -43,8 +71,10 @@ targets:
 
 These are read by a plugin serving itself (`config.NewConfig`), not by the
 harness. Keys marked *per target* can also be set on a target entry: a
-non-empty target value wins over the top-level one, and `invasive` is on when
-either enables it. `vars` merges the two instead (see
+non-empty target value wins over the top-level one. An explicit target
+`invasive` value (`true` or `false`) overrides the top-level setting, and
+`PVTR_INVASIVE` overrides both for every target. A `PVTR_INVASIVE` value that
+is not a boolean turns `invasive` off. `vars` merges the two instead (see
 [Plugin vars](#plugin-vars)).
 
 <!-- markdownlint-disable MD013 -->
@@ -52,18 +82,26 @@ either enables it. `vars` merges the two instead (see
 | Config key | Flag | Env var | Default | Purpose |
 | --- | --- | --- | --- | --- |
 | `write` | `--write` | `PVTR_WRITE` | `true` | Write result files. Disabling it does not disable log files. |
-| `output` | `-o`, `--output` | `PVTR_OUTPUT` | `yaml` | Result format: `yaml`, `json`, `sarif` or `gemara`. |
+| `output` | `-o`, `--output` | `PVTR_OUTPUT` | `yaml` | Result format: `yaml`, `json`, `sarif`, `gemara`, `junit` or `markdown`. See [Results output](#results-output). |
 | `include-payload` | `--include-payload` | `PVTR_INCLUDE_PAYLOAD` | `false` | Include the raw evaluated payload in the results (large; useful for tracing). A payload the output format cannot encode, such as one holding an HTTP client or a func, is left out with an error in the log, and the results are still written. |
 | `write-directory` | `-w`, `--write-directory` | `PVTR_WRITE_DIRECTORY` | `evaluation_results` | Directory for the run's logs and results, under a directory named for the target. |
 | `loglevel` | `-l`, `--loglevel` | `PVTR_LOGLEVEL` | `error` | `trace`, `debug`, `info`, `warn`, `error` or `off`. Per target. |
 | `invasive` | -- | `PVTR_INVASIVE` | `false` | Let assessment steps apply and revert changes to the target. Changes are reverted after each catalog, the latest first, and also when a step panics or the run is interrupted, before the plugin exits. Per target. |
-| `policy.catalogs` | -- | -- | -- | Control catalogs the target evaluates, in run order. Each entry is a full `<namespace>/<id>@<version>` coordinate, a bare `<namespace>/<id>` when the plugin declares one version of it, or a catalog id. Required for a target. Per target. |
+| `policy.catalogs` | -- | -- | -- | Control catalogs the target evaluates, in run order. Each entry is a full `<namespace>/<id>@<version>` coordinate, a bare `<namespace>/<id>` when the plugin declares one version of it, or a catalog id. An entry that names more than one version fails the run unless other entries name each of those versions; one the plugin does not have is logged as an error and skipped, as long as another entry matches. Required for a target. Per target. |
 | `policy.applicability` | -- | -- | -- | Applicability values the target's requirements are matched against; a requirement listing none of them is not evaluated. Required for a target. Per target. |
 | `vars` | -- | `PVTR_VARS_<KEY>` | -- | Plugin settings. A target's `vars` override the top-level ones, and `PVTR_TARGETS_<TARGET>_VARS_<KEY>` overrides one target. See [Plugin vars](#plugin-vars). |
 
 <!-- markdownlint-enable MD013 -->
 
 The `ai_*` keys a plugin reads are listed in [AI-assisted assessments](ai-assist.md).
+
+If a plugin registers a nil step, `output: gemara` lists it as
+`Assessment step is nil`. An applicable assessment with a nil step reports
+`Unknown` with zero steps executed, including when benchmarking is enabled.
+
+When two controls use the same requirement ID, they share the steps registered
+for that ID. Each assessment reports its own catalog recommendation and any
+validation failure for its own requirement, including for imported controls.
 
 ## Plugin vars
 
@@ -105,8 +143,9 @@ Resolution rules:
 - A non-empty `targets:` map replaces `services:` entirely; the two maps are
   never merged. An empty or absent `targets:` falls back to `services:`.
 
-Prefer `targets:` and `--target` in new configs; `--target` has no shorthand
-because `-t` belongs to `--test-suites`.
+Prefer `targets:` and `--target` in new configs. `--target` has no shorthand:
+`-t` is the shorthand of the deprecated `--test-suites`, which has no effect,
+so `-t my-target` prints a warning and does not choose a target.
 
 ### Timeouts
 
@@ -149,6 +188,9 @@ visible. Target names match config entries case-insensitively. Other entries
 in the config are ignored entirely, so a shared config with a broken or
 not-yet-installed entry does not block a targeted run. A target that names no
 configured entry fails with an error listing the targets the config defines.
+If writing the target announcement fails, or flushing the pre-execution output
+fails after a successful install preflight, the run exits 3 before starting a
+plugin. An install preflight error retains its existing exit status.
 
 Without a target, a run covers every configured entry. Any plugins that are
 requested but not installed are reported together in a single error; with
@@ -173,8 +215,92 @@ control that ran failed), never as a pass. A plugin built with an older SDK
 ignores the interrupt and finishes its run. Windows cannot send the
 interrupt, so there a running plugin finishes its run too.
 
+A harness that is killed cannot send the interrupt. A plugin built with this
+SDK notices within about a second that the harness is gone, stops the same way,
+and its process exits. Its output is discarded from then on, but its log file
+is still written.
+
+When a terminal closes, it sends SIGHUP to the harness and its plugins. A plugin
+built with this SDK treats that as an interrupt, unless SIGHUP is ignored, as
+it is under `nohup`.
+
 A harness that cannot wait can kill every plugin with
 `hcplugin.CleanupClients`, but a killed plugin reverts nothing.
+
+The `benchmark` command stops the same way when its command's context is
+done: it starts no plugin run, or interrupts the running plugin and waits for
+it, then exits `2` (Aborted) without a report, since an interrupted run has
+no complete timings.
+
+## Results output
+
+`output` (`--output`, `PVTR_OUTPUT`, default `yaml`) picks the format a plugin
+writes its results in, to `<write-directory>/<target>/<target>.<ext>`:
+
+| `output` | File | Contents |
+| --- | --- | --- |
+| `yaml` | `.yaml` | The run's results, every catalog in one document. |
+| `json` | `.json` | The same, as JSON. |
+| `gemara` | `.yaml` | A list of gemara `EvaluationLog`s, one per catalog. |
+| `sarif` | `.sarif` | SARIF 2.1.0, one run per catalog. |
+| `junit` | `.xml` | JUnit XML, for CI systems that show test reports. |
+| `markdown` | `.md` | A summary for people, in GitHub flavored Markdown. |
+
+In `junit` output each catalog is a `<testsuite>` and each requirement a
+`<testcase>`, named after the requirement, with `<target>.<control>` as its
+classname, so a CI job that reads the reports of several targets keeps their
+cases apart. Failed and Needs Review are a `<failure>`, Unknown is an
+`<error>`, Not Applicable and Not Run are `<skipped>`, and Passed is a plain
+testcase. A catalog that fails the run with no such case of its own, such as
+one that could not run, gets one more case named after the catalog, with
+`<target>.<catalog>` as its classname. A catalog that left its target in a
+corrupted state gets that case too, as an `<error>` of type `corrupted-state`,
+even if every requirement passed, along with a `corrupted-state` property and a
+`<system-err>` line. So the report shows a failure or an error whenever a
+catalog's result fails the run or its target was left corrupted. Each
+requirement's case carries its text from the catalog, the step message, the
+steps that ran, the recommendation and any evidence.
+
+For example, GitLab reads the report with:
+
+```yaml
+pvtr:
+  script: pvtr run --output junit
+  artifacts:
+    when: always
+    reports:
+      junit: evaluation_results/*/*.xml
+```
+
+The `markdown` summary opens with the plugin, the overall result, the
+applicability and the date, and a table with one row per catalog and a count
+per result. Each catalog then lists the requirements that fail the run
+(Failed, Unknown and Needs Review, worst first) with the requirement's text,
+the message and the recommendation, and folds the rest into a `<details>`
+block. A catalog that fails the run with no such requirement, such as one that
+could not run, says that it did not finish evaluating.
+
+Text from the plugin and the catalog is escaped, so a message cannot break a
+table, add markup, mention a user or team, or link to an issue with `#1`.
+Invisible control and format characters are left out. A web address in a
+message becomes a link to that address, unchanged.
+
+The summary stays just under 1 MiB, GitHub's limit for one step's job summary.
+When a run has more results than fit, the worst ones are kept and the last line
+says how many were left out. This output writes only the summary: for a file
+with every result, run with `yaml` or `json`. A pull request comment holds
+65,536 characters, so a large summary has to be cut before it is posted as one.
+
+For example, a GitHub Actions job can show it on the run's summary page:
+
+```yaml
+- run: pvtr run --output markdown
+- if: always()
+  run: cat evaluation_results/*/*.md >> "$GITHUB_STEP_SUMMARY"
+```
+
+The limit applies to everything a step writes, so a job with several large
+targets needs a step for each.
 
 ## Publishing from CI
 
@@ -241,3 +367,18 @@ Generated plugins ship the full workflow as
 It runs only on `workflow_dispatch` on purpose: the first successful publish
 pins the plugin's signer identity to that workflow file, so every later
 publish has to come from the same file.
+
+### Staging and sync
+
+`pvtr publish` pushes the plugin to its staging repository,
+`staging/<namespace>/plugins/<id>`, and then calls plugin sync. The hub checks
+the staged copy, copies it into the served `<namespace>/plugins/<id>` and
+lists the version; only the hub writes the served repository. Sync copies
+every new binary through the hub, so it can take a few minutes.
+
+| Sync answer | What happened | What to do |
+|---|---|---|
+| `413 body_too_large` | The version is over 512 MiB of distinct blobs or 64 blobs. The hub deleted the staged upload. | Shrink the build, then publish again. |
+| `409 plugin_version_immutable` | The version is already published with different content. The hub deleted the staged upload. | Publish a new version. |
+| `503` | No promotion slot is free, or the hub could not finish the copy. pvtr waits and retries a `503` that carries `Retry-After`, up to 12 times, before it stops. | Re-run the publish. The staged upload is kept for about 24 hours. |
+| No answer | The copy was cut off, for example by a hub restart. | Re-run the publish. |

@@ -1,271 +1,287 @@
 package harness
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
-	"strconv"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
-
-	"github.com/hashicorp/go-hclog"
-	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/pluginkit"
 	"github.com/privateerproj/privateer-sdk/shared"
 )
 
-// The benchmark tests run this test binary as the plugin: with
-// benchPluginEnv set, TestMain serves a plugin instead of running tests.
 const (
-	benchPluginEnv = "SDK_TEST_BENCH_PLUGIN"
-	// benchPIDEnv names a file the plugin writes its PID to when it starts.
-	benchPIDEnv = "SDK_TEST_BENCH_PID"
-	// benchReportEnv names where the "report" plugin writes its report.
-	benchReportEnv = "SDK_TEST_BENCH_REPORT"
+	benchmarkProcessMode = "PRIVATEER_TEST_BENCHMARK_PROCESS"
+	benchmarkProcessDir  = "PRIVATEER_TEST_BENCHMARK_DIR"
+	benchmarkTarget      = "test-target"
+	benchmarkPlugin      = "benchmark-test-plugin"
+	benchmarkProgress    = "plugin stdout progress"
+	benchmarkWarning     = "plugin stderr warning"
+
+	// benchmarkInterruptMode serves benchmarkInterruptPlugin, and runs the
+	// benchmark command with a context SIGINT cancels.
+	benchmarkInterruptMode = "interrupt"
+	// benchmarkStepTime is how long benchmarkInterruptPlugin's run lasts
+	// when nothing interrupts it.
+	benchmarkStepTime = 5 * time.Second
 )
 
 func TestMain(m *testing.M) {
 	if mode := os.Getenv(benchPluginEnv); mode != "" {
-		if path := os.Getenv(benchPIDEnv); path != "" {
-			if err := os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(shared.InternalError)
+		os.Exit(serveBenchPlugin(mode))
+	}
+	if os.Getenv(benchmarkConcurrentState) != "" {
+		os.Exit(runConcurrentBenchmarkProcess())
+	}
+	if mode := os.Getenv(benchmarkProcessMode); mode != "" {
+		handshake := shared.GetHandshakeConfig()
+		if os.Getenv(handshake.MagicCookieKey) == handshake.MagicCookieValue {
+			var plugin shared.Pluginer = benchmarkStreamPlugin{}
+			if mode == benchmarkInterruptMode {
+				plugin = benchmarkInterruptPlugin{}
 			}
+			shared.Serve(benchmarkPlugin, &shared.ServeOpts{Plugin: plugin})
+			return
 		}
-		shared.Serve("bench-plugin", &shared.ServeOpts{Plugin: benchPlugin{mode: mode}})
-		os.Exit(shared.TestPass)
+		cmd := GetBenchmarkCmd(func() Writer { return benchmarkProcessWriter{os.Stdout} })
+		args := []string{os.Args[0], "--target", benchmarkTarget, "--write-directory", os.Getenv(benchmarkProcessDir)}
+		if mode == "json" {
+			args = append(args, "--json")
+		}
+		cmd.SetArgs(args)
+		if mode == benchmarkInterruptMode {
+			// Cancel the command's context on SIGINT, as pvtr does for run.
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+			err := cmd.ExecuteContext(ctx)
+			stop()
+			os.Exit(ExitCode(err))
+		}
+		if err := cmd.Execute(); err != nil {
+			os.Exit(1)
+		}
+		return
 	}
 	os.Exit(m.Run())
 }
 
-// benchPlugin is the plugin the benchmark tests run. "hang" never returns
-// from Start on its own; "report" writes a benchmark report, as a plugin
-// built with the SDK does, and returns TestPass.
-type benchPlugin struct{ mode string }
+type benchmarkProcessWriter struct{ *os.File }
 
-func (p benchPlugin) Start() (int, error) {
-	switch p.mode {
-	case "hang":
-		time.Sleep(10 * time.Minute)
-		return shared.TestPass, nil
-	case "report":
-		path := os.Getenv(benchReportEnv)
-		data, _ := json.Marshal(pluginkit.BenchmarkReport{Schema: pluginkit.BenchmarkSchema, PluginName: "bench-plugin", PluginVersion: "1.0.0"})
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return shared.InternalError, err
-		}
-		if err := os.WriteFile(path, data, 0o600); err != nil {
-			return shared.InternalError, err
-		}
-		return shared.TestPass, nil
+func (benchmarkProcessWriter) Flush() error { return nil }
+
+type benchmarkStreamPlugin struct{}
+
+func (benchmarkStreamPlugin) Start() (int, error) {
+	// Exceed the stream buffers so some output must reach the harness before
+	// the RPC returns and the harness starts shutting down the plugin.
+	padding := strings.Repeat("x", 512<<10)
+	if _, err := fmt.Fprintln(os.Stdout, benchmarkProgress, padding); err != nil {
+		return InternalError, err
 	}
-	return shared.BadUsage, fmt.Errorf("unknown mode %q", p.mode)
+	if _, err := fmt.Fprintln(os.Stderr, benchmarkWarning, padding); err != nil {
+		return InternalError, err
+	}
+	report := pluginkit.BenchmarkReport{
+		Schema: pluginkit.BenchmarkSchema, PluginName: benchmarkPlugin,
+		ServiceName: benchmarkTarget, TotalDurationNs: 1000,
+	}
+	data, err := json.Marshal(report)
+	if err != nil {
+		return InternalError, err
+	}
+	dir := filepath.Join(os.Getenv(benchmarkProcessDir), benchmarkTarget)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return InternalError, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, pluginkit.BenchmarkFileName), data, 0o600); err != nil {
+		return InternalError, err
+	}
+	return TestPass, nil
 }
 
-// benchProcess sets up a run of this test binary as a plugin in mode, and
-// returns the write directory and the file its PID lands in.
-func benchProcess(t *testing.T, mode, service string) (writeDir, pidFile string) {
-	t.Helper()
-	writeDir = t.TempDir()
-	pidFile = filepath.Join(t.TempDir(), "pid")
-	t.Setenv(benchPluginEnv, mode)
-	t.Setenv(benchPIDEnv, pidFile)
-	t.Setenv(benchReportEnv, filepath.Join(writeDir, service, pluginkit.BenchmarkFileName))
-	viper.Reset()
-	t.Cleanup(viper.Reset)
-	viper.Set("loglevel", "off")
-	return writeDir, pidFile
-}
-
-// selfBinary is this test binary, which serves as the plugin.
-func selfBinary(t *testing.T) string {
-	t.Helper()
-	self, err := os.Executable()
+func TestBenchmarkProcess_PluginProgressStreams(t *testing.T) {
+	bin, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return self
-}
-
-func TestRunBenchmark_Timeout(t *testing.T) {
-	writeDir, pidFile := benchProcess(t, "hang", "svc")
-	start := time.Now()
-	report, code, err := runBenchmark(selfBinary(t), "svc", writeDir, false, time.Second)
-	took := time.Since(start)
-	if report != nil || code != shared.InternalError {
-		t.Fatalf("report = %+v, code = %d; want no report and InternalError", report, code)
-	}
-	if err == nil || !strings.Contains(err.Error(), "plugin did not finish within 1s, so pvtr stopped it") ||
-		!strings.Contains(err.Error(), "it wrote no benchmark report") {
-		t.Errorf("err = %v", err)
-	}
-	if took > 15*time.Second {
-		t.Errorf("benchmark took %s with a 1s timeout", took)
-	}
-	data, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatalf("the plugin never started: %v", err)
-	}
-	pid, _ := strconv.Atoi(string(data))
-	waitForExit(t, pid)
-}
-
-func TestRunBenchmark_WithinTimeout(t *testing.T) {
-	for name, timeout := range map[string]time.Duration{"a timeout": 30 * time.Second, "no limit": 0} {
-		t.Run(name, func(t *testing.T) {
-			writeDir, _ := benchProcess(t, "report", "svc")
-			report, code, err := runBenchmark(selfBinary(t), "svc", writeDir, false, timeout)
-			if err != nil || code != shared.TestPass {
-				t.Fatalf("code = %d, err = %v", code, err)
+	for _, mode := range []string{"json", "text"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, bin)
+			handshake := shared.GetHandshakeConfig()
+			cmd.Env = append(os.Environ(), benchmarkProcessMode+"="+mode, benchmarkProcessDir+"="+t.TempDir(),
+				handshake.MagicCookieKey+"=", "GORACE=atexit_sleep_ms=0")
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("benchmark command: %v, stderr tail %q", err, tailOf(stderr.Bytes(), 200))
 			}
-			if report == nil || report.PluginName != "bench-plugin" || report.WallClockNs <= 0 {
-				t.Errorf("report = %+v", report)
+			if !strings.Contains(stderr.String(), benchmarkWarning) {
+				t.Error("plugin stderr warning was lost")
 			}
-		})
-	}
-}
-
-// pvtr benchmark --timeout stops a plugin that runs past it, and the command
-// fails with the reason.
-func TestBenchmarkCmd_Timeout(t *testing.T) {
-	writeDir, _ := benchProcess(t, "hang", "svc")
-	var out benchBufWriter
-	cmd := benchmarkCmd(func() Writer { return &out })
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-	cmd.SetArgs([]string{selfBinary(t), "--target", "svc", "--write-directory", writeDir, "--timeout", "1s"})
-	start := time.Now()
-	err := cmd.Execute()
-	if err == nil || !strings.Contains(err.Error(), "did not finish within 1s") {
-		t.Fatalf("err = %v, want the timeout", err)
-	}
-	if code := ExitCode(err); code != shared.InternalError {
-		t.Errorf("pvtr would exit %d, want InternalError", code)
-	}
-	if took := time.Since(start); took > 15*time.Second {
-		t.Errorf("took %s", took)
-	}
-}
-
-// With no --timeout, benchmark uses the target's timeout from the config.
-func TestBenchmarkCmd_TimeoutFromConfig(t *testing.T) {
-	writeDir, _ := benchProcess(t, "hang", "svc")
-	viper.Set("targets.svc.timeout", "1s")
-	var out benchBufWriter
-	cmd := benchmarkCmd(func() Writer { return &out })
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-	cmd.SetArgs([]string{selfBinary(t), "--target", "svc", "--write-directory", writeDir})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "did not finish within 1s") {
-		t.Fatalf("err = %v, want the config's timeout", err)
-	}
-}
-
-func TestBenchmarkTimeout(t *testing.T) {
-	viper.Reset()
-	t.Cleanup(viper.Reset)
-	viper.Set("timeout", "10m")
-	viper.Set("targets.svc.timeout", "2m")
-	viper.Set("targets.bad.timeout", "soon")
-	for _, tc := range []struct {
-		name, flag string
-		set        bool
-		service    string
-		want       time.Duration
-		err        string
-	}{
-		{name: "the target's timeout", service: "svc", want: 2 * time.Minute},
-		{name: "the top-level timeout", service: "other", want: 10 * time.Minute},
-		{name: "the flag over the config", flag: "5s", set: true, service: "svc", want: 5 * time.Second},
-		{name: "the flag at 0 lifts the limit", flag: "0", set: true, service: "svc"},
-		{name: "the flag empty lifts the limit", flag: "", set: true, service: "svc"},
-		{name: "a bad flag", flag: "5", set: true, service: "svc", err: `--timeout "5" is not a duration`},
-		{name: "a negative flag", flag: "-5s", set: true, service: "svc", err: `--timeout "-5s" must not be negative`},
-		{name: "a bad config", service: "bad", err: "bad timeout for target bad: targets.bad.timeout is \"soon\""},
-		{name: "the flag hides a bad config", flag: "1m", set: true, service: "bad", want: time.Minute},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := benchmarkTimeout(tc.flag, tc.set, tc.service)
-			if tc.err != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.err) {
-					t.Errorf("err = %v, want %q", err, tc.err)
+			if mode == "text" {
+				if !strings.Contains(stdout.String(), benchmarkProgress) || !strings.Contains(stdout.String(), "Benchmark: "+benchmarkPlugin) {
+					t.Error("text mode must keep plugin progress and the benchmark summary on stdout")
 				}
 				return
 			}
-			if err != nil || got != tc.want {
-				t.Errorf("got %s, %v; want %s", got, err, tc.want)
+			if !strings.Contains(stderr.String(), benchmarkProgress) {
+				t.Error("JSON mode must route plugin progress to stderr")
+			}
+			var report pluginkit.BenchmarkReport
+			if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+				t.Fatalf("stdout is not one JSON report: %v", err)
+			}
+			if report.Schema != pluginkit.BenchmarkSchema || report.PluginName != benchmarkPlugin || report.ServiceName != benchmarkTarget {
+				t.Errorf("unexpected benchmark report: %+v", report)
 			}
 		})
 	}
 }
 
-// A bad timeout fails the benchmark with BadUsage, as pvtr run does, before
-// the plugin starts.
-func TestBenchmarkCmd_BadTimeoutStartsNothing(t *testing.T) {
-	for _, tc := range []struct {
-		name, flag, config, err string
-	}{
-		{name: "the flag", flag: "forever", err: `--timeout "forever" is not a duration`},
-		{name: "the config", config: "soon", err: `bad timeout for target svc`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			writeDir, pidFile := benchProcess(t, "report", "svc")
-			args := []string{selfBinary(t), "--target", "svc", "--write-directory", writeDir}
-			if tc.flag != "" {
-				args = append(args, "--timeout", tc.flag)
-			}
-			if tc.config != "" {
-				viper.Set("targets.svc.timeout", tc.config)
-			}
-			var out benchBufWriter
-			cmd := benchmarkCmd(func() Writer { return &out })
-			cmd.SetOut(&out)
-			cmd.SetErr(&out)
-			cmd.SetArgs(args)
-			err := cmd.Execute()
-			if err == nil || !strings.Contains(err.Error(), tc.err) {
-				t.Fatalf("err = %v", err)
-			}
-			if code := ExitCode(err); code != shared.BadUsage {
-				t.Errorf("pvtr would exit %d, want BadUsage", code)
-			}
-			if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
-				t.Errorf("the plugin started despite a bad timeout")
-			}
-		})
+func tailOf(data []byte, n int) []byte {
+	return data[max(len(data)-n, 0):]
+}
+
+// benchmarkInterruptPlugin stands in for a plugin built with this SDK: it
+// records that its run started, then stops early when interrupted, recording
+// that it reverted its changes, as pluginkit does. Uninterrupted, it runs for
+// benchmarkStepTime.
+type benchmarkInterruptPlugin struct{}
+
+func (benchmarkInterruptPlugin) Start() (int, error) {
+	interrupted := make(chan os.Signal, 1)
+	signal.Notify(interrupted, os.Interrupt)
+	defer signal.Stop(interrupted)
+	dir := os.Getenv(benchmarkProcessDir)
+	if err := os.WriteFile(filepath.Join(dir, "pid"), []byte(fmt.Sprint(os.Getpid())), 0o600); err != nil {
+		return InternalError, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "busy"), nil, 0o600); err != nil {
+		return InternalError, err
+	}
+	select {
+	case <-interrupted:
+		if err := os.WriteFile(filepath.Join(dir, "reverted"), nil, 0o600); err != nil {
+			return InternalError, err
+		}
+		return Aborted, nil
+	case <-time.After(benchmarkStepTime):
+		return TestPass, nil
 	}
 }
 
-// harness.Run, the entry point pvtr run calls, applies the target's timeout.
-func TestRun_TimeoutThroughHarness(t *testing.T) {
-	_, pidFile := benchProcess(t, "hang", "svc")
-	viper.Set("targets.svc.timeout", "1s")
-	viper.Set("targets.svc.plugin", "test/bench")
-	self := selfBinary(t)
-	cmd := exec.Command(self)
-	cmd.Env = os.Environ()
-	pkg := &PluginPkg{Name: "test/bench", Path: self, ServiceTarget: "svc", Installed: true, Requested: true, Command: cmd}
-
-	var out benchBufWriter
-	var log strings.Builder
-	logger := hclog.New(&hclog.LoggerOptions{Output: &log, Level: hclog.Error})
-	start := time.Now()
-	code := Run(context.Background(), &out, logger, func() []*PluginPkg { return []*PluginPkg{pkg} })
-	if code != shared.InternalError || time.Since(start) > 15*time.Second {
-		t.Fatalf("exit = %d after %s; log:\n%s", code, time.Since(start), log.String())
+// Interrupting the benchmark asks the plugin to stop and waits for it, as pvtr
+// run does, instead of leaving it running after the harness exits.
+func TestBenchmarkProcess_InterruptStopsThePlugin(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot send an interrupt to another process")
 	}
-	if pkg.Timeout != time.Second || !strings.Contains(log.String(), "plugin for svc did not finish within 1s") {
-		t.Errorf("Timeout = %s; log:\n%s", pkg.Timeout, log.String())
-	}
-	data, err := os.ReadFile(pidFile)
+	bin, err := os.Executable()
 	if err != nil {
-		t.Fatalf("the plugin never started: %v", err)
+		t.Fatal(err)
 	}
-	pid, _ := strconv.Atoi(string(data))
-	waitForExit(t, pid)
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin)
+	handshake := shared.GetHandshakeConfig()
+	cmd.Env = append(os.Environ(), benchmarkProcessMode+"="+benchmarkInterruptMode, benchmarkProcessDir+"="+dir,
+		handshake.MagicCookieKey+"=", "GORACE=atexit_sleep_ms=0")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	busy := filepath.Join(dir, "busy")
+	for start := time.Now(); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(busy); err == nil {
+			break
+		}
+		if time.Since(start) > 10*time.Second {
+			_ = cmd.Process.Kill()
+			t.Fatalf("the plugin never started its run; stderr tail %q", tailOf(stderr.Bytes(), 400))
+		}
+	}
+
+	interruptedAt := time.Now()
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	err = cmd.Wait()
+	if elapsed := time.Since(interruptedAt); elapsed >= benchmarkStepTime {
+		t.Errorf("the benchmark took %v after the interrupt, as long as an uninterrupted run", elapsed)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != Aborted {
+		t.Errorf("exit = %v, want code %d (Aborted); stderr tail %q", err, Aborted, tailOf(stderr.Bytes(), 400))
+	}
+	if !strings.Contains(stderr.String(), "benchmark interrupted") {
+		t.Errorf("stderr does not say the benchmark was interrupted: %q", tailOf(stderr.Bytes(), 400))
+	}
+	if _, err := os.Stat(filepath.Join(dir, "reverted")); err != nil {
+		t.Errorf("the plugin did not stop and revert before the benchmark exited: %v", err)
+	}
+	pidText, err := os.ReadFile(filepath.Join(dir, "pid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pid int
+	if _, err := fmt.Sscan(string(pidText), &pid); err != nil {
+		t.Fatal(err)
+	}
+	for start := time.Now(); processAlive(pid); time.Sleep(20 * time.Millisecond) {
+		if time.Since(start) > 2*time.Second {
+			if p, err := os.FindProcess(pid); err == nil {
+				_ = p.Kill()
+			}
+			t.Fatalf("plugin process %d is still running after the benchmark exited", pid)
+		}
+	}
+}
+
+// processAlive reports whether a process with pid exists. Signal 0 checks
+// for the process without signalling it; the test that uses this does not
+// run on Windows.
+func processAlive(pid int) bool {
+	p, err := os.FindProcess(pid)
+	return err == nil && p.Signal(syscall.Signal(0)) == nil
+}
+
+// A benchmark cancelled before the plugin's run starts does not start it.
+func TestRunBenchmark_CancelledBeforeStart(t *testing.T) {
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	// The plugin process is this test binary, serving benchmarkStreamPlugin,
+	// which writes a report as soon as its run starts.
+	t.Setenv(benchmarkProcessMode, "json")
+	t.Setenv(benchmarkProcessDir, dir)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	report, code, err := runBenchmark(ctx, bin, benchmarkTarget, dir, false, 0, io.Discard)
+	if report != nil {
+		t.Errorf("want no report, got %+v", report)
+	}
+	var exitErr *ExitCodeError
+	if code != Aborted || !errors.As(err, &exitErr) || exitErr.Code != Aborted {
+		t.Errorf("got code %d, err %v; want Aborted", code, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, benchmarkTarget, pluginkit.BenchmarkFileName)); !os.IsNotExist(err) {
+		t.Errorf("the plugin's run started although the benchmark was cancelled: %v", err)
+	}
 }

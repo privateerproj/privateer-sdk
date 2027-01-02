@@ -55,7 +55,9 @@ func TestRenderPluginDetails(t *testing.T) {
 			{Name: "acme/scanner", Version: "1.0.0", Installed: true, Requested: true},
 		}
 		var b strings.Builder
-		renderPluginDetails(&b, plugins)
+		if err := renderPluginDetails(&b, plugins); err != nil {
+			t.Fatal(err)
+		}
 		if n := countRows(b.String(), "acme/scanner", "1.0.0"); n != 1 {
 			t.Errorf("expected 1 row for acme/scanner@1.0.0, got %d\n%s", n, b.String())
 		}
@@ -67,7 +69,9 @@ func TestRenderPluginDetails(t *testing.T) {
 			{Name: "acme/scanner", Version: "2.0.0", Installed: true, Requested: true},
 		}
 		var b strings.Builder
-		renderPluginDetails(&b, plugins)
+		if err := renderPluginDetails(&b, plugins); err != nil {
+			t.Fatal(err)
+		}
 		if n := countRows(b.String(), "acme/scanner", "1.0.0"); n != 1 {
 			t.Errorf("expected 1 row for acme/scanner@1.0.0, got %d", n)
 		}
@@ -79,7 +83,9 @@ func TestRenderPluginDetails(t *testing.T) {
 	t.Run("renders empty version as dash", func(t *testing.T) {
 		plugins := []*PluginPkg{{Name: "acme/unpinned", Version: "", Requested: true}}
 		var b strings.Builder
-		renderPluginDetails(&b, plugins)
+		if err := renderPluginDetails(&b, plugins); err != nil {
+			t.Fatal(err)
+		}
 		if n := countRows(b.String(), "acme/unpinned", "-"); n != 1 {
 			t.Errorf("expected unpinned plugin to render version as '-', got:\n%s", b.String())
 		}
@@ -94,7 +100,9 @@ func TestRenderPluginDetails(t *testing.T) {
 			entry:     &manifest.Plugin{Name: "acme/unpinned", Version: "2.0.0"},
 		}}
 		var b strings.Builder
-		renderPluginDetails(&b, plugins)
+		if err := renderPluginDetails(&b, plugins); err != nil {
+			t.Fatal(err)
+		}
 		if n := countRows(b.String(), "acme/unpinned", "2.0.0"); n != 1 {
 			t.Errorf("expected unpinned resolved plugin to render '2.0.0', got:\n%s", b.String())
 		}

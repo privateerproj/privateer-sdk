@@ -47,8 +47,37 @@ func AutoInstall() bool {
 // refused, and `pvtr run` refuses any plugin whose manifest entry lacks a
 // verified signer identity or a recorded binary digest. Failures are loud
 // errors, never silent skips.
+//
+// The value fails closed: only an unset key, a false boolean, a string that
+// strconv.ParseBool reads as false, or a numeric zero turns the policy off.
+// Anything else, such as "yes", "on" or a typo, turns it on, so a value the
+// operator meant as on cannot silently disable signature checks.
 func RequireSignedPlugins() bool {
-	return viper.GetBool("require-signed-plugins")
+	return failClosedBool(viper.Get("require-signed-plugins"))
+}
+
+// failClosedBool reads v as a boolean that is on unless v is clearly off.
+func failClosedBool(v any) bool {
+	switch v := v.(type) {
+	case nil:
+		return false
+	case bool:
+		return v
+	case string:
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		return err != nil || b
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return rv.Int() != 0
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return rv.Uint() != 0
+	case reflect.Float32, reflect.Float64:
+		return rv.Float() != 0
+	default:
+		return true
+	}
 }
 
 // targetFlags holds the flag set registered by command.SetRunFlags so

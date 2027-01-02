@@ -29,6 +29,7 @@ func TestInstallCmdReportsFlushError(t *testing.T) {
 	t.Cleanup(viper.Reset)
 	t.Cleanup(func() { configload.Record(nil) })
 	configload.Record(nil)
+	viper.SetConfigFile(filepath.Join(t.TempDir(), "config.yml"))
 	viper.Set("binaries-path", t.TempDir())
 
 	flushErr := errors.New("output unavailable")
@@ -96,6 +97,29 @@ func TestInstallCmdSuccessfulFlushReturnsNil(t *testing.T) {
 	}
 	if !w.flushed {
 		t.Error("install did not attempt to flush after successful work")
+	}
+}
+
+// install --from-config must exit BadUsage, not succeed, when no config file
+// was loaded and no services are configured.
+func TestInstallCmdFromConfigNoConfigFileIsBadUsage(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	t.Cleanup(func() { configload.Record(nil) })
+	configload.Record(nil)
+
+	cmd := GetInstallCmd(func() Writer { return tabwriter.NewWriter(&bytes.Buffer{}, 0, 0, 1, ' ', 0) }) //nolint:staticcheck // the legacy command is the one under test
+	cmd.SilenceErrors = true
+	cmd.SilenceUsage = true
+	cmd.SetArgs([]string{"--from-config"})
+
+	err := cmd.Execute()
+	if err == nil {
+		t.Fatal("install --from-config succeeded with no config file")
+	}
+	var coded *ExitCodeError
+	if !errors.As(err, &coded) || coded.Code != BadUsage {
+		t.Fatalf("install --from-config error = %v (exit %d), want a BadUsage (%d) exit code", err, ExitCode(err), BadUsage)
 	}
 }
 

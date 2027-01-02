@@ -4,12 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	hclog "github.com/hashicorp/go-hclog"
 	hcplugin "github.com/hashicorp/go-plugin"
@@ -19,6 +22,7 @@ import (
 	"github.com/privateerproj/privateer-sdk/internal/configfield"
 	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
+	"github.com/privateerproj/privateer-sdk/internal/oci"
 )
 
 // PluginError retains an error object and the name of the pack that generated it.
@@ -60,6 +64,10 @@ type PluginPkg struct {
 	// configError marks an invalid config entry (a version pinned in the
 	// plugin field) so the run reports the config error, not "not installed".
 	configError bool
+	// manifestError marks a plugin that could not be resolved because
+	// plugins.json could not be read, so the run reports that instead of
+	// "not installed" (reinstalling cannot fix a broken manifest).
+	manifestError bool
 }
 
 // getBinary resolves the on-disk path of the plugin binary from the manifest.
@@ -75,6 +83,7 @@ func (p *PluginPkg) getBinary() (binaryPath string, err error) {
 	binariesPath := config.GetBinariesPath()
 	m, err := manifest.Load(binariesPath)
 	if err != nil {
+		p.manifestError = true
 		return "", fmt.Errorf("loading plugin manifest: %w", err)
 	}
 
@@ -268,10 +277,73 @@ func canonicalPath(p string) string {
 
 // reinstallHint names the command that repairs an entry.
 func reinstallHint(entry *manifest.Plugin) string {
-	if entry.Coordinate == "" {
+	if entry == nil || entry.Coordinate == "" {
 		return "reinstall it from its original local binary"
 	}
-	return fmt.Sprintf("reinstall it with `pvtr install %s@%s`", entry.Coordinate, entry.Version)
+	ref := printableText(entry.Coordinate)
+	if v := printableText(entry.Version); v != "" {
+		ref += "@" + v
+	}
+	return fmt.Sprintf("reinstall it with `pvtr install %s%s%s`",
+		shellQuote(ref), binariesPathOption(config.GetBinariesPath()), hubURLFlag(oci.HubURL()))
+}
+
+func defaultBinariesPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return filepath.Join(".", ".privateer", "bin")
+	}
+	return filepath.Join(home, ".privateer", "bin")
+}
+
+func binariesPathOption(binariesPath string) string {
+	clean := printableText(binariesPath)
+	if clean == "" {
+		return ""
+	}
+	if filepath.Clean(clean) == filepath.Clean(defaultBinariesPath()) &&
+		viper.GetString("config") == "" && viper.GetString("binaries-path") == "" {
+		return ""
+	}
+	return " --binaries-path " + shellQuote(clean)
+}
+
+func hubURLFlag(hubURL string) string {
+	if hubURL == "" || hubURL == oci.DefaultHubURL {
+		return ""
+	}
+	if printableText(hubURL) != hubURL {
+		return " --hub-url <your hub URL>"
+	}
+	if u, err := url.Parse(hubURL); err == nil &&
+		(u.Scheme == "http" || u.Scheme == "https") &&
+		u.Hostname() != "" &&
+		u.User == nil &&
+		(u.EscapedPath() == "" || u.EscapedPath() == "/") &&
+		u.RawQuery == "" &&
+		!u.ForceQuery &&
+		u.Fragment == "" {
+		return " --hub-url " + shellQuote(hubURL)
+	}
+	return " --hub-url <your hub URL>"
+}
+
+var shellSafe = regexp.MustCompile(`^[A-Za-z0-9_./:@%+=,-]+$`)
+
+func shellQuote(s string) string {
+	if shellSafe.MatchString(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func printableText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return -1
+	}, s)
 }
 
 // verifyBeforeExec is the last check before the plugin starts. It applies the

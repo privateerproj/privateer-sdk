@@ -154,14 +154,16 @@ func checkAliases(data []byte) error {
 	if len(anchors.nodes) == 0 {
 		return nil
 	}
-	literal := &nodeCounter{}
-	expanded := &nodeCounter{sizes: map[string]int{}}
-	for _, doc := range file.Docs {
-		ast.Walk(literal, doc)
-		ast.Walk(expanded, doc)
+	var extra int
+	counter := &aliasCounter{
+		sizes: map[string]int{},
+		extra: &extra,
 	}
-	if expanded.total-literal.total > maxAliasExpansion {
-		return fmt.Errorf("malformed catalog YAML: aliases expand to more than %d extra nodes", maxAliasExpansion)
+	for _, doc := range file.Docs {
+		ast.Walk(counter, doc)
+		if extra > maxAliasExpansion {
+			return fmt.Errorf("malformed catalog YAML: aliases expand to more than %d extra nodes", maxAliasExpansion)
+		}
 	}
 	return nil
 }
@@ -224,39 +226,50 @@ func (f *aliasFinder) Visit(n ast.Node) ast.Visitor {
 	return f
 }
 
-// nodeCounter counts AST nodes. With sizes set, it also counts what each alias
-// stands for: the size of its anchor (checkAliases has made names unique), recorded in
-// document order, so nested aliases cost one walk rather than an expansion.
-// Totals saturate just past the limit so they cannot overflow.
-type nodeCounter struct {
+// aliasCounter walks the AST once in document order, recording each anchor's
+// expanded subtree size (checkAliases has made names unique) and accumulating
+// the extra nodes added by aliases directly into *extra. Counting extra nodes
+// directly avoids subtracting two capped document-wide totals, where a large
+// literal prefix would otherwise mask unbounded alias expansion.
+// Counts saturate just past maxAliasExpansion so they cannot overflow.
+type aliasCounter struct {
 	sizes map[string]int
-	total int
+	extra *int
+	size  int
 }
 
-func (c *nodeCounter) add(n int) {
-	c.total = min(c.total+n, 2*maxAliasExpansion+1)
+func (c *aliasCounter) addSize(n int) {
+	c.size = min(c.size+n, maxAliasExpansion+2)
 }
 
-func (c *nodeCounter) Visit(n ast.Node) ast.Visitor {
-	if c.sizes == nil {
-		c.add(1)
-		return c
+func (c *aliasCounter) addExtra(n int) {
+	*c.extra = min(*c.extra+n, maxAliasExpansion+1)
+}
+
+func (c *aliasCounter) Visit(n ast.Node) ast.Visitor {
+	if *c.extra > maxAliasExpansion {
+		return nil
 	}
 	switch n := n.(type) {
 	case *ast.AnchorNode:
-		inner := &nodeCounter{sizes: c.sizes}
+		inner := &aliasCounter{sizes: c.sizes, extra: c.extra}
 		ast.Walk(inner, n.Value)
-		c.sizes[anchorName(n.Name)] = inner.total
-		c.add(1 + inner.total)
+		c.sizes[anchorName(n.Name)] = inner.size
+		c.addSize(1 + inner.size)
 		return nil
 	case *ast.AliasNode:
-		size, ok := c.sizes[anchorName(n.Value)]
-		if !ok {
-			size = 1
+		size := 1
+		if n.Value != nil {
+			if s, ok := c.sizes[anchorName(n.Value)]; ok {
+				size = s
+			}
 		}
-		c.add(size)
+		if size > 1 {
+			c.addExtra(size - 1)
+		}
+		c.addSize(size)
 		return nil
 	}
-	c.add(1)
+	c.addSize(1)
 	return c
 }

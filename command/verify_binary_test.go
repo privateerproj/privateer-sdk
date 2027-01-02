@@ -178,7 +178,9 @@ func TestList_ShowsTamperedAsRefused(t *testing.T) {
 	plugins := getLocalPlugins()
 	markRefused(plugins)
 	var out bytes.Buffer
-	renderPluginDetails(&out, plugins)
+	if err := renderPluginDetails(&out, plugins); err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(out.String(), "refused") {
 		t.Errorf("list output does not show the plugin as refused:\n%s", out.String())
 	}
