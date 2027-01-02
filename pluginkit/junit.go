@@ -232,27 +232,6 @@ type junitContext struct {
 	requirementText string // the requirement's text in the catalog
 }
 
-// requirementKey names a requirement within a catalog. Two controls can use
-// the same requirement id, so the id alone is not enough.
-type requirementKey struct {
-	control, requirement string
-}
-
-// requirementTexts maps each requirement in catalog to its text. The catalog
-// is the suite's, with imports resolved; it is nil for a suite that never ran.
-func requirementTexts(catalog *gemara.ControlCatalog) map[requirementKey]string {
-	texts := map[requirementKey]string{}
-	if catalog == nil {
-		return texts
-	}
-	for _, control := range catalog.Controls {
-		for _, req := range control.AssessmentRequirements {
-			texts[requirementKey{control.Id, req.Id}] = req.Text
-		}
-	}
-	return texts
-}
-
 // junitCase renders one requirement's assessment.
 func junitCase(c junitContext, log *gemara.AssessmentLog) (junitTestCase, time.Duration) {
 	elapsed := junitElapsed(log.Start, log.End)

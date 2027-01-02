@@ -71,7 +71,7 @@ func ExampleNewConfig_invalid() {
 	fmt.Println(cfg.Error)
 	// Output:
 	// missing required variables: [example_token]
-	// bad output type, allowed output types are json, yaml, sarif, gemara, or junit
+	// bad output type, allowed output types are json, yaml, sarif, gemara, junit, or markdown
 }
 
 // The typed getters return the zero value when a var is missing or can't be

@@ -94,7 +94,11 @@ Two cases do not stop the run and are logged instead:
 
 ### Endpoints without a key
 
-A local model that speaks a supported API needs no credential:
+A local model that speaks a supported API needs no credential. Put
+`ai_base_url` in `~/.privateer/config.yml`, in `PVTR_AI_BASE_URL`, or in a file
+you pass with `--config`: a `./config.yml` found in the working directory
+cannot set it, at the top level or in a target's `vars`, so a checkout cannot
+send your API key to a server of its choosing.
 
 ```yaml
 ai_provider: openai

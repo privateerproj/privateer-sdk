@@ -214,6 +214,7 @@ func TestSummarize_UnreadTargetsAreCounted(t *testing.T) {
 	write(t, dir, "crashed", "crashed.log", "loader failed")
 	write(t, dir, "sarif", "sarif.sarif", "{}")
 	write(t, dir, "junit", "junit.xml", "<testsuites></testsuites>")
+	write(t, dir, "markdown", "markdown.md", "# Results for markdown\n")
 	write(t, dir, "broken", "broken.json", "{")
 
 	report, err := results.Summarize(dir, "")
@@ -228,8 +229,8 @@ func TestSummarize_UnreadTargetsAreCounted(t *testing.T) {
 			t.Errorf("%s has no note", target.Target)
 		}
 	}
-	want := map[string]string{"good": "Passed", "crashed": "Unknown", "sarif": "Unknown", "junit": "Unknown", "broken": "Unknown"}
-	if !maps.Equal(got, want) || report.Count("Unknown") != 4 {
+	want := map[string]string{"good": "Passed", "crashed": "Unknown", "sarif": "Unknown", "junit": "Unknown", "markdown": "Unknown", "broken": "Unknown"}
+	if !maps.Equal(got, want) || report.Count("Unknown") != 5 {
 		t.Errorf("targets = %v, counts = %v", got, report.Counts)
 	}
 }
@@ -377,7 +378,7 @@ func TestSummarize_NewestFileAndTargetFilter(t *testing.T) {
 // A format that is not summarized still counts as the newest file, so an older
 // result in a reused write directory is not reported as the current one.
 func TestSummarize_NewerUnreadFormatHidesStaleResult(t *testing.T) {
-	for file, format := range map[string]string{"repo.sarif": "SARIF", "repo.xml": "JUnit"} {
+	for file, format := range map[string]string{"repo.sarif": "SARIF", "repo.xml": "JUnit", "repo.md": "Markdown"} {
 		t.Run(format, func(t *testing.T) {
 			dir := t.TempDir()
 			stale := write(t, dir, "repo", "repo.yaml", "evaluation-suites:\n- result: Passed\n  control-evaluations:\n    evaluations: [{name: C, result: Passed}]\n")

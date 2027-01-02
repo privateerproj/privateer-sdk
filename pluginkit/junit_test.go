@@ -658,7 +658,7 @@ func TestWriteResults_UnsupportedOutputNamesJUnit(t *testing.T) {
 	cfg.WriteDirectory = t.TempDir()
 	o := &EvaluationOrchestrator{ServiceName: "test-service", PluginName: "test-plugin", config: cfg}
 	err := o.WriteResults()
-	if err == nil || !strings.Contains(err.Error(), "'gemara', and 'junit'") {
+	if err == nil || !strings.Contains(err.Error(), "'gemara', 'junit', and 'markdown'") {
 		t.Errorf("err = %v, want it to list junit", err)
 	}
 }

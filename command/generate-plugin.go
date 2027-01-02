@@ -96,6 +96,11 @@ func generatePlugin(logger hclog.Logger, cfg PluginConfig) (exitCode int) {
 		return InternalError
 	}
 
+	if err := data.validateCatalogIDs(); err != nil {
+		logger.Error(err.Error())
+		return InternalError
+	}
+
 	if err := data.getAssessmentRequirements(); err != nil {
 		logger.Error(err.Error())
 		return InternalError
@@ -246,6 +251,59 @@ func (c *CatalogData) getAssessmentRequirements() error {
 		return errors.New("no requirements retrieved from catalog")
 	}
 	return nil
+}
+
+// catalogIDPunctuation lists the characters other than letters and digits
+// that a catalog id may contain. Published catalogs use ids like
+// "CCC.Core.C01.TR01", "OSPS-AC-01.01", "tlp_amber", "Maturity Level 1" and
+// "2013 A.11.1.1", and the generator has accepted an id like "acme/my cat"
+// since snake_case was added.
+const catalogIDPunctuation = ".-_/ "
+
+// validateCatalogIDs rejects catalog ids that the plugin templates cannot
+// render safely. The templates write ids into Go string literals, Go line
+// comments and YAML without escaping them, so a quote, a backslash or a line
+// break in an id would let the catalog add code to the generated plugin. Only
+// letters, digits and catalogIDPunctuation pass.
+func (c *CatalogData) validateCatalogIDs() error {
+	var errs []error
+	type fieldID struct{ field, id string }
+	seen := make(map[fieldID]bool)
+	check := func(field, id string) {
+		if isPlainCatalogID(id) || seen[fieldID{field, id}] {
+			return
+		}
+		seen[fieldID{field, id}] = true
+		errs = append(errs, fmt.Errorf("catalog %s %q may contain only letters, digits, spaces and %q", field, id, ".-_/"))
+	}
+	check("metadata.id", c.Metadata.Id)
+	for _, control := range c.Controls {
+		for _, requirement := range control.AssessmentRequirements {
+			check("assessment requirement id", requirement.Id)
+			for _, a := range requirement.Applicability {
+				check("applicability", a)
+			}
+		}
+	}
+	for _, mapping := range c.Imports {
+		check("imports reference-id", mapping.ReferenceId)
+		for _, entry := range mapping.Entries {
+			check("imports entry reference-id", entry.ReferenceId)
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("catalog ids are not safe to render into a plugin: %w", errors.Join(errs...))
+	}
+	return nil
+}
+
+func isPlainCatalogID(id string) bool {
+	for _, r := range id {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune(catalogIDPunctuation, r) {
+			return false
+		}
+	}
+	return true
 }
 
 // commentSafe keeps text from ending a Go block comment early. The template
