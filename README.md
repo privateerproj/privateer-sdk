@@ -16,6 +16,8 @@ The website includes:
 - API reference and examples
 - Best practices and patterns
 
+To accept a known finding for a limited time, see [waivers](docs/waivers.md).
+
 ## Quick Start
 
 ### Installation
