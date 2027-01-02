@@ -12,9 +12,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -54,7 +56,37 @@ func HubURL() string {
 	if base == "" {
 		base = DefaultHubURL
 	}
-	return strings.TrimRight(base, "/")
+	return strings.TrimRight(strings.TrimSpace(base), "/")
+}
+
+// CheckHubURL reports why raw cannot be a hub base URL: it must be an http or
+// https URL with a host, and carry no query or fragment, since a request path
+// is added to it. The hub URL comes from a flag, a config key or an environment
+// variable, and a value such as "hub.grc.store" with no scheme would otherwise
+// reach the transport and fail with `unsupported protocol scheme ""`, naming
+// neither the setting nor what is wrong with it.
+//
+// The hub URL can carry a credential (a user:password, or a token in the query
+// this check rejects), so no error here quotes the value. They name the setting
+// and the problem, and at most the scheme and host of a URL that parsed.
+func CheckHubURL(raw string) error {
+	u, err := url.Parse(raw)
+	switch {
+	case err != nil:
+		// url.Parse quotes the whole input in its error, so report only its reason.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		return fmt.Errorf("hub-url is not a URL: %v", err)
+	case u.Scheme != "http" && u.Scheme != "https":
+		return fmt.Errorf("hub-url must start with http:// or https://, for example %s", DefaultHubURL)
+	case u.Host == "":
+		return fmt.Errorf("hub-url has no host, for example %s", DefaultHubURL)
+	case u.RawQuery != "" || u.Fragment != "":
+		return fmt.Errorf("hub-url for %s://%s must not have a query or fragment: it is the base the SDK adds request paths to", u.Scheme, u.Host)
+	}
+	return nil
 }
 
 // Client issues pvtr's anonymous hub JSON calls: Browse, GetPluginDetails and
@@ -87,6 +119,9 @@ func (c *Client) BaseURL() string { return c.baseURL }
 // delegates to it and wraps the two failures, so every caller that pulls from
 // the hub's registry reports them identically.
 func (c *Client) Registry(ctx context.Context) (host string, plainHTTP bool, err error) {
+	if err := CheckHubURL(c.baseURL); err != nil {
+		return "", false, err
+	}
 	remote, err := ckhub.Discover(ctx, c.baseURL)
 	if err != nil {
 		return "", false, fmt.Errorf("hub discovery: %w", err)
@@ -123,11 +158,20 @@ func (e *httpStatusError) Error() string {
 	return fmt.Sprintf("%s %s returned status %d", method, e.endpoint, e.status)
 }
 
+// maxHubJSONBytes caps the body getJSON reads from a 200 response. The
+// documents are a plugin or catalog record or the plugin directory, kilobytes
+// to a few megabytes at most, and the hub URL is configurable, so an endpoint
+// that never stops would otherwise be buffered until the request timeout.
+const maxHubJSONBytes int64 = 8 << 20 // 8 MiB
+
 // getJSON performs an anonymous GET against the hub and decodes a 200 response
 // body into out. Every hub call from this package is an anonymous GET (Browse,
 // GetPluginDetails). A non-200 yields an *httpStatusError so a caller can
 // inspect the code, preserving actionable hub error codes in messages.
 func (c *Client) getJSON(ctx context.Context, path string, out any) error {
+	if err := CheckHubURL(c.baseURL); err != nil {
+		return err
+	}
 	endpoint := c.baseURL + path
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -143,7 +187,16 @@ func (c *Client) getJSON(ctx context.Context, path string, out any) error {
 		return &httpStatusError{method: http.MethodGet, endpoint: endpoint, status: resp.StatusCode, body: string(bytes.TrimSpace(detail))}
 	}
 	if out != nil {
-		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		// One byte past the limit shows the body was longer, instead of cutting
+		// it short and reporting the JSON error that causes.
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxHubJSONBytes+1))
+		if err != nil {
+			return fmt.Errorf("reading response from %s: %w", endpoint, err)
+		}
+		if int64(len(body)) > maxHubJSONBytes {
+			return fmt.Errorf("response from %s is larger than the %d byte limit", endpoint, maxHubJSONBytes)
+		}
+		if err := json.Unmarshal(body, out); err != nil {
 			return fmt.Errorf("decoding response from %s: %w", endpoint, err)
 		}
 	}

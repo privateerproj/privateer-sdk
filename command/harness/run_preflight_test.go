@@ -1,7 +1,9 @@
 package harness
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +13,7 @@ import (
 	hclog "github.com/hashicorp/go-hclog"
 	"github.com/spf13/viper"
 
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 	"github.com/privateerproj/privateer-sdk/internal/manifest"
 )
 
@@ -195,5 +198,46 @@ func TestRun_CancelledContextStartsNoPlugin(t *testing.T) {
 	cancel()
 	if code := Run(ctx, flushWriter{}, hclog.NewNullLogger(), getPlugins); code != Aborted {
 		t.Errorf("Run with a cancelled context = %d, want Aborted (%d)", code, Aborted)
+	}
+}
+
+// An unreadable config must be refused with BadUsage regardless of whether
+// autoinstall is enabled, without announcing a target scope or calling getPlugins.
+func TestRun_RefusesUnreadableConfig(t *testing.T) {
+	for _, autoInstall := range []bool{false, true} {
+		name := "autoinstall=false"
+		if autoInstall {
+			name = "autoinstall=true"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Cleanup(func() { configload.Record(nil) })
+			configureRun(t, autoInstall, t.TempDir(), "acme/missing", "")
+			viper.Set("target", "svc")
+
+			loadErr := errors.New("yaml: line 2: did not find expected key")
+			configload.Record(loadErr)
+
+			var logBuf bytes.Buffer
+			logger := hclog.New(&hclog.LoggerOptions{
+				Output: &logBuf,
+				Level:  hclog.Error,
+			})
+			var w bufWriter
+
+			getPlugins := func() []*PluginPkg {
+				t.Error("getPlugins must not be called when the config failed to load")
+				return []*PluginPkg{{Name: "acme/tool", ServiceTarget: "svc", Installed: true, Requested: true}}
+			}
+
+			if code := Run(context.Background(), &w, logger, getPlugins); code != BadUsage {
+				t.Fatalf("Run = %d, want BadUsage (%d)", code, BadUsage)
+			}
+			if !strings.Contains(logBuf.String(), loadErr.Error()) {
+				t.Errorf("log output %q does not contain config load error %q", logBuf.String(), loadErr.Error())
+			}
+			if w.Len() != 0 {
+				t.Errorf("expected no target announcement on unreadable config, got %q", w.String())
+			}
+		})
 	}
 }

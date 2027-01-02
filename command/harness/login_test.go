@@ -1,7 +1,9 @@
 package harness
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/spf13/viper"
+
+	"github.com/privateerproj/privateer-sdk/internal/configload"
 )
 
 const (
@@ -67,6 +71,51 @@ func runLogoutCmd(t *testing.T, args ...string) (string, error) {
 		t.Error("logout did not flush its writer")
 	}
 	return w.String(), err
+}
+
+// A config that failed to load would fall back to the public hub, so login
+// refuses it instead of starting a device grant against the wrong hub.
+func TestLogin_RefusesAConfigThatDidNotLoad(t *testing.T) {
+	t.Cleanup(viper.Reset)
+	t.Cleanup(func() { configload.Record(nil) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("hub must not be contacted for an unreadable config")
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	viper.Set("hub-url", srv.URL)
+	loadErr := errors.New("parse error")
+	configload.Record(loadErr)
+
+	err := runLogin(context.Background(), &infoBufWriter{})
+	if !errors.Is(err, loadErr) {
+		t.Fatalf("expected the config load error, got: %v", err)
+	}
+}
+
+// A config that failed to load would fall back to the public hub, so logout
+// must not remove the public issuer's credentials when the real hub is unknown.
+func TestLogout_RefusesAConfigThatDidNotLoad(t *testing.T) {
+	path := seedCredentials(t, logoutHubIssuer)
+	logoutHub(t, logoutHubIssuer)
+	t.Cleanup(func() { configload.Record(nil) })
+	loadErr := errors.New("parse error")
+	configload.Record(loadErr)
+
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runLogoutCmd(t); !errors.Is(err, loadErr) {
+		t.Fatalf("expected the config load error, got: %v", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Error("logout changed the credential store despite the unreadable config")
+	}
 }
 
 func TestLogout_ForgetsOnlyTheHubIssuer(t *testing.T) {
@@ -174,5 +223,65 @@ func TestLogout_AllWithNothingStored(t *testing.T) {
 	out, err := runLogoutCmd(t, "--all")
 	if err != nil || !strings.Contains(out, "Logged out.") {
 		t.Errorf("logout --all with no stored credentials: out=%q err=%v", out, err)
+	}
+}
+
+func TestLogoutCmd_OutputAndFlushErrors(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	flushErr := errors.New("output unavailable")
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		writeErr error
+		flushErr error
+		wantErr  error
+	}{
+		{"logout write fails", nil, writeErr, nil, writeErr},
+		{"logout flush fails", nil, nil, flushErr, flushErr},
+		{"logout --all write fails", []string{"--all"}, writeErr, nil, writeErr},
+		{"logout --all flush fails", []string{"--all"}, nil, flushErr, flushErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seedCredentials(t, logoutHubIssuer)
+			logoutHub(t, logoutHubIssuer)
+			w := &verifyBufWriter{writeErr: tc.writeErr, flushErr: tc.flushErr}
+			cmd := GetLogoutCmd(func() Writer { return w })
+			cmd.SetArgs(tc.args)
+			cmd.SetOut(&bytes.Buffer{})
+			cmd.SetErr(&bytes.Buffer{})
+
+			err := cmd.Execute()
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tc.wantErr)
+			}
+			if ExitCode(err) != InternalError {
+				t.Errorf("exit = %d, want %d (InternalError)", ExitCode(err), InternalError)
+			}
+			if w.flushes != 1 {
+				t.Errorf("flushes = %d, want 1", w.flushes)
+			}
+		})
+	}
+}
+
+func TestLogoutCmd_PreservesErrorWhenFlushFails(t *testing.T) {
+	seedCredentials(t, logoutHubIssuer)
+	logoutHub(t, logoutHubIssuer)
+	t.Cleanup(func() { configload.Record(nil) })
+	loadErr := errors.New("parse error")
+	configload.Record(loadErr)
+
+	flushErr := errors.New("output unavailable")
+	w := &verifyBufWriter{flushErr: flushErr}
+	cmd := GetLogoutCmd(func() Writer { return w })
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+
+	err := cmd.Execute()
+	if !errors.Is(err, loadErr) || errors.Is(err, flushErr) {
+		t.Fatalf("error = %v, want original loadErr without flushErr", err)
+	}
+	if w.flushes != 1 {
+		t.Errorf("flushes = %d, want 1", w.flushes)
 	}
 }

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gemaraproj/go-gemara"
 	"github.com/privateerproj/privateer-sdk/ai/provider"
@@ -183,6 +185,75 @@ func TestResponseSummary(t *testing.T) {
 	}
 }
 
+func TestResponseSummary_MessageBudget(t *testing.T) {
+	for _, char := range []string{"x", "é"} {
+		for _, messageRunes := range []int{145, 146, 147, 160} {
+			t.Run(fmt.Sprintf("%q/%d message runes", char, messageRunes), func(t *testing.T) {
+				message := strings.Repeat(char, messageRunes)
+				got := (Response{Message: message}).Summary()
+				want := aiAssistedPrefix + message
+				if messageRunes > 146 {
+					want = aiAssistedPrefix + strings.Repeat(char, 145) + "…"
+				}
+				if got != want {
+					t.Errorf("Summary() = %q, want %q", got, want)
+				}
+				if gotRunes := len([]rune(got)); gotRunes > 160 {
+					t.Errorf("Summary() has %d runes, want at most 160", gotRunes)
+				}
+			})
+		}
+	}
+}
+
+func TestResponseSchema_MessageBudget(t *testing.T) {
+	if maxRawMessageChars != 146 {
+		t.Fatalf("raw message budget = %d runes, want 146", maxRawMessageChars)
+	}
+	var schema struct {
+		Properties struct {
+			Message struct {
+				Description string `json:"description"`
+			} `json:"message"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(responseSchema(defaultMaxExplanationChars).Value, &schema); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(schema.Properties.Message.Description, "at most 146 characters") {
+		t.Errorf("message schema description = %q, want 146-character limit", schema.Properties.Message.Description)
+	}
+}
+
+func TestResponseNormalize_MessageBudget(t *testing.T) {
+	for _, char := range []string{"x", "é"} {
+		for _, messageRunes := range []int{145, 146, 147, 160} {
+			t.Run(fmt.Sprintf("%q/%d message runes", char, messageRunes), func(t *testing.T) {
+				message := strings.Repeat(char, messageRunes)
+				response := Response{Message: message}
+				response.normalize(defaultMaxExplanationChars)
+				want := message
+				if messageRunes > 146 {
+					want = strings.Repeat(char, 145) + "…"
+				}
+				if response.Message != want {
+					t.Errorf("normalized Message = %q, want %q", response.Message, want)
+				}
+				if got := response.Summary(); got != aiAssistedPrefix+want {
+					t.Errorf("Summary() = %q, want %q", got, aiAssistedPrefix+want)
+				}
+			})
+		}
+	}
+}
+
+func TestResponseSummary_LongFallback(t *testing.T) {
+	got := (Response{Result: strings.Repeat("é", 160)}).Summary()
+	if !strings.HasPrefix(got, aiAssistedPrefix+"verdict: ") || len([]rune(got)) != 160 || !strings.HasSuffix(got, "…") {
+		t.Errorf("Summary() = %q, want prefixed fallback capped at 160 runes", got)
+	}
+}
+
 // TestAssist_EnforcesTextBudgets covers the strict-shape mechanism: the char
 // budgets are requested via the schema but guaranteed in code, so a model that
 // ignores them still cannot produce a multi-line or oversized Message, and the
@@ -209,8 +280,14 @@ func TestAssist_EnforcesTextBudgets(t *testing.T) {
 	if strings.Contains(response.Message, "\n") {
 		t.Errorf("message must be single-line, got %q", response.Message)
 	}
-	if got := len([]rune(response.Message)); got > 160 {
-		t.Errorf("message length = %d runes, want <= 160", got)
+	if got := len([]rune(response.Message)); got != 146 {
+		t.Errorf("message length = %d runes, want 146", got)
+	}
+	if got := response.Summary(); got != aiAssistedPrefix+response.Message {
+		t.Errorf("Summary() = %q, want raw message with prefix and no further truncation", got)
+	}
+	if got := len([]rune(response.Summary())); got > 160 {
+		t.Errorf("summary length = %d runes, want <= 160", got)
 	}
 	if got := len([]rune(response.Explanation)); got > 100 {
 		t.Errorf("explanation length = %d runes, want <= 100", got)
@@ -268,5 +345,75 @@ func TestAssist_FlowsIntoAssessmentLog(t *testing.T) {
 	}
 	if assessment.Evidence[0].Type != EvidenceType {
 		t.Errorf("harvested evidence type = %q, want %q", assessment.Evidence[0].Type, EvidenceType)
+	}
+}
+
+// A provider that reports no request id, such as a local model, must not give
+// every answer in a run the same evidence id.
+func TestAssist_EvidenceIDsAreUniqueWithoutARequestID(t *testing.T) {
+	const calls = 200
+	ids := make(map[string]bool, calls)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for i := 0; i < calls; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client := &stubClient{resp: &provider.AnalyzeResponse{JSON: json.RawMessage(`{"result":"pass","confidence":"high","message":"m","explanation":"e","citations":null}`)}}
+			_, ev, err := Assist(context.Background(), client, Question{Prompt: "p", Material: "m"})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if ids[ev.Id] {
+				t.Errorf("evidence id %q was given twice", ev.Id)
+			}
+			ids[ev.Id] = true
+		}()
+	}
+	wg.Wait()
+	if len(ids) != calls {
+		t.Errorf("%d distinct ids for %d answers", len(ids), calls)
+	}
+}
+
+func TestEvidenceID_ProviderRequestIDWinsAndBlankFallsBack(t *testing.T) {
+	now := time.Date(2026, 12, 16, 1, 2, 3, 456789012, time.UTC)
+	withID := &provider.AnalyzeResponse{Metadata: provider.ResponseMetadata{RequestID: "  req-9 "}}
+	if got := evidenceID(withID, now); got != "req-9" {
+		t.Errorf("id = %q, want the trimmed request id", got)
+	}
+	for name, resp := range map[string]*provider.AnalyzeResponse{
+		"blank id": {Metadata: provider.ResponseMetadata{RequestID: " \t"}},
+		"no id":    {},
+		"no resp":  nil,
+	} {
+		got := evidenceID(resp, now)
+		if !strings.HasPrefix(got, "ai-20261216T010203.456789012Z-") {
+			t.Errorf("%s: id = %q, want ai-<time to the nanosecond>-<sequence>", name, got)
+		}
+	}
+}
+
+// CollectedAt is UTC, as the suite's own timestamps are, whatever the host's
+// zone is.
+func TestAssist_CollectedAtIsUTC(t *testing.T) {
+	old := time.Local
+	time.Local = time.FixedZone("IST", 5*3600+1800)
+	t.Cleanup(func() { time.Local = old })
+
+	client := &stubClient{resp: &provider.AnalyzeResponse{JSON: json.RawMessage(`{"result":"pass","confidence":"high","message":"m","explanation":"e","citations":null}`)}}
+	_, ev, err := Assist(context.Background(), client, Question{Prompt: "p", Material: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := time.Parse(time.RFC3339, string(ev.CollectedAt))
+	if err != nil {
+		t.Fatalf("CollectedAt %q is not RFC 3339: %v", ev.CollectedAt, err)
+	}
+	if _, offset := got.Zone(); offset != 0 || !strings.HasSuffix(string(ev.CollectedAt), "Z") {
+		t.Errorf("CollectedAt = %q, want UTC", ev.CollectedAt)
 	}
 }

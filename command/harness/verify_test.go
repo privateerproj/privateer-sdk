@@ -18,12 +18,23 @@ import (
 // verifyBufWriter is a minimal Writer capturing output and recording Flush.
 type verifyBufWriter struct {
 	bytes.Buffer
-	flushed bool
+	flushed  bool
+	flushes  int
+	writeErr error
+	flushErr error
+}
+
+func (b *verifyBufWriter) Write(p []byte) (int, error) {
+	if b.writeErr != nil {
+		return 0, b.writeErr
+	}
+	return b.Buffer.Write(p)
 }
 
 func (b *verifyBufWriter) Flush() error {
 	b.flushed = true
-	return nil
+	b.flushes++
+	return b.flushErr
 }
 
 // verifyFixture installs acme/scanner@1.0.0 with a recorded digest and
@@ -99,5 +110,65 @@ func TestVerifyCmd_UnknownPlugin(t *testing.T) {
 	verifyFixture(t)
 	if _, err := runVerifyCmd(t, "acme/other"); err == nil || !strings.Contains(err.Error(), "not installed") {
 		t.Errorf("expected a not-installed error, got %v", err)
+	}
+}
+
+func TestVerifyCmd_OutputAndFlushErrors(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	flushErr := errors.New("output unavailable")
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		writeErr error
+		flushErr error
+		wantErr  error
+	}{
+		{"table write fails", nil, writeErr, nil, writeErr},
+		{"table flush fails", nil, nil, flushErr, flushErr},
+		{"json write fails", []string{"--json"}, writeErr, nil, writeErr},
+		{"json flush fails", []string{"--json"}, nil, flushErr, flushErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			verifyFixture(t)
+			w := &verifyBufWriter{writeErr: tc.writeErr, flushErr: tc.flushErr}
+			cmd := GetVerifyCmd(func() Writer { return w })
+			cmd.SetArgs(tc.args)
+			cmd.SetOut(&bytes.Buffer{})
+			cmd.SetErr(&bytes.Buffer{})
+
+			err := cmd.Execute()
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tc.wantErr)
+			}
+			if ExitCode(err) != InternalError {
+				t.Errorf("exit = %d, want %d (InternalError)", ExitCode(err), InternalError)
+			}
+			if w.flushes != 1 {
+				t.Errorf("flushes = %d, want 1", w.flushes)
+			}
+		})
+	}
+}
+
+func TestVerifyCmd_PreservesVerifyErrorWhenFlushFails(t *testing.T) {
+	bin := verifyFixture(t)
+	if err := os.WriteFile(bin, []byte("tampered"), 0o755); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	flushErr := errors.New("output unavailable")
+	w := &verifyBufWriter{flushErr: flushErr}
+	cmd := GetVerifyCmd(func() Writer { return w })
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+
+	err := cmd.Execute()
+	if !errors.Is(err, command.ErrVerifyFailed) || errors.Is(err, flushErr) {
+		t.Fatalf("error = %v, want ErrVerifyFailed without flushErr", err)
+	}
+	if ExitCode(err) != TestFail {
+		t.Errorf("exit = %d, want %d (TestFail)", ExitCode(err), TestFail)
+	}
+	if w.flushes != 1 {
+		t.Errorf("flushes = %d, want 1", w.flushes)
 	}
 }

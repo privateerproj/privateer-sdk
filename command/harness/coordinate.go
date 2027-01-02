@@ -7,8 +7,10 @@ import "github.com/privateerproj/privateer-sdk/internal/install"
 // "<namespace>/<plugin_id>", optionally with "@<version>". The namespace and
 // plugin id must each start with a letter or digit and contain only letters,
 // digits, '.', '_' and '-', and the namespace must not be one of the reserved
-// "local" or "catalogs" (in any case). The returned error says which rule
-// failed.
+// "local" or "catalogs" (in any case). A version after the "@" must not be
+// empty, must start with a letter or digit and hold only letters, digits and
+// '.', '_', '+' and '-', up to 128 characters. The returned error says which
+// rule failed.
 //
 // It runs the same check the installer runs before it contacts grc.store, so
 // a tool that inspects a config without installing anything, such as
