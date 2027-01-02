@@ -3,17 +3,22 @@ package command
 import (
 	"bytes"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/gemaraproj/go-gemara"
 	hclog "github.com/hashicorp/go-hclog"
 	"github.com/spf13/viper"
 )
 
-func TestCopyNonTemplateFile(t *testing.T) {
+func TestRenderStaticScaffoldFile(t *testing.T) {
 	tests := []struct {
 		name            string
 		inputContent    string
@@ -59,9 +64,12 @@ func TestCopyNonTemplateFile(t *testing.T) {
 				Organization: tc.organization,
 			}
 
-			err := copyNonTemplateFile(data, srcPath, "testfile.yaml", outDir)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
+			file := scaffoldFile{source: srcPath, name: "testfile.yaml"}
+			if err := renderScaffoldFile(&file, data); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeScaffold(outDir, []scaffoldFile{file}); err != nil {
+				t.Fatal(err)
 			}
 
 			got, err := os.ReadFile(filepath.Join(outDir, "testfile.yaml"))
@@ -76,7 +84,7 @@ func TestCopyNonTemplateFile(t *testing.T) {
 	}
 }
 
-func TestCopyNonTemplateFilePreservesMode(t *testing.T) {
+func TestStaticScaffoldFilePreservesMode(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("file permission bits (0755) are not modeled on Windows")
 	}
@@ -89,9 +97,12 @@ func TestCopyNonTemplateFilePreservesMode(t *testing.T) {
 	}
 
 	data := CatalogData{ServiceName: "svc", Organization: "org"}
-	err := copyNonTemplateFile(data, srcPath, "script.sh", outDir)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	file := scaffoldFile{source: srcPath, name: "script.sh"}
+	if err := renderScaffoldFile(&file, data); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeScaffold(outDir, []scaffoldFile{file}); err != nil {
+		t.Fatal(err)
 	}
 
 	fi, err := os.Stat(filepath.Join(outDir, "script.sh"))
@@ -104,11 +115,10 @@ func TestCopyNonTemplateFilePreservesMode(t *testing.T) {
 	}
 }
 
-func TestCopyNonTemplateFileMissingSource(t *testing.T) {
-	outDir := t.TempDir()
-
+func TestRenderStaticScaffoldFileMissingSource(t *testing.T) {
 	data := CatalogData{ServiceName: "svc", Organization: "org"}
-	err := copyNonTemplateFile(data, "/nonexistent/file.yaml", "file.yaml", outDir)
+	file := scaffoldFile{source: filepath.Join(t.TempDir(), "missing.yaml"), name: "file.yaml"}
+	err := renderScaffoldFile(&file, data)
 	if err == nil {
 		t.Fatal("expected error for missing source file, got nil")
 	}
@@ -542,5 +552,128 @@ func TestGeneratePlugin_DependencyUpdateErrorVisibleAtErrorLevel(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSnakeCase(t *testing.T) {
+	for in, want := range map[string]string{
+		"CCC":       "CCC",
+		"osps-b.v2": "osps_b_v2",
+		"1.0.0":     "1_0_0",
+		"my cat":    "my_cat",
+		"acme/cat":  "acme_cat",
+		" padded ":  "padded",
+		"Größe_1":   "Größe_1",
+		"a@b:c":     "a_b_c",
+	} {
+		if got := snakeCase(in); got != want {
+			t.Errorf("snakeCase(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// generatedPlanCatalog is a catalog that used to make the generated plugin
+// fail to compile: its id has a space and a "/", two controls share a
+// requirement id, and a requirement's text contains "*/".
+const generatedPlanCatalog = `metadata:
+  id: acme/my cat
+  version: 1.0.0
+  description: test catalog
+  author: {id: test, name: Test, type: Human}
+title: Test Catalog
+controls:
+  - id: C1
+    title: Control 1
+    objective: o
+    assessment-requirements:
+      - id: C1.R1
+        text: "Workflows in .github/workflows/**/*.yml are pinned."
+        applicability: [tlp-green]
+  - id: C2
+    title: Control 2
+    objective: o
+    assessment-requirements:
+      - id: C1.R1
+        text: the same id again
+        applicability: [tlp-red]
+      - id: C2.R1
+        text: plain text
+        applicability: [tlp-green]
+`
+
+// planTemplate renders the step map the way the plugin template does: one
+// entry per requirement, its text in a block comment, in a variable named
+// after the catalog id.
+const planTemplate = `package plans
+
+var Suite_{{ .Metadata.Id | snake_case }} = map[string][]int{
+{{- range .Requirements }}
+	"{{ .Id }}": {
+		/* {{ .Text }} */
+		1,
+	},
+{{- end }}
+}
+`
+
+func TestGeneratePlugin_CatalogContentStillCompiles(t *testing.T) {
+	templatesDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(templatesDir, "plans.go.tmpl"), []byte(planTemplate), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(t.TempDir(), "catalog.yaml")
+	if err := os.WriteFile(source, []byte(generatedPlanCatalog), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir := t.TempDir()
+	var log bytes.Buffer
+	logger := hclog.New(&hclog.LoggerOptions{Output: &log, Level: hclog.Error})
+	code := generatePlugin(logger, PluginConfig{TemplatesDir: templatesDir, SourcePath: source, OutputDir: outDir, ServiceName: "svc", Organization: "org"})
+	if code != TestPass {
+		t.Fatalf("exit code = %d, want %d\n%s", code, TestPass, log.String())
+	}
+
+	src, err := os.ReadFile(filepath.Join(outDir, "plans.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "plans.go", src, parser.AllErrors)
+	if err != nil {
+		t.Fatalf("generated code does not parse: %v\n%s", err, src)
+	}
+	// Type-checking finds the duplicate map key that parsing does not.
+	pkg, err := (&types.Config{}).Check("plans", fset, []*ast.File{file}, nil)
+	if err != nil {
+		t.Fatalf("generated code does not compile: %v\n%s", err, src)
+	}
+	if pkg.Scope().Lookup("Suite_acme_my_cat") == nil {
+		t.Errorf("want variable Suite_acme_my_cat, got scope %v", pkg.Scope().Names())
+	}
+	if got := strings.Count(string(src), `"C1.R1"`); got != 1 {
+		t.Errorf("C1.R1 is listed %d times, want once:\n%s", got, src)
+	}
+	if !strings.Contains(string(src), ".github/workflows/** /*.yml") {
+		t.Errorf("want the requirement text kept with its comment end broken up:\n%s", src)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "data", "catalogs", "catalog_acme_my_cat_1_0_0.yaml")); err != nil {
+		t.Errorf("want the catalog written under a flat name: %v", err)
+	}
+}
+
+func TestGetAssessmentRequirements_KeepsApplicabilityOfReusedIds(t *testing.T) {
+	data := CatalogData{}
+	data.Controls = []gemara.Control{
+		{Id: "C1", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "R1", Text: "first", Applicability: []string{"a"}}}},
+		{Id: "C2", AssessmentRequirements: []gemara.AssessmentRequirement{{Id: "R1", Text: "second", Applicability: []string{"b"}}}},
+	}
+	if err := data.getAssessmentRequirements(); err != nil {
+		t.Fatal(err)
+	}
+	if len(data.Requirements) != 1 || data.Requirements[0].Text != "first" {
+		t.Errorf("requirements = %v, want only the first use of R1", data.Requirements)
+	}
+	if strings.Join(data.ApplicabilityCategories, ",") != "a,b" {
+		t.Errorf("applicability categories = %v, want a,b", data.ApplicabilityCategories)
 	}
 }

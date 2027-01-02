@@ -2,6 +2,7 @@ package harness
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/spf13/cobra"
 
@@ -34,7 +35,8 @@ func updateCmd(writerFn func() Writer) *cobra.Command {
 			"older version are listed after the update.\n\n" +
 			"Exit status: 0 when every plugin is updated or needs nothing, 3 when a plugin could " +
 			"not be checked, installed or pruned (including a changed signer identity) or the " +
-			"manifest cannot be read, and 4 for a usage error such as naming a plugin that is not " +
+			"manifest cannot be read, or the report cannot be written or flushed. Exit status 4 " +
+			"indicates a usage error such as naming a plugin that is not " +
 			"installed or an unreadable config.",
 		Example: "  pvtr update\n" +
 			"  pvtr update openssf/github-repo\n" +
@@ -44,9 +46,12 @@ func updateCmd(writerFn func() Writer) *cobra.Command {
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			w := writerFn()
-			defer func() { _ = w.Flush() }()
 			opts.Plugins = args
-			return updateExitError(install.Update(cmd.Context(), w, opts))
+			err := install.Update(cmd.Context(), w, opts)
+			if flushErr := w.Flush(); flushErr != nil {
+				err = errors.Join(err, fmt.Errorf("flushing update output: %w", flushErr))
+			}
+			return updateExitError(err)
 		},
 	}
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "Show what would be installed and pruned without changing anything")

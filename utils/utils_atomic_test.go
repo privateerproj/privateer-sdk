@@ -108,3 +108,24 @@ func TestWriteFileAtomic_OverwritesExisting(t *testing.T) {
 		t.Errorf("expected overwritten content, got %q", got)
 	}
 }
+
+// ReplaceFileAtomic leaves no temporary file behind and replaces the content.
+func TestReplaceFileAtomic_ReplacesContentAndLeavesNoTemp(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "results.yaml")
+	for _, content := range []string{"first", "second"} {
+		if err := ReplaceFileAtomic(dest, []byte(content), 0o640); err != nil {
+			t.Fatalf("ReplaceFileAtomic: %v", err)
+		}
+		if got, err := os.ReadFile(dest); err != nil || string(got) != content {
+			t.Fatalf("content = %q, %v; want %q", got, err, content)
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("directory holds %d entries, want only the results file", len(entries))
+	}
+}

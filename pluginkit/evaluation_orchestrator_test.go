@@ -344,6 +344,28 @@ func TestEvaluationOrchestrator_AddEvaluationSuiteForAllCatalogs(t *testing.T) {
 	})
 }
 
+func TestEvaluationOrchestrator_Mobilize_NoControlCatalogs(t *testing.T) {
+	cfg := setBasicConfig()
+	cfg.Policy.ControlCatalogs = nil
+
+	orchestrator := &EvaluationOrchestrator{
+		ServiceName: "test-service",
+		PluginName:  "test-plugin",
+		config:      cfg,
+	}
+
+	err := orchestrator.Mobilize()
+	if err == nil {
+		t.Fatal("Expected error when no control catalogs are configured")
+	}
+	if strings.Contains(err.Error(), "<nil>") {
+		t.Fatalf("error formatted a nil cause: %v", err)
+	}
+	if !strings.Contains(err.Error(), "no control catalogs configured") || !strings.Contains(err.Error(), "mob20") {
+		t.Errorf("error = %v, want descriptive mob20 cause", err)
+	}
+}
+
 func TestEvaluationOrchestrator_Mobilize_UnmatchedCatalogs(t *testing.T) {
 	t.Run("Error When No Requested Catalogs Match", func(t *testing.T) {
 		cfg := setBasicConfig()
@@ -543,7 +565,7 @@ func BenchmarkGetImportedControls(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, _ = getImportedControls(primary, refs)
+		_ = getImportedControls(primary, refs)
 	}
 }
 
@@ -941,11 +963,16 @@ func writeResultsFixture(t *testing.T, output string, includePayload bool, paylo
 		t.Fatalf("WriteResults failed: %v", err)
 	}
 
-	// gemara output is written with a .yaml extension; everything else uses the
-	// configured output name directly.
+	// gemara output is written with a .yaml extension, junit with .xml and
+	// markdown with .md; everything else uses the configured output name directly.
 	ext := output
-	if ext == "gemara" {
+	switch ext {
+	case "gemara":
 		ext = "yaml"
+	case "junit":
+		ext = "xml"
+	case "markdown":
+		ext = "md"
 	}
 	return filepath.Join(tmpDir, "test-service", "test-service."+ext)
 }

@@ -234,6 +234,24 @@ func TestLoadGoReleaserBuild_MetadataVersion(t *testing.T) {
 	}
 }
 
+// writeDistFixtures copies the artifacts.json and metadata.json fixtures into
+// distDir, which LoadGoReleaserBuild reads from there directly.
+func writeDistFixtures(t *testing.T, distDir string) {
+	t.Helper()
+	for _, f := range []struct{ src, dst string }{
+		{"goreleaser-artifacts.json", "artifacts.json"},
+		{"goreleaser-metadata.json", "metadata.json"},
+	} {
+		data, err := os.ReadFile(filepath.Join("testdata", f.src))
+		if err != nil {
+			t.Fatalf("reading %s fixture: %v", f.src, err)
+		}
+		if err := os.WriteFile(filepath.Join(distDir, f.dst), data, 0o644); err != nil {
+			t.Fatalf("writing %s: %v", f.dst, err)
+		}
+	}
+}
+
 // TestLoadGoReleaserBuild_MovedDistDir exercises the "moved dist" resolution
 // path (candidate 2 in resolveBinaryPath): the dist directory is named
 // "downloaded" instead of "dist", and the artifacts.json paths still begin
@@ -243,23 +261,7 @@ func TestLoadGoReleaserBuild_MovedDistDir(t *testing.T) {
 	arts := loadFixtureArtifacts(t)
 	// Build a moved dist layout: <tmpdir>/downloaded/<id>/<bin>
 	distDir := makeMovedDistTree(t, arts, "downloaded")
-
-	// Provide artifacts.json and metadata.json inside the moved dist directory
-	// (LoadGoReleaserBuild reads them from distDir directly).
-	artifactsData, err := os.ReadFile(filepath.Join("testdata", "goreleaser-artifacts.json"))
-	if err != nil {
-		t.Fatalf("reading artifacts fixture: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(distDir, "artifacts.json"), artifactsData, 0o644); err != nil {
-		t.Fatalf("writing artifacts.json: %v", err)
-	}
-	metaData, err := os.ReadFile(filepath.Join("testdata", "goreleaser-metadata.json"))
-	if err != nil {
-		t.Fatalf("reading metadata fixture: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(distDir, "metadata.json"), metaData, 0o644); err != nil {
-		t.Fatalf("writing metadata.json: %v", err)
-	}
+	writeDistFixtures(t, distDir)
 
 	version, bins, err := LoadGoReleaserBuild(distDir)
 	if err != nil {
@@ -293,6 +295,39 @@ func TestLoadGoReleaserBuild_MovedDistDir(t *testing.T) {
 		} else if !strings.HasPrefix(path, distDir) {
 			// All resolved paths must live inside the moved dist directory.
 			t.Errorf("moved dist: path for %s not under distDir %q: %q", p, distDir, path)
+		}
+	}
+}
+
+// A downloaded dist directory next to a stale sibling ./dist tree must win:
+// the caller named it, and silently publishing the sibling would sign binaries
+// from a different build.
+func TestLoadGoReleaserBuild_PrefersGivenDistOverStaleSibling(t *testing.T) {
+	arts := loadFixtureArtifacts(t)
+	distDir := makeMovedDistTree(t, arts, "downloaded")
+	// Leave the stale tree GoReleaser wrote at <root>/dist, which candidate 1
+	// (distDir's parent + the recorded path) resolves to.
+	for _, a := range arts {
+		if a.Type != artifactTypeBinary {
+			continue
+		}
+		stale := filepath.Join(filepath.Dir(distDir), filepath.FromSlash(a.Path))
+		if err := os.MkdirAll(filepath.Dir(stale), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(stale), err)
+		}
+		if err := os.WriteFile(stale, []byte("stale"), 0o755); err != nil {
+			t.Fatalf("write stale stub %s: %v", stale, err)
+		}
+	}
+	writeDistFixtures(t, distDir)
+
+	_, bins, err := LoadGoReleaserBuild(distDir)
+	if err != nil {
+		t.Fatalf("LoadGoReleaserBuild: %v", err)
+	}
+	for _, b := range bins {
+		if !strings.HasPrefix(b.Path, distDir) {
+			t.Errorf("resolved %s to %q, outside the given dist dir %q: the stale sibling won", b.OS+"/"+b.Arch, b.Path, distDir)
 		}
 	}
 }
@@ -366,5 +401,91 @@ func TestStripFirstSegment(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("stripFirstSegment(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestResolveBinaryPath_RelativeDistDirReturnsAbsolutePath(t *testing.T) {
+	root := t.TempDir()
+	distDir := filepath.Join(root, "dist")
+	if err := os.MkdirAll(distDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", distDir, err)
+	}
+	binPath := filepath.Join(distDir, "myplugin")
+	if err := os.WriteFile(binPath, []byte("stub"), 0o755); err != nil {
+		t.Fatalf("write stub %s: %v", binPath, err)
+	}
+
+	t.Run("dot distDir with flat artifact path", func(t *testing.T) {
+		t.Chdir(distDir)
+		wd, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("getwd: %v", err)
+		}
+		want := filepath.Join(wd, "myplugin")
+
+		for _, artifactPath := range []string{"dist/myplugin", "myplugin"} {
+			got, err := resolveBinaryPath(".", artifactPath, "linux/amd64")
+			if err != nil {
+				t.Fatalf("resolveBinaryPath(., %q): %v", artifactPath, err)
+			}
+			if !filepath.IsAbs(got) {
+				t.Errorf("resolveBinaryPath(., %q) = %q, want absolute path", artifactPath, got)
+			}
+			if got != want {
+				t.Errorf("resolveBinaryPath(., %q) = %q, want %q", artifactPath, got, want)
+			}
+		}
+	})
+
+	t.Run("relative distDir from parent", func(t *testing.T) {
+		t.Chdir(root)
+		wd, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("getwd: %v", err)
+		}
+		want := filepath.Join(wd, "dist", "myplugin")
+
+		got, err := resolveBinaryPath("dist", "dist/myplugin", "linux/amd64")
+		if err != nil {
+			t.Fatalf("resolveBinaryPath(dist, dist/myplugin): %v", err)
+		}
+		if !filepath.IsAbs(got) {
+			t.Errorf("resolveBinaryPath(dist, dist/myplugin) = %q, want absolute path", got)
+		}
+		if got != want {
+			t.Errorf("resolveBinaryPath(dist, dist/myplugin) = %q, want %q", got, want)
+		}
+	})
+}
+
+func TestResolveBinaryPath_TrailingSlashOnDistDir(t *testing.T) {
+	root := t.TempDir()
+	// Place the binary in the original dist/ location while passing a sibling
+	// directory with a trailing slash so resolution must fall back to cand1
+	// (filepath.Dir(cleanDist) + artifactPath).
+	siblingDir := filepath.Join(root, "renamed")
+	if err := os.MkdirAll(siblingDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", siblingDir, err)
+	}
+	want := filepath.Join(root, "dist", "myplugin")
+	if err := os.MkdirAll(filepath.Dir(want), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(want), err)
+	}
+	if err := os.WriteFile(want, []byte("stub"), 0o755); err != nil {
+		t.Fatalf("write stub %s: %v", want, err)
+	}
+
+	distWithSlash := siblingDir + string(os.PathSeparator)
+	cand1, _ := artifactCandidates(distWithSlash, "dist/myplugin")
+	if cand1 != want {
+		t.Errorf("artifactCandidates(%q, %q) cand1 = %q, want %q", distWithSlash, "dist/myplugin", cand1, want)
+	}
+
+	got, err := resolveBinaryPath(distWithSlash, "dist/myplugin", "linux/amd64")
+	if err != nil {
+		t.Fatalf("resolveBinaryPath(%q, dist/myplugin): %v", distWithSlash, err)
+	}
+	if got != want {
+		t.Errorf("resolveBinaryPath(%q, dist/myplugin) = %q, want %q", distWithSlash, got, want)
 	}
 }

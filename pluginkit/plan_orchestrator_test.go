@@ -179,3 +179,36 @@ func TestPlan_InvasiveDoesNotPermitChanges(t *testing.T) {
 		t.Errorf("after a plan the change manager applies changes")
 	}
 }
+
+// A policy may name an applicability group by its title. The plan matches it
+// as the run does, for a catalog after one that matches nothing too.
+func TestPlan_ApplicabilityGroupTitle(t *testing.T) {
+	green := func(id string) *gemara.ControlCatalog {
+		return titled(catalogUsing(id, "tlp-green"), "tlp-green", "TLP Green")
+	}
+	fixture := func(catalogs ...*gemara.ControlCatalog) *EvaluationOrchestrator {
+		o := orchestratorWith([]string{"TLP Green"}, nil, catalogs...)
+		o.PluginName, o.config.ServiceName = "p", "s"
+		for _, suite := range o.possibleSuites {
+			suite.steps = map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step_Pass}}
+		}
+		return o
+	}
+	o := fixture(green("cat-a"))
+	p, err := o.Plan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.UnusedApplicability) != 0 || p.Count(PlanRuns) != 1 {
+		t.Errorf("unused %v, %d run; want the title to match", p.UnusedApplicability, p.Count(PlanRuns))
+	}
+
+	o = fixture(catalogUsing("cat-x", "other"), green("cat-a"))
+	p, err = o.Plan()
+	if err == nil || len(p.Catalogs) != 2 {
+		t.Fatalf("plan has %d catalogs, err %v; want both and the applicability error", len(p.Catalogs), err)
+	}
+	if p.Catalogs[0].Count(PlanNotApplicable) != 1 || p.Catalogs[1].Count(PlanRuns) != 1 {
+		t.Errorf("catalogs = %+v; want only cat-x not applicable", p.Catalogs)
+	}
+}

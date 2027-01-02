@@ -76,6 +76,19 @@ const (
 
 func TestMain(m *testing.M) {
 	if mode := os.Getenv(pluginProcessEnv); mode != "" {
+		if mode == sayProcess {
+			if _, err := fmt.Println("subprocess output"); err != nil {
+				os.Exit(1)
+			}
+			os.Exit(0)
+		}
+		if mode == harnessProcess || mode == idleHarnessProcess {
+			os.Exit(runHarnessProcess(mode))
+		}
+		if err := holdAliveLock(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(InternalError)
+		}
 		if err := recordStart(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(InternalError)
@@ -160,6 +173,11 @@ func servePluginProcess(mode string) int {
 			fmt.Fprintln(os.Stderr, err)
 			return InternalError
 		}
+		twoControls := map[string][]gemara.AssessmentStep{"TWO.C01.TR01": {outcomeStep}, "TWO.C02.TR01": {secondControlStep}}
+		if err := orchestrator.AddEvaluationSuite(twoControlCatalog, nil, twoControls); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return InternalError
+		}
 		cmd := NewPluginCommands("process-plugin", "1.0.0", "abc1234", "2026-01-01T00:00:00Z", orchestrator)
 		cmd.SetArgs(os.Args[1:])
 		if err := cmd.Execute(); err != nil {
@@ -220,6 +238,14 @@ func outcomeStep(payload any) (gemara.Result, string, gemara.ConfidenceLevel) {
 			return gemara.Unknown, err.Error(), gemara.Undetermined
 		}
 		return gemara.Passed, "applied the change and finished", gemara.High
+	case "change-then-lose-harness":
+		if ok, _ := processChanges.Apply("file", "", nil); !ok {
+			return gemara.Unknown, "the change was refused", gemara.Undetermined
+		}
+		if err := outliveHarness(cfg.GetString("write_to")); err != nil {
+			return gemara.Unknown, err.Error(), gemara.Undetermined
+		}
+		return gemara.Passed, "applied the change and finished", gemara.High
 	case "change-then-panic":
 		if ok, _ := processChanges.Apply("file", "", nil); !ok {
 			return gemara.Unknown, "the change was refused", gemara.Undetermined
@@ -244,6 +270,11 @@ func fileChange() *pluginkit.ChangeManager {
 		}
 		return nil, os.WriteFile(path, nil, 0o600)
 	}, func(any) error {
+		if os.Getenv(revertSubprocessEnv) != "" {
+			if err := runSubprocesses(); err != nil {
+				return err
+			}
+		}
 		return os.Remove(path)
 	})
 	processChanges = &pluginkit.ChangeManager{}
@@ -293,6 +324,7 @@ type processTarget struct {
 	name     string
 	mode     string
 	loglevel string
+	catalog  string // processCatalog when empty
 	vars     map[string]any
 	env      []string
 }
@@ -320,9 +352,13 @@ func newProcessRun(t *testing.T, targets ...processTarget) *processRun {
 	}
 	cfgTargets := map[string]any{}
 	for _, tg := range targets {
+		catalog := tg.catalog
+		if catalog == "" {
+			catalog = processCatalog
+		}
 		entry := map[string]any{
 			"plugin": "test/" + tg.mode,
-			"policy": map[string]any{"catalogs": []string{processCatalog}, "applicability": []string{"default"}},
+			"policy": map[string]any{"catalogs": []string{catalog}, "applicability": []string{"default"}},
 			"vars":   tg.vars,
 		}
 		if tg.loglevel != "" {

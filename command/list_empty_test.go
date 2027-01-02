@@ -16,7 +16,9 @@ func TestRenderInstallableList_EmptyRemote(t *testing.T) {
 	// Hub returned zero plugins — the user must see a helpful message, not a
 	// blank list.
 	var w fakeWriter
-	renderInstallableList(&w, nil, nil, "https://hub.grc.store")
+	if err := renderInstallableList(&w, nil, nil, "https://hub.grc.store"); err != nil {
+		t.Fatal(err)
+	}
 
 	out := w.String()
 	if !strings.Contains(out, "Plugins that can be installed:") {
@@ -35,7 +37,9 @@ func TestRenderInstallableList_AllAlreadyInstalled(t *testing.T) {
 	local := []*PluginPkg{{Name: "ossf/pvtr-github-repo", Installed: true}}
 
 	var w fakeWriter
-	renderInstallableList(&w, remote, local, "https://hub.example.com")
+	if err := renderInstallableList(&w, remote, local, "https://hub.example.com"); err != nil {
+		t.Fatal(err)
+	}
 
 	out := w.String()
 	if !strings.Contains(out, "Plugins that can be installed:") {
@@ -63,7 +67,9 @@ func TestRenderInstallableList_NonEmpty(t *testing.T) {
 	local := []*PluginPkg{{Name: "ossf/pvtr-github-repo", Installed: true}}
 
 	var w fakeWriter
-	renderInstallableList(&w, remote, local, "https://hub.grc.store")
+	if err := renderInstallableList(&w, remote, local, "https://hub.grc.store"); err != nil {
+		t.Fatal(err)
+	}
 
 	out := w.String()
 	if !strings.Contains(out, "Plugins that can be installed:") {

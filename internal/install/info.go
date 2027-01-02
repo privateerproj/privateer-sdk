@@ -147,7 +147,11 @@ func info(ctx context.Context, w io.Writer, hub pluginDetailSource, hubURL, arg 
 			return fmt.Errorf("writing JSON: %w", err)
 		}
 	} else {
-		writePluginInfo(w, report)
+		var text strings.Builder
+		writePluginInfo(&text, report)
+		if _, err := io.WriteString(w, text.String()); err != nil {
+			return fmt.Errorf("writing output: %w", err)
+		}
 	}
 
 	if !report.Published {

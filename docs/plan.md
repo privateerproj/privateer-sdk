@@ -53,14 +53,15 @@ as a typo. A run only logs those as a warning.
 
 A catalog the run would select but could not evaluate, such as one with no
 requirements, is shown with the error the run would give. Requested catalogs
-the run would skip are listed with the reason: not found, ambiguous (with the
-catalogs the entry matched), or a duplicate of an earlier entry.
+the run would skip are listed with the reason: not found, or a duplicate of
+other entries. An ambiguous entry is listed with the catalogs it matched, and
+it stops the run unless other entries select every one of them.
 
 ## When the run would stop
 
 When the run would stop before evaluating anything, the plan says why and
 `plan` exits with an error. Examples are a config error, no requested catalog
-the plugin offers, or an applicability that matches no requirement of a
+the plugin offers, an ambiguous catalog entry, or an applicability that matches no requirement of a
 requested catalog. For the last, the plan still lists the requirements, so it
 shows what they apply to.
 

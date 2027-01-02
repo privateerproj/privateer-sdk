@@ -1,6 +1,7 @@
 package pluginkit
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -86,7 +87,7 @@ type SkippedCatalog struct {
 	Requested string `json:"requested"`
 	// Reason is "not found", "ambiguous" or "duplicate".
 	Reason string `json:"reason"`
-	// Matches are the catalogs an ambiguous entry matched, or the one a
+	// Matches are the catalogs an ambiguous entry matched, or the ones a
 	// duplicate entry repeats.
 	Matches []string `json:"matches,omitempty"`
 }
@@ -142,7 +143,7 @@ func listOrNone(values []string) string {
 // EvaluationSuite.Evaluate makes before running a step, in the same order,
 // and reports the first that fails as the catalog's error; otherwise it
 // plans each requirement of the evaluation log Evaluate would build.
-func (e *EvaluationSuite) planCatalog(requested string, configured []string) CatalogPlan {
+func (e *EvaluationSuite) planCatalog(requested string, applicability []string) CatalogPlan {
 	p := CatalogPlan{Catalog: e.CatalogId, Requested: requested, Requirements: []RequirementPlan{}}
 	if _, err := e.GetAssessmentRequirements(); err != nil {
 		p.Error = BAD_ASSESSMENT_REQS(err, "ev20").Error()
@@ -166,7 +167,7 @@ func (e *EvaluationSuite) planCatalog(requested string, configured []string) Cat
 	for _, evaluation := range evalLog.Evaluations {
 		for _, assessment := range evaluation.AssessmentLogs {
 			id := assessment.Requirement.EntryId
-			plan := planRequirement(evaluation, assessment, e.invalid[id], configured)
+			plan := planRequirement(evaluation, assessment, e.invalid[assessment], applicability)
 			plan.Text = texts[id]
 			// In benchmark mode the evaluation log holds timing wrappers;
 			// name the steps the plugin registered.
@@ -217,7 +218,7 @@ func (v *EvaluationOrchestrator) Plan() (Plan, error) {
 		return fail(BAD_CONFIG(v.config.Error, "mob10"))
 	}
 	if len(v.config.Policy.ControlCatalogs) == 0 {
-		return fail(BAD_CONFIG(v.config.Error, "mob20"))
+		return fail(BAD_CONFIG(errors.New("no control catalogs configured"), "mob20"))
 	}
 	if err := v.loadDeclaredCatalogs(); err != nil {
 		return fail(err)
@@ -234,22 +235,25 @@ func (v *EvaluationOrchestrator) Plan() (Plan, error) {
 	var planned []*EvaluationSuite
 	var requestedBy []string
 	for _, r := range resolved {
-		switch r.problem {
-		case "":
-			planned = append(planned, r.suite)
-			requestedBy = append(requestedBy, r.requested)
-		case catalogDuplicate:
-			p.Skipped = append(p.Skipped, SkippedCatalog{Requested: r.requested, Reason: r.problem, Matches: []string{r.suite.CatalogId}})
-		default:
+		if r.problem != "" {
 			p.Skipped = append(p.Skipped, SkippedCatalog{Requested: r.requested, Reason: r.problem, Matches: r.matched})
+			continue
 		}
+		planned = append(planned, r.suite)
+		requestedBy = append(requestedBy, r.requested)
+	}
+	if err := ambiguousCatalogError(resolved); err != nil {
+		return fail(err)
 	}
 	if len(planned) == 0 {
 		return fail(NO_MATCHING_CATALOGS(v.config.Policy.ControlCatalogs, available, "mob60"))
 	}
 
 	for i, suite := range planned {
-		p.Catalogs = append(p.Catalogs, suite.planCatalog(requestedBy[i], v.config.Policy.Applicability))
+		// checkApplicability resolves these too, but stops at the first catalog
+		// that matches nothing, and the plan lists every catalog.
+		suite.applicability = resolveApplicability(suite, v.config.Policy.Applicability, usedApplicability(suite))
+		p.Catalogs = append(p.Catalogs, suite.planCatalog(requestedBy[i], suite.applicability))
 	}
 	p.UnusedApplicability = unusedApplicability(planned, v.config.Policy.Applicability)
 	// Mobilize stops on these before it runs a step; the plan still shows
@@ -289,22 +293,27 @@ func (p Plan) Count(status string) int {
 }
 
 // unusedApplicability returns the configured values no requirement of the
-// planned suites lists, in configured order and once each, as
+// planned suites lists, by id or by group title, in configured order and once each, as
 // checkApplicability warns about them. When no requirement lists any value,
 // it returns none, since then every requirement is invalid instead.
 func unusedApplicability(planned []*EvaluationSuite, configured []string) []string {
-	used := map[string]bool{}
+	matched := map[string]bool{}
+	checked := false
 	for _, suite := range planned {
-		for value := range usedApplicability(suite) {
-			used[value] = true
+		used := usedApplicability(suite)
+		checked = checked || len(used) > 0
+		for _, value := range configured {
+			if slices.ContainsFunc(resolveApplicability(suite, []string{value}, used), func(id string) bool { return used[id] }) {
+				matched[value] = true
+			}
 		}
 	}
-	if len(used) == 0 {
+	if !checked {
 		return nil
 	}
 	var unused []string
 	for _, value := range configured {
-		if !used[value] && !slices.Contains(unused, value) {
+		if !matched[value] && !slices.Contains(unused, value) {
 			unused = append(unused, value)
 		}
 	}
