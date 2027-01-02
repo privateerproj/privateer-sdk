@@ -97,3 +97,17 @@ jobs:
 
       - name: Ensure build is functional
         run: go build ./...
+
+      - name: Validate Gemara files
+        # Check each file against the Gemara schema version it declares
+        # in metadata.gemara-version, so a version bump keeps working.
+        run: |
+          go install cuelang.org/go/cmd/cue@v0.15.4
+          CUE="$(go env GOPATH)/bin/cue"
+          for file in .github/capability-catalog.yaml .github/threat-assessment.yaml; do
+            type=$("$CUE" export "$file" -e 'metadata.type' --out text)
+            [[ "$type" =~ ^[A-Za-z]+$ ]] || { echo "bad metadata.type in $file: $type"; exit 1; }
+            version=$("$CUE" export "$file" -e 'metadata."gemara-version"' --out text)
+            echo "Checking $file as #$type against gemara v$version"
+            "$CUE" vet -c -d "#$type" "github.com/gemaraproj/gemara@v$version" "$file"
+          done
