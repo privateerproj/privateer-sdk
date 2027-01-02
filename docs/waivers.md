@@ -38,6 +38,22 @@ pvtr waiver add --target my-repo --control OSPS-AC-01 \
   --reason "tracked in issue 12" --days 30
 ```
 
+## Starting on a project that already fails
+
+Take a baseline of the current findings, review the file, and commit it:
+
+```sh
+pvtr run || [ $? -eq 1 ]
+pvtr waiver baseline --reason "existing findings" --days 90
+```
+
+From then on the check fails only on new findings. With `--per-requirement` each
+failing requirement is waived on its own, so a requirement that starts failing
+later in an already waived control is still reported.
+
+A baseline never renews an expired waiver. It adds nothing when part of the run
+cannot be read or a target was left corrupted.
+
 ## The waiver file
 
 Waivers are kept in `./waivers.yml`, or the file named by `--file`. Commit it so
@@ -98,6 +114,7 @@ is waived:
 | Command | Does |
 | --- | --- |
 | `pvtr waiver add` | Adds a waiver. Needs `--expires` or `--days` |
+| `pvtr waiver baseline [directory]` | Waives every unwaived finding of a run |
 | `pvtr waiver list` | Lists waivers and whether each is active or expired |
 | `pvtr waiver remove <id>...` | Removes waivers |
 | `pvtr waiver prune` | Removes expired waivers; `--dry-run` previews |
