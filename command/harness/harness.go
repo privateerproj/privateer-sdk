@@ -158,7 +158,8 @@ func GeneratePlugin(logger hclog.Logger) (exitCode int) {
 // is flushed before plugins start. logger and getPlugins drive the run loop.
 //
 // When plugins write results, Run first waits, until ctx is done, for any other
-// run that is writing to the same target's directory, and says so on w.
+// run or benchmark that is writing to the same target's directory, and says so
+// on w.
 func Run(ctx context.Context, w Writer, logger hclog.Logger, getPlugins func() []*PluginPkg) (exitCode int) {
 	if err := install.EnsureConfigLoaded(); err != nil {
 		logger.Error(err.Error())

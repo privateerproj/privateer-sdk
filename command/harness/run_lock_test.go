@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,6 +18,7 @@ import (
 	"github.com/spf13/viper"
 
 	"github.com/privateerproj/privateer-sdk/command"
+	"github.com/privateerproj/privateer-sdk/pluginkit"
 )
 
 // lockBuffer is a Writer that a waiting lock and the test can share.
@@ -248,6 +250,52 @@ func TestRun_HoldsOutputs(t *testing.T) {
 		t.Errorf("getPlugins was called %d times, want once", calls)
 	}
 	mustLock(t, &out, "svc")()
+}
+
+// A plugin told to benchmark writes its report with writes off.
+func TestLockRunOutputs_BenchmarkWithWritesOff(t *testing.T) {
+	runLockSetup(t)
+	viper.Set("write", false)
+	viper.Set("benchmark", true)
+	defer mustLock(t, &lockBuffer{}, "svc")()
+	requireHeld(t, "svc")
+}
+
+// A benchmark interrupted while a run holds its directory starts no plugin and
+// keeps the previous report, and one that cannot lock the directory stops.
+func TestRunBenchmark_RunLock(t *testing.T) {
+	setUp := func(t *testing.T) (dir, report string) {
+		dir = runLockSetup(t)
+		report = filepath.Join(dir, "svc", pluginkit.BenchmarkFileName)
+		if err := errors.Join(os.MkdirAll(filepath.Dir(report), 0o755), os.WriteFile(report, nil, 0o600)); err != nil {
+			t.Fatal(err)
+		}
+		return dir, report
+	}
+	check := func(t *testing.T, ctx context.Context, dir, report string, want int, message string) {
+		t.Helper()
+		_, code, err := runBenchmark(ctx, "unused-plugin", "svc", dir, false, io.Discard)
+		if code != want || err == nil || !strings.Contains(err.Error(), message) {
+			t.Errorf("code = %d, err = %v; want %d and %q", code, err, want, message)
+		}
+		if _, err := os.Stat(report); err != nil {
+			t.Errorf("the previous report was removed: %v", err)
+		}
+	}
+	t.Run("interrupted", func(t *testing.T) {
+		dir, report := setUp(t)
+		defer mustLock(t, &lockBuffer{}, "svc")()
+		ctx, cancel := context.WithTimeout(t.Context(), 4*runLockRetry)
+		defer cancel()
+		check(t, ctx, dir, report, Aborted, "benchmark interrupted")
+	})
+	t.Run("cannot lock", func(t *testing.T) {
+		dir, report := setUp(t)
+		if err := os.Mkdir(filepath.Join(dir, "svc", runLockFilename), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		check(t, t.Context(), dir, report, InternalError, "not a regular file")
+	})
 }
 
 // A run that writes nothing, or that is about to be refused, does not wait and

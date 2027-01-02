@@ -24,7 +24,7 @@ import (
 	"github.com/privateerproj/privateer-sdk/shared"
 )
 
-// The tests in this file overlap real runs: each harness is this test binary
+// The tests in this file overlap real runs and benchmarks: each harness is this test binary
 // started again with runLockProcess set, and go-plugin starts it once more as
 // the plugin, which is built with pluginkit and writes its own results.
 const (
@@ -36,6 +36,10 @@ const (
 	runLockAlive = "PRIVATEER_TEST_RUN_LOCK_ALIVE"
 
 	runLockTimeout = 30 * time.Second
+
+	// What the harness process does, as the value of runLockProcess.
+	overlapRun       = "run"
+	overlapBenchmark = "benchmark"
 )
 
 func runLockProcessMain() int {
@@ -44,14 +48,20 @@ func runLockProcessMain() int {
 		return serveRunLockPlugin()
 	}
 	target := os.Getenv(runLockTarget)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if os.Getenv(runLockProcess) == overlapBenchmark {
+		viper.Set("config", os.Getenv(runLockConfig))
+		cmd := GetBenchmarkCmd(func() Writer { return benchmarkProcessWriter{os.Stdout} })
+		cmd.SetArgs([]string{os.Args[0], "--target", target, "--write-directory", os.Getenv(runLockDir)})
+		return ExitCode(cmd.ExecuteContext(ctx))
+	}
 	viper.Set("write", true)
 	viper.Set("write-directory", os.Getenv(runLockDir))
 	cmd := exec.Command(os.Args[0], "--config="+os.Getenv(runLockConfig), "--service="+target)
 	cmd.Env = append(os.Environ(), "PVTR_WRITE=true", "PVTR_OUTPUT=yaml", "PVTR_WRITE_DIRECTORY="+os.Getenv(runLockDir))
 	plugin := &PluginPkg{Name: "test/run-lock", Path: os.Args[0], ServiceTarget: target, Installed: true, Requested: true, Command: cmd}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
 	logger := hclog.New(&hclog.LoggerOptions{Output: os.Stderr, Level: hclog.Error})
 	return Run(ctx, benchmarkProcessWriter{os.Stdout}, logger, func() []*PluginPkg { return []*PluginPkg{plugin} })
 }
@@ -116,6 +126,12 @@ type overlappingRun struct {
 // goes on until finish; one with failWith fails with that message.
 func startOverlappingRun(t *testing.T, dir, target string, held bool, failWith string) *overlappingRun {
 	t.Helper()
+	return startOverlapping(t, overlapRun, dir, target, held, failWith)
+}
+
+// startOverlapping is startOverlappingRun for a run or a benchmark.
+func startOverlapping(t *testing.T, mode, dir, target string, held bool, failWith string) *overlappingRun {
+	t.Helper()
 	tmp := t.TempDir()
 	run := &overlappingRun{
 		output:  filepath.Join(tmp, "output"),
@@ -147,7 +163,7 @@ func startOverlappingRun(t *testing.T, dir, target string, held bool, failWith s
 	defer func() { _ = out.Close() }()
 	alive := filepath.Join(tmp, "alive")
 	run.cmd = exec.Command(bin)
-	run.cmd.Env = append(os.Environ(), runLockProcess+"=1", runLockConfig+"="+cfg, runLockTarget+"="+target, runLockDir+"="+dir,
+	run.cmd.Env = append(os.Environ(), runLockProcess+"="+mode, runLockConfig+"="+cfg, runLockTarget+"="+target, runLockDir+"="+dir,
 		runLockAlive+"="+alive,
 		shared.GetHandshakeConfig().MagicCookieKey+"=", "GORACE=atexit_sleep_ms=0")
 	run.cmd.Stdout, run.cmd.Stderr = out, out
@@ -254,6 +270,34 @@ func TestRunOverlap_LaterFailureIsKept(t *testing.T) {
 			if err != nil || len(entries) != 1 {
 				t.Errorf("want only %s in the write directory, got %v (%v)", tc.dir, entries, err)
 			}
+		})
+	}
+}
+
+// A benchmark's plugin writes the log and results too, so a run and a benchmark
+// of one target wait for each other.
+func TestRunOverlap_Benchmark(t *testing.T) {
+	for _, tc := range []struct {
+		first, second string
+		exit          int // of the second, whose check fails
+	}{
+		{overlapRun, overlapBenchmark, TestPass}, // a benchmark of a failing plugin is valid
+		{overlapBenchmark, overlapRun, TestFail},
+	} {
+		t.Run(tc.second+" after "+tc.first, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			first := startOverlapping(t, tc.first, dir, "owner/repo", true, "")
+			first.requireStarted(t)
+			second := startOverlapping(t, tc.second, dir, "owner/repo", false, laterFailure)
+			second.requireUntil(t, "the second one waiting", second.waiting)
+			if runLockFileExists(second.started) {
+				t.Error("the second one started its plugin while the first was still going")
+			}
+			first.finish()
+			first.requireExit(t, TestPass)
+			second.requireExit(t, tc.exit)
+			requireLaterFailure(t, dir, "owner_repo")
 		})
 	}
 }

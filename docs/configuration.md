@@ -49,12 +49,13 @@ Benchmark reports are written even with `write: false`. If two configured target
 names map to the same output directory (for example, `a/b` and `a_b`), the
 plugin refuses the run rather than allowing their reports to replace each other.
 
-Runs with the same `write-directory` and target take turns too, so a target's
-log and results always come from one run. A waiting `pvtr run` says which
-directory it is waiting for and can be cancelled. To run a target twice at the
-same time, give each run its own `--write-directory`. Each target directory
-keeps a `.run.lock` file, except with `--write=false`. If a directory cannot be
-locked, the run prints a warning and goes on without the lock.
+Runs with the same `write-directory` and target take turns too, with each other
+and with benchmarks, so a target's log and results always come from one of
+them. One that has to wait says which directory it is waiting for and can be
+cancelled. To run a target twice at the same time, give each run its own
+`--write-directory`. Each target directory keeps a `.run.lock` file, except with
+`--write=false`. If a directory cannot be locked, a run prints a warning and
+goes on without the lock, while a benchmark stops.
 
 Install and uninstall commands that share a `binaries-path` take turns updating
 the manifest and its binaries. Privateer keeps a `.plugins.lock` file in that

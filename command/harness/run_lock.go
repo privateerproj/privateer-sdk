@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,8 +29,8 @@ const (
 // to the same two paths, so without this two runs at once mix their logs, and
 // the one that ends last replaces the other's results.
 //
-// It waits for a run that holds one of the directories, saying so on w, until
-// ctx is done, and then returns ctx's error. A directory that cannot be locked,
+// It waits for a run or a benchmark that holds one of the directories, saying
+// so on w, until ctx is done, and then returns ctx's error. A directory that cannot be locked,
 // for example because its file system has no locks, is reported on w and used
 // without one, since the run itself may still work.
 func lockRunOutputs(ctx context.Context, w Writer, plugins []*PluginPkg) (release func(), err error) {
@@ -43,7 +44,9 @@ func lockRunOutputs(ctx context.Context, w Writer, plugins []*PluginPkg) (releas
 	// write-directory the plugin picks its own, a new one for each run.
 	writeDir := viper.GetString("write-directory")
 	targets := runOutputTargets(plugins)
-	if !viper.GetBool("write") || writeDir == "" || len(targets) == 0 {
+	// A plugin told to benchmark writes its report even when write is off.
+	writes := viper.GetBool("write") || viper.GetBool("benchmark")
+	if !writes || writeDir == "" || len(targets) == 0 {
 		return release, nil
 	}
 	if ctx.Err() != nil {
@@ -135,16 +138,19 @@ func runOutputDirs(writeDir string, targets []string) (dirs []string, problems [
 	return dirs, problems
 }
 
-// lockRunOutput locks one output directory, waiting for a run that holds it.
-func lockRunOutput(ctx context.Context, w Writer, dir string) (*flock.Flock, error) {
+// lockRunOutput locks one output directory, waiting for a run or a benchmark
+// that holds it.
+func lockRunOutput(ctx context.Context, w io.Writer, dir string) (*flock.Flock, error) {
 	lock, err := newOutputLock(filepath.Join(dir, runLockFilename))
 	if err != nil {
 		return nil, err
 	}
 	locked, err := lock.TryLock()
 	if err == nil && !locked {
-		_, _ = fmt.Fprintf(w, "Waiting for another run that is writing to %s\n", dir)
-		_ = w.Flush()
+		_, _ = fmt.Fprintf(w, "Waiting for another run or benchmark that is writing to %s\n", dir)
+		if w, ok := w.(Writer); ok {
+			_ = w.Flush()
+		}
 		_, err = lock.TryLockContext(ctx, runLockRetry)
 	}
 	if err != nil {
