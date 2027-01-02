@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	hclog "github.com/hashicorp/go-hclog"
@@ -54,6 +55,10 @@ type PluginPkg struct {
 	Requested   bool
 	Successful  bool
 	Error       error
+
+	// Timeout is how long Run lets the plugin run before stopping it; 0
+	// means no limit. Run sets it from config.GetServiceTimeout.
+	Timeout time.Duration
 
 	entry *manifest.Plugin // manifest entry the binary was resolved from
 	// configError marks an invalid config entry (a version pinned in the

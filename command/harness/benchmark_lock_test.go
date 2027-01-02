@@ -28,7 +28,7 @@ func TestBenchmarkOutputAlreadyCanceledPreservesPreviousReport(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	report, code, err := runBenchmark(ctx, "unused-plugin", benchmarkTarget, dir, false, io.Discard)
+	report, code, err := runBenchmark(ctx, "unused-plugin", benchmarkTarget, dir, false, 0, io.Discard)
 	if report != nil || code != Aborted || ExitCode(err) != Aborted || !errors.Is(err, context.Canceled) {
 		t.Fatalf("report = %v, code = %d, err = %v", report, code, err)
 	}
@@ -52,7 +52,7 @@ func TestBenchmarkOutputInvalidLockPreservesPreviousReport(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	report, code, err := runBenchmark(t.Context(), "unused-plugin", benchmarkTarget, dir, false, io.Discard)
+	report, code, err := runBenchmark(t.Context(), "unused-plugin", benchmarkTarget, dir, false, 0, io.Discard)
 	if report != nil || code != InternalError || err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("report = %v, code = %d, err = %v", report, code, err)
 	}
@@ -71,7 +71,7 @@ func TestBenchmarkOutputReleasesLockAfterReportRemovalError(t *testing.T) {
 	if err := os.WriteFile(child, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	report, code, err := runBenchmark(t.Context(), "unused-plugin", benchmarkTarget, dir, false, io.Discard)
+	report, code, err := runBenchmark(t.Context(), "unused-plugin", benchmarkTarget, dir, false, 0, io.Discard)
 	if report != nil || code != InternalError || err == nil || !strings.Contains(err.Error(), "clearing previous benchmark report") {
 		t.Fatalf("report = %v, code = %d, err = %v", report, code, err)
 	}

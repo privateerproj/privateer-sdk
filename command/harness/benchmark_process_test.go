@@ -38,6 +38,9 @@ const (
 )
 
 func TestMain(m *testing.M) {
+	if mode := os.Getenv(benchPluginEnv); mode != "" {
+		os.Exit(serveBenchPlugin(mode))
+	}
 	if os.Getenv(benchmarkConcurrentState) != "" {
 		os.Exit(runConcurrentBenchmarkProcess())
 	}
@@ -270,7 +273,7 @@ func TestRunBenchmark_CancelledBeforeStart(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	report, code, err := runBenchmark(ctx, bin, benchmarkTarget, dir, false, io.Discard)
+	report, code, err := runBenchmark(ctx, bin, benchmarkTarget, dir, false, 0, io.Discard)
 	if report != nil {
 		t.Errorf("want no report, got %+v", report)
 	}

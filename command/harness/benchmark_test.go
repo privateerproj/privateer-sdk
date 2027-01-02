@@ -288,7 +288,7 @@ func TestRunBenchmark_ClearsStaleReport(t *testing.T) {
 	}
 
 	// The binary does not exist, so this run produces no report of its own.
-	report, _, err := runBenchmark(context.Background(), filepath.Join(writeDir, "no-such-plugin"), service, writeDir, false, os.Stdout)
+	report, _, err := runBenchmark(context.Background(), filepath.Join(writeDir, "no-such-plugin"), service, writeDir, false, 0, os.Stdout)
 	if err == nil {
 		t.Fatalf("expected an error for a failed run, got report %+v", report)
 	}
@@ -323,6 +323,9 @@ func TestBenchmarkRunError(t *testing.T) {
 			}
 			if !tc.wantErr && err != nil {
 				t.Errorf("expected exit code %d to succeed, got: %v", tc.exitCode, err)
+			}
+			if tc.wantErr && ExitCode(err) != tc.exitCode {
+				t.Errorf("pvtr would exit %d, want the plugin's %d", ExitCode(err), tc.exitCode)
 			}
 		})
 	}
