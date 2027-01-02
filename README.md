@@ -48,6 +48,8 @@ Without `--local-templates`, each generator invocation clones the templates into
 
 The SDK's `pvtr search` command exits 0 when a search completes, even if no plugins match. Hub, manifest, output write and output flush failures exit 3. Unreadable configuration and invalid flags exit 4. If the search itself fails, the command still attempts to flush and preserves the search error if flushing also fails.
 
+To check what a run would evaluate for a target without running it, every plugin has a `plan` subcommand; see [Planning a run](docs/plan.md).
+
 The SDK's `pvtr install` command exits 3 when installation succeeds but flushing its output fails. If installation or configuration handling fails first, the command preserves the original error and exit code (4 for an unreadable configuration), even if flushing also fails.
 
 `pvtr info` and `pvtr outdated` exit 3 if writing the report fails, or if a successful command cannot flush its output. If the command already has a result or error to return, a flush failure preserves that exit status.

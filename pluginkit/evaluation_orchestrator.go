@@ -642,47 +642,93 @@ func (v *EvaluationOrchestrator) Mobilize() error {
 // It also returns every registered suite id for the log message and the
 // no-match error.
 func (v *EvaluationOrchestrator) planSuites() (planned []*EvaluationSuite, available []string, err error) {
+	resolved, available := v.resolveCatalogs()
+	for _, r := range resolved {
+		switch r.problem {
+		case catalogNotFound:
+			// Logged at error level: the default level is error, and a run that
+			// skips a requested catalog otherwise looks complete to the user.
+			v.config.Logger.Error("requested catalog was not evaluated: it did not match any available suite", "requested", r.requested, "available", available)
+		case catalogDuplicate:
+			if r.suite != nil {
+				v.config.Logger.Warn("requested catalog names a suite that already ran under another entry; skipping", "requested", r.requested, "suite", r.suite.CatalogId)
+			}
+		case "":
+			planned = append(planned, r.suite)
+		}
+	}
+	if err := ambiguousCatalogError(resolved); err != nil {
+		return nil, available, err
+	}
+	return planned, available, nil
+}
+
+// Why a requested catalog was not planned.
+const (
+	catalogNotFound  = "not found"
+	catalogAmbiguous = "ambiguous"
+	catalogDuplicate = "duplicate"
+)
+
+// catalogResolution is what one policy.catalogs entry resolved to: a suite,
+// or the reason none was planned for it.
+type catalogResolution struct {
+	requested string
+	suite     *EvaluationSuite // the one suite the entry matched, if it matched one
+	matched   []string         // every suite the entry matched
+	problem   string           // "" when suite is planned
+}
+
+// resolveCatalogs matches each policy.catalogs entry to a suite, in order,
+// and returns the ids of every suite the plugin offers. An entry that matches
+// no suite is not found. One that matches only suites other entries plan is a
+// duplicate, and one that matches several suites otherwise is ambiguous.
+func (v *EvaluationOrchestrator) resolveCatalogs() (resolved []catalogResolution, available []string) {
 	available = make([]string, 0, len(v.possibleSuites))
 	for _, suite := range v.possibleSuites {
 		available = append(available, suite.CatalogId)
 	}
 
-	seen := map[*EvaluationSuite]bool{}
-	var ambiguous []string
+	seen := map[string]bool{}
 	for _, catalog := range v.config.Policy.ControlCatalogs {
+		r := catalogResolution{requested: catalog}
 		matches := v.matchSuites(catalog)
-		if len(matches) == 0 {
-			// Logged at error level: the default level is error, and a run that
-			// skips a requested catalog otherwise looks complete to the user.
-			v.config.Logger.Error("requested catalog was not evaluated: it did not match any available suite", "requested", catalog, "available", available)
-			continue
+		for _, s := range matches {
+			r.matched = append(r.matched, s.CatalogId)
 		}
-		if len(matches) > 1 {
-			ambiguous = append(ambiguous, catalog)
-			continue
+		switch len(matches) {
+		case 0:
+			r.problem = catalogNotFound
+		case 1:
+			r.suite = matches[0]
+			if seen[r.suite.CatalogId] {
+				r.problem = catalogDuplicate
+			}
+			seen[r.suite.CatalogId] = true
+		default:
+			r.problem = catalogAmbiguous
 		}
-		suite := matches[0]
-		if seen[suite] {
-			v.config.Logger.Warn("requested catalog names a suite that already ran under another entry; skipping", "requested", catalog, "suite", suite.CatalogId)
-			continue
-		}
-		seen[suite] = true
-		planned = append(planned, suite)
+		resolved = append(resolved, r)
 	}
 
 	// Checked last, because a later entry may plan one of the matches.
-	for _, catalog := range ambiguous {
-		matches := v.matchSuites(catalog)
-		if !slices.ContainsFunc(matches, func(s *EvaluationSuite) bool { return !seen[s] }) {
-			continue
+	for i, r := range resolved {
+		if r.problem == catalogAmbiguous && !slices.ContainsFunc(r.matched, func(id string) bool { return !seen[id] }) {
+			resolved[i].problem = catalogDuplicate
 		}
-		ids := make([]string, len(matches))
-		for i, s := range matches {
-			ids[i] = s.CatalogId
-		}
-		return nil, available, ambiguousCatalog(catalog, ids, "mob61")
 	}
-	return planned, available, nil
+	return resolved, available
+}
+
+// ambiguousCatalogError returns the error that stops a run with an ambiguous
+// catalog entry, for the first such entry, or nil.
+func ambiguousCatalogError(resolved []catalogResolution) error {
+	for _, r := range resolved {
+		if r.problem == catalogAmbiguous {
+			return ambiguousCatalog(r.requested, r.matched, "mob61")
+		}
+	}
+	return nil
 }
 
 // matchSuites resolves a policy.catalogs entry to registered suites. An exact
