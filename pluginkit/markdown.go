@@ -221,6 +221,9 @@ func writeMarkdownSection(b *strings.Builder, section markdownSection) {
 	}
 
 	switch {
+	case suite.skipReason != "":
+		// Nothing ran, so "no requirement failed" would be misleading.
+		fmt.Fprintf(b, "\n**This catalog was not evaluated:** %s.\n", suite.skipReason)
 	case len(section.problems) > 0:
 		fmt.Fprintf(b, "\n### Needs attention (%d)\n\n", len(section.problems))
 		b.WriteString(markdownTableRow("Result", "Control", "Requirement", "Message", "Recommendation"))

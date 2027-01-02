@@ -2,6 +2,7 @@ package pluginkit
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -88,8 +89,10 @@ func TestMobilize_UnmatchedCatalogIsReported(t *testing.T) {
 	if err != nil || code != shared.TestPass {
 		t.Fatalf("code = %d, err = %v; want the matched catalog to run", code, err)
 	}
-	if len(ran) != 1 || ran[0] != "acme/access@v1" {
-		t.Errorf("ran %v, want just acme/access@v1", ran)
+	// The entry that matched nothing comes after the suite that ran, recorded
+	// as Not Run (TestMobilize_SkippedCatalogIsRecordedAsNotRun checks that).
+	if strings.Join(ran, ",") != "acme/access@v1,acme/netwrok@v2" {
+		t.Errorf("suites %v, want acme/access@v1 then the skipped acme/netwrok@v2", ran)
 	}
 	for _, want := range []string{"[ERROR]", "was not evaluated", "acme/netwrok@v2"} {
 		if !strings.Contains(log, want) {
@@ -121,6 +124,88 @@ func TestMobilize_CoveredAmbiguousCatalogRuns(t *testing.T) {
 			code, ran, _, err := mobilizeCatalogs(t, requested...)
 			if err != nil || code != shared.TestPass || strings.Join(ran, ",") != "acme/network@v1,acme/network@v2" {
 				t.Errorf("code = %d, err = %v, ran = %v; want both versions evaluated once", code, err, ran)
+			}
+		})
+	}
+}
+
+// A requested catalog that matches nothing is recorded as Not Run, with the
+// reason, and every output format can write it.
+func TestMobilize_SkippedCatalogIsRecordedAsNotRun(t *testing.T) {
+	dir := t.TempDir()
+	orch := &EvaluationOrchestrator{PluginName: "p"}
+	for _, c := range []CatalogCoordinate{{"acme", "access", "v1"}, {"acme", "network", "v1"}} {
+		cachedCatalog(t, dir, c)
+		if err := orch.AddCatalogs(c.String()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	catalogTestConfig(t, dir, []string{"acme/access@v1", "acme/network@v3"})
+	var out bytes.Buffer
+	cfg := config.NewConfig(nil)
+	cfg.Logger = hclog.New(&hclog.LoggerOptions{Output: &out, Level: hclog.Error})
+	orch.config = &cfg
+	steps := map[string][]gemara.AssessmentStep{"CCC.Core.C01.TR01": {step_Pass}}
+	if err := orch.AddEvaluationSuiteForAllCatalogs(nil, steps); err != nil {
+		t.Fatal(err)
+	}
+
+	err := orch.Mobilize()
+	if err != nil {
+		t.Fatalf("Mobilize: %v", err)
+	}
+	if code := ExitCodeFor(orch, err); code != shared.TestPass {
+		t.Errorf("exit code = %d, want %d: a skipped catalog must not change it", code, shared.TestPass)
+	}
+	if len(orch.Evaluation_Suites) != 2 {
+		t.Fatalf("want the suite that ran and the skipped one, got %d", len(orch.Evaluation_Suites))
+	}
+	ran, skipped := orch.Evaluation_Suites[0], orch.Evaluation_Suites[1]
+	if ran.CatalogId != "acme/access@v1" || ran.Result != gemara.Passed {
+		t.Errorf("first suite = %s %s, want acme/access@v1 Passed", ran.CatalogId, ran.Result)
+	}
+	if skipped.CatalogId != "acme/network@v3" || skipped.Result != gemara.NotRun {
+		t.Errorf("second suite = %s %s, want acme/network@v3 Not Run", skipped.CatalogId, skipped.Result)
+	}
+	if desc := skipped.EvaluationLog.Metadata.Description; !strings.Contains(desc, "did not match any catalog") {
+		t.Errorf("the log does not say why it was skipped: %q", desc)
+	}
+	// A plugin that walks the suites after Mobilize must not panic on this one.
+	if reqs, err := skipped.GetAssessmentRequirements(); err == nil || reqs != nil {
+		t.Errorf("GetAssessmentRequirements on a suite with no catalog = %v, %v; want an error and no requirements", reqs, err)
+	}
+	if skipped.EvaluationLog.Target.Id == "" {
+		t.Error("the skipped log has no target, which the schema requires")
+	}
+
+	writers := map[string]func() ([]byte, error){
+		"json":     func() ([]byte, error) { return orch.marshalEnvelope(json.Marshal) },
+		"gemara":   orch.marshalGemara,
+		"junit":    orch.marshalJUnit,
+		"markdown": func() ([]byte, error) { return orch.marshalMarkdown(), nil },
+		"sarif": func() ([]byte, error) {
+			var docs [][]byte
+			for _, s := range orch.Evaluation_Suites {
+				doc, err := orch.toSARIF(s)
+				if err != nil {
+					return nil, err
+				}
+				docs = append(docs, doc)
+			}
+			return mergeSARIF(docs)
+		},
+	}
+	for name, write := range writers {
+		t.Run(name, func(t *testing.T) {
+			doc, err := write()
+			if err != nil {
+				t.Fatalf("writing %s: %v", name, err)
+			}
+			if name != "sarif" && !strings.Contains(string(doc), "acme/network@v3") {
+				t.Errorf("%s output does not mention the skipped catalog:\n%s", name, doc)
+			}
+			if name == "markdown" && !strings.Contains(string(doc), "This catalog was not evaluated:** requested in policy.catalogs") {
+				t.Errorf("markdown does not say the catalog was not evaluated:\n%s", doc)
 			}
 		})
 	}
