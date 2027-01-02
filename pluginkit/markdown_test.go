@@ -387,6 +387,60 @@ func TestMarshalMarkdown_Sections(t *testing.T) {
 	})
 }
 
+func TestMarshalMarkdown_CorruptedSuiteDoesNotReportPass(t *testing.T) {
+	o := mdFixture(map[string][]mdReq{
+		"cat": {{"C01", "R1", gemara.Passed, "assessment passed"}},
+	}, "cat")
+	// A failed revert happens after the assessments have set Result to Passed.
+	o.Evaluation_Suites[0].CorruptedState = true
+
+	doc := string(o.marshalMarkdown())
+	for _, want := range []string{
+		"- Result: **Failed**",
+		"| cat | Failed |",
+		"## cat: Failed",
+		"> **Warning:** an invasive change failed to apply or revert",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("corrupted suite summary is missing %q:\n%s", want, doc)
+		}
+	}
+}
+
+func TestMarshalMarkdown_CorruptedLastCatalogKeepsAssessmentCounts(t *testing.T) {
+	o := mdFixture(map[string][]mdReq{
+		"a": {{"C01", "R1", gemara.Passed, "first passed"}},
+		"b": {{"C01", "R1", gemara.Passed, "second passed"}},
+	}, "a", "b")
+	o.Evaluation_Suites[1].CorruptedState = true
+
+	doc := string(o.marshalMarkdown())
+	if !strings.Contains(doc, "- Result: **Failed**") ||
+		!strings.Contains(doc, "## a: Passed") || !strings.Contains(doc, "## b: Failed") {
+		t.Errorf("overall and catalog headings disagree with corruption:\n%s", doc)
+	}
+	tables := mdTables(t, doc)
+	if len(tables) == 0 || len(tables[0]) != 4 {
+		t.Fatalf("want a summary with two catalogs:\n%s", doc)
+	}
+	for i, want := range [][]string{
+		{"a", "Passed", "1", "0", "0", "0", "1", "0", "0"},
+		{"b", "Failed", "1", "0", "0", "0", "1", "0", "0"},
+	} {
+		if got := tables[0][i+2]; !slices.Equal(got, want) {
+			t.Errorf("catalog row %d = %q, want %q", i, got, want)
+		}
+	}
+	if strings.Count(doc, "> **Warning:**") != 1 ||
+		!strings.Contains(doc, "## b: Failed\n\n> **Warning:**") {
+		t.Errorf("want the corruption warning under catalog b:\n%s", doc)
+	}
+	if suite := o.Evaluation_Suites[1]; suite.Result != gemara.Passed ||
+		suite.EvaluationLog.Evaluations[0].AssessmentLogs[0].Result != gemara.Passed {
+		t.Errorf("rendering changed the underlying assessment result: %+v", suite)
+	}
+}
+
 func TestMarshalMarkdown_EscapesEverywhere(t *testing.T) {
 	o := mdFixture(map[string][]mdReq{"cat|<x>": {
 		{"C|01", "R|1", gemara.Failed, "bad | worse\n<img src=x>"},

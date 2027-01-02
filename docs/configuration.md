@@ -45,6 +45,10 @@ command reads its own report. The target directory keeps a `.benchmark.lock`
 file alongside `benchmark.json`. A benchmark waiting for the lock can be
 cancelled. Use an output filesystem that supports file locking.
 
+Benchmark reports are written even with `write: false`. If two configured target
+names map to the same output directory (for example, `a/b` and `a_b`), the
+plugin refuses the run rather than allowing their reports to replace each other.
+
 Runs with the same `write-directory` and target take turns too, so a target's
 log and results always come from one run. A waiting `pvtr run` says which
 directory it is waiting for and can be cancelled. To run a target twice at the

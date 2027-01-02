@@ -143,15 +143,19 @@ func NewConfig(requiredVars []string) Config {
 		errs = append(errs, errors.New(msg))
 	}
 
-	// A target's results and log go in a directory named after SafeFileName of
-	// its name, so "a/b", `a\b` and "a_b" would all share one and overwrite each
-	// other. Refuse that when files are written, rather than lose results.
+	// Results, logs, and benchmark reports use a directory named after
+	// SafeFileName of the target. "a/b", `a\b` and "a_b" would all share one,
+	// so refuse collisions whenever either results or benchmarks are written.
 	sharedDir := false
-	if write && serviceName != "" {
+	if (write || benchmark) && serviceName != "" {
 		if other := targetSharingDirectory(svcKey, serviceName); other != "" {
 			sharedDir = true
-			errs = append(errs, fmt.Errorf("target %q would write its results and log to the same directory as target %q (%q): rename one of them",
-				serviceName, other, utils.SafeFileName(serviceName)))
+			outputFiles := "results and log"
+			if !write {
+				outputFiles = "benchmark report"
+			}
+			errs = append(errs, fmt.Errorf("target %q would write its %s to the same directory as target %q (%q): rename one of them",
+				serviceName, outputFiles, other, utils.SafeFileName(serviceName)))
 		}
 	}
 
