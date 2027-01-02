@@ -38,6 +38,9 @@ const (
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv(runLockProcess) != "" {
+		os.Exit(runLockProcessMain())
+	}
 	if os.Getenv(benchmarkConcurrentState) != "" {
 		os.Exit(runConcurrentBenchmarkProcess())
 	}
