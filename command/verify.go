@@ -56,11 +56,10 @@ type VerifyResult struct {
 	BinaryPath string `json:"binaryPath"`
 	// RecordedDigest is the digest plugins.json recorded at install, empty
 	// when none was. ActualDigest is the sha256 digest verify computed for the
-	// binary on disk, read inside binaries-path, whatever the status: for a
-	// verified binary it equals RecordedDigest, and for an unrecorded or
-	// refused one it is the only hash on record. It is empty only when the
-	// binary could not be hashed: missing, a directory, outside binaries-path
-	// or unreadable.
+	// binary on disk, whatever the status: for a verified binary it equals
+	// RecordedDigest, and for an unrecorded or refused one it is the only hash
+	// on record. It is empty only when the binary could not be hashed: missing,
+	// a directory, or unreadable.
 	RecordedDigest string `json:"recordedDigest,omitempty"`
 	ActualDigest   string `json:"actualDigest,omitempty"`
 	// Message explains any status other than verified, with the fix.
@@ -82,10 +81,10 @@ func (r VerifyResult) Failed() bool {
 // recorded at install, and each entry must pass require-signed-plugins when
 // it is on. That is the check `pvtr run` applies just before it starts a
 // plugin (verifyInstalledBinary), so a CI step can catch a modified or
-// missing plugin before a run. verify also reads every binary inside
-// binaries-path, so one that resolves outside it, through its recorded path
-// or a symlink, fails; pvtr run does not check that. It writes a report to w and returns an
-// error wrapping ErrVerifyFailed when any plugin fails. It only reads.
+// missing plugin before a run. Binaries resolving outside binaries-path
+// (through a non-local binaryPath or a symlink) are hashed with
+// manifest.DigestFile, matching `pvtr run`. It writes a report to w and returns
+// an error wrapping ErrVerifyFailed when any plugin fails. It only reads.
 //
 // The recorded digests live in plugins.json next to the binaries, so this
 // catches accidental or out-of-band changes to a binary, not someone who can
@@ -197,7 +196,8 @@ func entriesToVerify(m *manifest.Manifest, binDir string, requested []string) ([
 }
 
 // verifyEntry applies the run-time checks to one entry, reading its binary
-// through root (binaries-path).
+// through root (binaries-path) when it resolves inside it and falling back to
+// manifest.DigestFile when it resolves outside binaries-path (matching pvtr run).
 func verifyEntry(entry *manifest.Plugin, binDir string, root *os.Root, requireSigned bool) VerifyResult {
 	r := VerifyResult{
 		Name:       entry.Name,
@@ -209,19 +209,12 @@ func verifyEntry(entry *manifest.Plugin, binDir string, root *os.Root, requireSi
 	}
 	ref := entry.Name + "@" + entry.Version
 
-	// pvtr writes every binary under binaries-path; a recorded path that
-	// leaves it was not written by install.
-	if !filepath.IsLocal(entry.BinaryPath) {
-		r.Status = VerifyStatusError
-		r.Message = fmt.Sprintf("%s records binary path %q, which is outside %s; %s", ref, entry.BinaryPath, binDir, reinstallHint(entry))
-		return r
-	}
 	// The check pvtr run makes just before it starts a plugin: policy, then
 	// digest. Its typed errors say which part failed.
 	var mismatch *digestMismatchError
 	var failure *binaryCheckError
 	digest := func(string) (string, error) {
-		d, err := digestInRoot(root, binDir, entry.BinaryPath)
+		d, err := digestBinary(root, binDir, entry.BinaryPath)
 		r.ActualDigest = d
 		return d, err
 	}
@@ -239,7 +232,7 @@ func verifyEntry(entry *manifest.Plugin, binDir string, root *os.Root, requireSi
 			r.Status = VerifyStatusRefused
 			// The policy refused it before hashing; hash it anyway so an
 			// auditor gets the digest of what is on disk.
-			r.ActualDigest, _ = digestInRoot(root, binDir, entry.BinaryPath)
+			r.ActualDigest, _ = digestBinary(root, binDir, entry.BinaryPath)
 		case checkMissing:
 			r.Status = VerifyStatusMissing
 		default:
@@ -254,7 +247,7 @@ func verifyEntry(entry *manifest.Plugin, binDir string, root *os.Root, requireSi
 
 	// The run check has nothing to compare when no digest is recorded, so
 	// check the binary is there, as pvtr run does when it resolves it.
-	info, err := statInRoot(root, binDir, entry.BinaryPath)
+	info, err := statBinary(root, binDir, entry.BinaryPath)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		r.Status = VerifyStatusMissing
@@ -272,7 +265,7 @@ func verifyEntry(entry *manifest.Plugin, binDir string, root *os.Root, requireSi
 
 	if entry.BinaryDigest == "" {
 		r.Status = VerifyStatusUnrecorded
-		r.ActualDigest, _ = digestInRoot(root, binDir, entry.BinaryPath)
+		r.ActualDigest, _ = digestBinary(root, binDir, entry.BinaryPath)
 		r.Message = fmt.Sprintf("%s has no recorded binary digest (installed by an older pvtr), so it cannot be checked; %s to record one", ref, reinstallHint(entry))
 		return r
 	}
@@ -281,18 +274,60 @@ func verifyEntry(entry *manifest.Plugin, binDir string, root *os.Root, requireSi
 	return r
 }
 
+// errEscapesBinariesPath marks a symlink rejected by os.Root because it
+// resolves outside binaries-path, so callers can fall back to manifest.DigestFile.
+var errEscapesBinariesPath = errors.New("resolves outside binaries-path")
+
+// statBinary stats rel through root when it stays inside binaries-path, or
+// directly via os.Stat when binaryPath is non-local or escapes through a
+// symlink (matching pvtr run).
+func statBinary(root *os.Root, binDir, rel string) (fs.FileInfo, error) {
+	if !filepath.IsLocal(rel) {
+		return os.Stat(filepath.Join(binDir, rel))
+	}
+	info, err := statInRoot(root, binDir, rel)
+	if errors.Is(err, errEscapesBinariesPath) {
+		return os.Stat(filepath.Join(binDir, rel))
+	}
+	return info, err
+}
+
+// digestBinary hashes rel through root when it stays inside binaries-path, or
+// directly with manifest.DigestFile when binaryPath is non-local or escapes
+// through a symlink (matching pvtr run).
+func digestBinary(root *os.Root, binDir, rel string) (string, error) {
+	if !filepath.IsLocal(rel) {
+		return digestOutsideRoot(filepath.Join(binDir, rel))
+	}
+	d, err := digestInRoot(root, binDir, rel)
+	if errors.Is(err, errEscapesBinariesPath) {
+		return digestOutsideRoot(filepath.Join(binDir, rel))
+	}
+	return d, err
+}
+
+func digestOutsideRoot(path string) (string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("%s is a directory", path)
+	}
+	return manifest.DigestFile(path)
+}
+
 // statInRoot stats rel inside root, following symlinks only while they stay
 // inside it. When root refuses a path that exists outside it, the binary or
-// one of its parent directories is a symlink out of binaries-path, and that
-// is reported as such rather than as os.Root's bare "path escapes from
-// parent". The plain stat only words the error; it never makes a path pass.
+// one of its parent directories is a symlink out of binaries-path, and the
+// error wraps errEscapesBinariesPath so callers can match pvtr run.
 func statInRoot(root *os.Root, binDir, rel string) (fs.FileInfo, error) {
 	info, err := root.Stat(rel)
 	if err == nil || errors.Is(err, fs.ErrNotExist) {
 		return info, err
 	}
 	if _, serr := os.Stat(filepath.Join(binDir, rel)); serr == nil {
-		return nil, fmt.Errorf("%s resolves outside %s through a symlink", filepath.Join(binDir, rel), binDir)
+		return nil, fmt.Errorf("%s %w through a symlink", filepath.Join(binDir, rel), errEscapesBinariesPath)
 	}
 	return nil, err
 }
