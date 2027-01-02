@@ -33,3 +33,9 @@ func (w Waiver) Expired(now time.Time) bool {
 	end, err := w.end()
 	return err != nil || !now.Before(end)
 }
+
+// ExpiresAfter returns the expiry date of a waiver that runs days days from
+// now.
+func ExpiresAfter(now time.Time, days int) string {
+	return now.UTC().AddDate(0, 0, days).Format(DateLayout)
+}

@@ -18,6 +18,8 @@ func TestWriteText(t *testing.T) {
 			{Target: "repo", Control: "C2", Result: "Failed", State: Expired, Waivers: []string{"W-2"}, Uncovered: []string{"C2.1"}},
 			{Target: "repo", Control: "C1", Result: "Failed", State: Unwaived, Message: "broken", Uncovered: []string{"C1.1"}},
 		},
+		Expiring: []Waiver{{ID: "W-3", Expires: "2026-12-20"}},
+		Unused:   []Waiver{{ID: "W-9"}},
 		Unwaived: 1, Waived: 1, Expired: 1,
 	}
 	var out strings.Builder
@@ -34,6 +36,8 @@ UNWAIVED  repo  C1  Failed
 EXPIRED   repo  C2  Failed  [W-2]
           not covered: C2.1
 WAIVED    repo  C3  Failed  [W-3]
+Warning: waiver W-3 expires on 2026-12-20
+Note: waiver W-9 matched nothing; consider removing it
 1 unwaived, 1 expired, 1 waived, 3 blocked
 `
 	if out.String() != want {

@@ -38,6 +38,12 @@ func (o Outcome) WriteText(w io.Writer) error {
 			}
 		}
 	}
+	for _, waiver := range o.Expiring {
+		fmt.Fprintf(&b, "Warning: waiver %s expires on %s\n", Printable(waiver.ID), Printable(waiver.Expires))
+	}
+	for _, waiver := range o.Unused {
+		fmt.Fprintf(&b, "Note: waiver %s matched nothing; consider removing it\n", Printable(waiver.ID))
+	}
 	fmt.Fprintf(&b, "%d unwaived, %d expired, %d waived", o.Unwaived, o.Expired, o.Waived)
 	if n := len(o.Blockers); n > 0 {
 		fmt.Fprintf(&b, ", %d blocked", n)

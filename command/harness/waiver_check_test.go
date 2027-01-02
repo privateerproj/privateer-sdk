@@ -63,6 +63,10 @@ func TestWaiverCheck(t *testing.T) {
 	if code != TestFail || !strings.Contains(out, "UNWAIVED  repo  C3") {
 		t.Errorf("needs review: exit %d\n%s", code, out)
 	}
+	_, code, err = runWaiver(t, "check", dir, "--file", path, "--max-days", "7")
+	if code != TestFail || !strings.Contains(err.Error(), "W-1") {
+		t.Errorf("too long: exit %d (%v)", code, err)
+	}
 
 	out, _, _ = runWaiver(t, "check", dir, "--file", path, "--json")
 	var outcome waiver.Outcome
@@ -107,6 +111,7 @@ func TestWaiverCheck_Unreadable(t *testing.T) {
 		"a target that wrote none": {[]string{logOnly}, TestFail},
 		"an unknown target":        {[]string{logOnly, "--target", "other"}, InternalError},
 		"a bad level":              {[]string{logOnly, "--fail-on", "warning"}, BadUsage},
+		"a negative limit":         {[]string{logOnly, "--max-days", "-1"}, BadUsage},
 		"two directories":          {[]string{"a", "b"}, BadUsage},
 	} {
 		if _, code, err := runWaiver(t, append([]string{"check"}, tc.args...)...); code != tc.code {

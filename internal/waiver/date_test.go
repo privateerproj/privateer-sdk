@@ -52,3 +52,11 @@ func TestValidate_Dates(t *testing.T) {
 		}
 	}
 }
+
+func TestExpiresAfter(t *testing.T) {
+	for days, want := range map[int]string{0: "2026-12-15", 1: "2026-12-16", 30: "2027-01-14"} {
+		if got := ExpiresAfter(at("2026-12-15T23:00:00Z"), days); got != want {
+			t.Errorf("ExpiresAfter(%d) = %s, want %s", days, got, want)
+		}
+	}
+}

@@ -92,19 +92,31 @@ is waived:
 | `pvtr waiver list` | Lists waivers and whether each is active or expired |
 | `pvtr waiver check [directory]` | Applies waivers to a run |
 
+## Limits and warnings
+
+- `--max-days N` fails the check when a live waiver runs more than `N` days from
+  today, so a risk cannot be accepted for longer than a policy allows. It is off
+  by default.
+- `--warn-days N` warns about waivers in use that expire within `N` days, so they
+  can be renewed or the finding fixed before the check starts failing. The
+  default is 14.
+- A waiver that matched nothing in the targets that were checked is noted, so it
+  can be removed. A waiver for a target or catalog that was not run is not
+  reported, since it may still be needed.
+
 ## Using it in CI
 
 A run exits 1 when a control fails, so let the check decide the outcome:
 
 ```sh
 pvtr run || [ $? -eq 1 ]
-pvtr waiver check
+pvtr waiver check --max-days 90
 ```
 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Every finding is waived, or there are none |
-| 1 | Unwaived or expired findings, or a blocked target |
+| 1 | Unwaived or expired findings, a blocked target, or a waiver past `--max-days` |
 | 3 | The results or the waiver file could not be read |
 | 4 | A flag or argument is invalid |
 
