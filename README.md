@@ -16,6 +16,10 @@ The website includes:
 - API reference and examples
 - Best practices and patterns
 
+In this repository:
+
+- [Testing a plugin](docs/testing-plugins.md): run your steps against your catalog in `go test`, with no pvtr and no target.
+
 ## Quick Start
 
 ### Installation
