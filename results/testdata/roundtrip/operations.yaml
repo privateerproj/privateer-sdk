@@ -1,0 +1,21 @@
+metadata:
+  id: operations
+  version: "2.0"
+  author: {id: test, name: Fixture, type: Software}
+title: Operations controls
+controls:
+  - id: OPS-A
+    title: Availability
+    objective: Evaluate service availability.
+    assessment-requirements:
+      - id: OPS-A.1
+        text: Verify the outage playbook.
+        applicability: [baseline]
+  - id: OPS-B
+    title: Recovery
+    objective: Evaluate service recovery.
+    assessment-requirements:
+      - id: OPS-B.1
+        text: Verify the recovery drill.
+        recommendation: Record a recovery drill.
+        applicability: [baseline]
