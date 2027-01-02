@@ -210,3 +210,9 @@ func NewPluginPkg(pluginName, version, serviceName string) *PluginPkg {
 func Contains(slice []*PluginPkg, search string) bool {
 	return command.Contains(slice, search)
 }
+
+// GetWaiverCmd returns the `pvtr waiver` command, which accepts known findings
+// until a date and checks a run's results against them.
+func GetWaiverCmd(writerFn func() Writer) *cobra.Command {
+	return waiverCmd(writerFn)
+}
