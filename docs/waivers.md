@@ -28,6 +28,7 @@ waivers:
 ```sh
 pvtr run || [ $? -eq 1 ]
 pvtr waiver check                # exits 1 while anything is unwaived
+pvtr waiver list                 # what is waived, and until when
 ```
 
 ## The waiver file
@@ -88,6 +89,7 @@ is waived:
 
 | Command | Does |
 | --- | --- |
+| `pvtr waiver list` | Lists waivers and whether each is active or expired |
 | `pvtr waiver check [directory]` | Applies waivers to a run |
 
 ## Using it in CI
