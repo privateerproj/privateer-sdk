@@ -265,6 +265,20 @@ func runBenchmark(ctx context.Context, binPath, service, writeDir string, payloa
 			err = errors.Join(err, fmt.Errorf("unlocking benchmark output %s: %w", lock.Path(), unlockErr))
 		}
 	}()
+	// The plugin writes its log and results there too, as a run does. Every
+	// benchmark takes the run lock second, and a run never takes the benchmark
+	// lock, so the two cannot each hold the lock the other is waiting for.
+	runLock, err := lockRunOutput(ctx, os.Stderr, filepath.Dir(reportPath))
+	if runLock != nil {
+		defer func() {
+			if unlockErr := runLock.Close(); unlockErr != nil {
+				err = errors.Join(err, fmt.Errorf("unlocking run output %s: %w", runLock.Path(), unlockErr))
+			}
+		}()
+	}
+	if err != nil && ctx.Err() == nil {
+		return nil, InternalError, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, Aborted, &ExitCodeError{Code: Aborted, Err: fmt.Errorf("benchmark interrupted before clearing its previous report: %w", err)}
 	}

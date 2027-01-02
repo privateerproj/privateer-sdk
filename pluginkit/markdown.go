@@ -21,6 +21,15 @@ func markdownProblem(r gemara.Result) bool {
 	return r == gemara.Failed || r == gemara.Unknown || r == gemara.NeedsReview
 }
 
+// markdownSuiteResult reports a corrupted catalog as failed without changing
+// its assessment result or the individual requirement results.
+func markdownSuiteResult(suite *EvaluationSuite) gemara.Result {
+	if suite.CorruptedState {
+		return gemara.Failed
+	}
+	return suite.Result
+}
+
 // markdownLimit is the most bytes a summary takes, just under the 1 MiB that
 // GitHub allows for one step's job summary.
 const markdownLimit = 1_000_000
@@ -107,7 +116,7 @@ func (v *EvaluationOrchestrator) renderMarkdown(sections []markdownSection) []by
 	}
 	overall := gemara.NotRun
 	for _, suite := range v.Evaluation_Suites {
-		overall = gemara.UpdateAggregateResult(overall, suite.Result)
+		overall = gemara.UpdateAggregateResult(overall, markdownSuiteResult(suite))
 	}
 	fmt.Fprintf(&b, "- Plugin: %s\n- Result: **%s**\n", markdownText(plugin), overall)
 	if v.config != nil && len(v.config.Policy.Applicability) > 0 {
@@ -134,7 +143,7 @@ func (v *EvaluationOrchestrator) renderMarkdown(sections []markdownSection) []by
 	left, leftProblems := 0, 0
 	for _, section := range sections {
 		rows := section.rows()
-		cells := []string{markdownCell(section.suite.CatalogId), section.suite.Result.String(), strconv.Itoa(len(rows))}
+		cells := []string{markdownCell(section.suite.CatalogId), markdownSuiteResult(section.suite).String(), strconv.Itoa(len(rows))}
 		for _, r := range markdownResults {
 			n := 0
 			for _, row := range rows {
@@ -206,7 +215,7 @@ func newMarkdownSection(suite *EvaluationSuite) markdownSection {
 // requirement, including those left out of the tables.
 func writeMarkdownSection(b *strings.Builder, section markdownSection) {
 	suite := section.suite
-	fmt.Fprintf(b, "\n## %s: %s\n", markdownText(suite.CatalogId), suite.Result)
+	fmt.Fprintf(b, "\n## %s: %s\n", markdownText(suite.CatalogId), markdownSuiteResult(suite))
 	if suite.CorruptedState {
 		b.WriteString("\n> **Warning:** an invasive change failed to apply or revert, and the target may be in a bad state.\n")
 	}

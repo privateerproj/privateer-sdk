@@ -28,17 +28,10 @@ func lockBenchmarkOutput(ctx context.Context, dir string) (*flock.Flock, error) 
 	}
 
 	lockPath := filepath.Join(dir, benchmarkLockFilename)
-	info, err := os.Lstat(lockPath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("checking benchmark output lock %s: %w", lockPath, err)
+	lock, err := newOutputLock(lockPath)
+	if err != nil {
+		return nil, err
 	}
-	if info != nil && !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("benchmark output lock %s is not a regular file", lockPath)
-	}
-
-	// Keep the file in place so waiters always lock the same inode. Use the
-	// platform's open flags, as the plugin store lock does.
-	lock := flock.New(lockPath, flock.SetPermissions(0o644))
 	locked, err := lock.TryLockContext(ctx, benchmarkLockRetry)
 	if err != nil {
 		return nil, fmt.Errorf("locking benchmark output %s: %w", lockPath, err)
@@ -47,4 +40,20 @@ func lockBenchmarkOutput(ctx context.Context, dir string) (*flock.Flock, error) 
 		return nil, fmt.Errorf("could not lock benchmark output %s", lockPath)
 	}
 	return lock, nil
+}
+
+// newOutputLock returns the lock for the file at path, without locking it. The
+// file stays in place afterwards so that waiters always lock the same inode. It
+// refuses anything but a regular file: opening a named pipe, for example, would
+// wait for another process to open it too.
+func newOutputLock(path string) (*flock.Flock, error) {
+	info, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("checking output lock %s: %w", path, err)
+	}
+	if info != nil && !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("output lock %s is not a regular file", path)
+	}
+	// Use the platform's open flags, as the plugin store lock does.
+	return flock.New(path, flock.SetPermissions(0o644)), nil
 }
